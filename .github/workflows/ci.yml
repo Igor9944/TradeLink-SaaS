@@ -88,6 +88,9 @@ jobs:
       - name: 3. Lot 2 PostgreSQL 16, Prisma & Redis 7 Persistence (R1)
         run: pnpm run test:lot2-persistence
 
+      - name: 3.5. Multi-tenant Persistence & Tenant Isolation (PROMPT 02 - points 2 & 3)
+        run: pnpm run test:multi-tenant-persistence
+
       - name: 4. Lot 3 Auth, Users, Actors, B2B Companies & Workspaces (R1)
         run: pnpm run test:lot3-actors
 
