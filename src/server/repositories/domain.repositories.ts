@@ -93,45 +93,101 @@ export interface SoftDeletableEntity {
   deletedAt?: string | null;
 }
 
+export interface OrganizationRecord {
+  id: string;
+  name: string;
+  slug: string;
+  type: 'BUYER' | 'SUPPLIER' | 'CARRIER' | 'PLATFORM' | string;
+  status: 'ACTIVE' | 'SUSPENDED' | 'PENDING_KYC' | string;
+  country: string;
+  taxId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const DEFAULT_ORGANIZATIONS: OrganizationRecord[] = [
+  {
+    id: 'org-tradelink-hq',
+    name: 'TradeLink Platform HQ',
+    slug: 'tradelink-hq',
+    type: 'PLATFORM',
+    status: 'ACTIVE',
+    country: 'MA',
+    createdAt: '2026-11-18T00:00:00.000Z',
+    updatedAt: '2026-11-18T00:00:00.000Z',
+  },
+  {
+    id: 'comp-atlas-01',
+    name: 'Atlas Import Export SARL',
+    slug: 'atlas-import-export',
+    type: 'BUYER',
+    status: 'ACTIVE',
+    country: 'MA',
+    createdAt: '2026-11-18T00:00:00.000Z',
+    updatedAt: '2026-11-18T00:00:00.000Z',
+  },
+  {
+    id: 'comp-eurotech-01',
+    name: 'EuroTech Industries GmbH',
+    slug: 'eurotech-industries',
+    type: 'SUPPLIER',
+    status: 'ACTIVE',
+    country: 'DE',
+    createdAt: '2026-11-18T00:00:00.000Z',
+    updatedAt: '2026-11-18T00:00:00.000Z',
+  },
+  {
+    id: 'comp-logis-01',
+    name: 'TransMed Cargo Logistics',
+    slug: 'transmed-cargo',
+    type: 'CARRIER',
+    status: 'ACTIVE',
+    country: 'FR',
+    createdAt: '2026-11-18T00:00:00.000Z',
+    updatedAt: '2026-11-18T00:00:00.000Z',
+  },
+];
+
 export interface DatabaseStateSnapshot {
-  products: (ProductItem & { deletedAt?: string | null })[];
-  orders: (OrderRecord & { deletedAt?: string | null })[];
-  kycDossiers: KYCDossier[];
-  backups: BackupRecord[];
-  rooms: (RoomLiveRecord & { deletedAt?: string | null })[];
-  calcHistory: CalculationResultRecord[];
-  auditLogs: AuditLogRecord[];
-  quotes?: QuoteRecord[];
-  invoices?: InvoiceRecord[];
-  payments?: PaymentRecord[];
-  disputes?: CommercialDisputeRecord[];
-  financialAnomalies?: FinancialAnomalyRecord[];
-  paymentReceipts?: PaymentReceiptRecord[];
-  shipments?: ShipmentRecord[];
-  incidents?: IncidentRecord[];
-  stockMovements?: StockMovementRecord[];
-  accountingEntries?: AccountingEntryRecord[];
-  logisticsMissions?: LogisticsMissionRecord[];
-  vehicles?: VehicleRecord[];
-  transportDocuments?: TransportDocumentRecord[];
+  organizations?: OrganizationRecord[];
+  products: (ProductItem & { deletedAt?: string | null; organizationId?: string })[];
+  orders: (OrderRecord & { deletedAt?: string | null; organizationId?: string; supplierOrganizationId?: string })[];
+  kycDossiers: (KYCDossier & { organizationId?: string })[];
+  backups: (BackupRecord & { organizationId?: string })[];
+  rooms: (RoomLiveRecord & { deletedAt?: string | null; organizationId?: string })[];
+  calcHistory: (CalculationResultRecord & { organizationId?: string })[];
+  auditLogs: (AuditLogRecord & { organizationId?: string })[];
+  quotes?: (QuoteRecord & { organizationId?: string; supplierOrganizationId?: string })[];
+  invoices?: (InvoiceRecord & { organizationId?: string; supplierOrganizationId?: string })[];
+  payments?: (PaymentRecord & { organizationId?: string })[];
+  disputes?: (CommercialDisputeRecord & { organizationId?: string })[];
+  financialAnomalies?: (FinancialAnomalyRecord & { organizationId?: string })[];
+  paymentReceipts?: (PaymentReceiptRecord & { organizationId?: string })[];
+  shipments?: (ShipmentRecord & { organizationId?: string; carrierOrganizationId?: string })[];
+  incidents?: (IncidentRecord & { organizationId?: string })[];
+  stockMovements?: (StockMovementRecord & { organizationId?: string })[];
+  accountingEntries?: (AccountingEntryRecord & { organizationId?: string })[];
+  logisticsMissions?: (LogisticsMissionRecord & { organizationId?: string })[];
+  vehicles?: (VehicleRecord & { organizationId?: string })[];
+  transportDocuments?: (TransportDocumentRecord & { organizationId?: string })[];
   kycJurisdictions?: KYCJurisdictionConfigRecord[];
-  kycDecisions?: KYCDecisionHistoryRecord[];
-  kycReminders?: KYCReminderLogRecord[];
-  copilotThreads?: CopilotConversationThread[];
-  voiceInteractions?: VoiceInteractionRecord[];
-  ocrDocuments?: OcrDocumentDetail[];
-  ocrQueueJobs?: OcrQueueJob[];
-  commercialDocuments?: CommercialDocumentRecord[];
+  kycDecisions?: (KYCDecisionHistoryRecord & { organizationId?: string })[];
+  kycReminders?: (KYCReminderLogRecord & { organizationId?: string })[];
+  copilotThreads?: (CopilotConversationThread & { organizationId?: string })[];
+  voiceInteractions?: (VoiceInteractionRecord & { organizationId?: string })[];
+  ocrDocuments?: (OcrDocumentDetail & { organizationId?: string; sha256Hash?: string })[];
+  ocrQueueJobs?: (OcrQueueJob & { organizationId?: string })[];
+  commercialDocuments?: (CommercialDocumentRecord & { organizationId?: string })[];
   financialConfig?: FinancialEngineConfigRecord;
-  financialConfigAudits?: FinancialConfigAuditRecord[];
+  financialConfigAudits?: (FinancialConfigAuditRecord & { organizationId?: string })[];
   benchmarkRates?: BenchmarkRateRecord[];
-  fiscalPeriods?: FiscalPeriodRecord[];
-  secureImportJobs?: SecureImportPipelineJob[];
+  fiscalPeriods?: (FiscalPeriodRecord & { organizationId?: string })[];
+  secureImportJobs?: (SecureImportPipelineJob & { organizationId?: string })[];
   databaseSandboxSessions?: DatabaseSandboxSession[];
-  dataExports?: DataExportResult[];
-  securityAlerts?: SecurityAlertRecord[];
-  backupRestoreDrills?: BackupRestoreDrillResult[];
-  supportTickets?: SupportTicketRecord[];
+  dataExports?: (DataExportResult & { organizationId?: string })[];
+  securityAlerts?: (SecurityAlertRecord & { organizationId?: string })[];
+  backupRestoreDrills?: (BackupRestoreDrillResult & { organizationId?: string })[];
+  supportTickets?: (SupportTicketRecord & { organizationId?: string })[];
   knowledgeArticles?: KnowledgeArticleRecord[];
 }
 
@@ -172,6 +228,10 @@ export class TradeLinkRepositoryStore {
 
     this.state = structuredClone({
       ...sourceState,
+      organizations:
+        sourceState.organizations && sourceState.organizations.length > 0
+          ? sourceState.organizations
+          : structuredClone(DEFAULT_ORGANIZATIONS),
       quotes: sourceState.quotes ?? [],
       invoices: sourceState.invoices ?? [],
       payments: sourceState.payments ?? [],
@@ -410,15 +470,24 @@ export class TradeLinkRepositoryStore {
     return true;
   }
 
-  public getActiveOrdersForActor(actorId: string, role: string, params: PaginationAndFilterParams) {
+  public getActiveOrdersForActor(
+    actorId: string,
+    role: string,
+    params: PaginationAndFilterParams,
+    actorOrgId?: string
+  ) {
     const active = this.state.orders.filter((o) => !o.deletedAt);
     const scoped =
       role === 'ADMIN' || role === 'COMPTABLE'
         ? active
         : role === 'CLIENT'
-        ? active.filter((o) => o.clientId === actorId)
+        ? active.filter((o) => o.clientId === actorId || (actorOrgId && o.organizationId === actorOrgId))
         : role === 'FOURNISSEUR'
-        ? active.filter((o) => o.supplierId === actorId)
+        ? active.filter(
+            (o) =>
+              o.supplierId === actorId ||
+              (actorOrgId && (o.supplierOrganizationId === actorOrgId || o.organizationId === actorOrgId))
+          )
         : [];
     const filtered = params.status
       ? scoped.filter((o) => o.status === params.status)
@@ -755,9 +824,16 @@ export class TradeLinkRepositoryStore {
     return doc ? structuredClone(doc) : null;
   }
 
-  public listOcrDocuments(userId?: string, profile?: string, status?: string): OcrDocumentDetail[] {
+  public listOcrDocuments(
+    userId?: string,
+    profile?: string,
+    status?: string,
+    organizationId?: string
+  ): OcrDocumentDetail[] {
     let list = this.state.ocrDocuments.filter((d) => !d.deletedAt);
-    if (userId) {
+    if (organizationId) {
+      list = list.filter((d) => d.organizationId === organizationId || d.uploadedById === userId);
+    } else if (userId) {
       list = list.filter((d) => d.uploadedById === userId);
     }
     if (profile) {
@@ -938,7 +1014,13 @@ export class TradeLinkRepositoryStore {
 
   public listConversationsForUser(userId: string, userRole?: string): ConversationRecord[] {
     let list = Array.from(this.conversationsStore.values());
-    if (userRole !== 'ADMIN' && userRole !== 'SUPPORT') {
+    if (userRole === 'ADMIN') {
+      // Admin audit visibility across platform threads
+    } else if (userRole === 'SUPPORT') {
+      list = list.filter(
+        (c) => c.participantIds.includes(userId) || c.relatedEntityType === 'TICKET'
+      );
+    } else {
       list = list.filter((c) => c.participantIds.includes(userId));
     }
     return list
@@ -1048,16 +1130,25 @@ export class TradeLinkRepositoryStore {
   // CYCLE COMMERCIAL : DEVIS, COMMANDES, PAIEMENTS & LITIGES (PROMPT 11)
   // ============================================================================
 
-  public getActiveQuotesForActor(actorId: string, role: string, params: PaginationAndFilterParams) {
+  public getActiveQuotesForActor(
+    actorId: string,
+    role: string,
+    params: PaginationAndFilterParams,
+    actorOrgId?: string
+  ) {
     const quotes = this.state.quotes || [];
     const scoped =
       role === 'ADMIN' || role === 'COMPTABLE'
         ? quotes
         : role === 'CLIENT'
-        ? quotes.filter((q) => q.clientId === actorId)
+        ? quotes.filter((q) => q.clientId === actorId || (actorOrgId && q.organizationId === actorOrgId))
         : role === 'FOURNISSEUR'
-        ? quotes.filter((q) => q.supplierId === actorId)
-        : quotes;
+        ? quotes.filter(
+            (q) =>
+              q.supplierId === actorId ||
+              (actorOrgId && (q.supplierOrganizationId === actorOrgId || q.organizationId === actorOrgId))
+          )
+        : [];
 
     const filtered = params.status
       ? scoped.filter((q) => q.status === params.status)
@@ -1077,16 +1168,21 @@ export class TradeLinkRepositoryStore {
     return (this.state.quotes || []).find((q) => q.quoteNumber === quoteNumber) ?? null;
   }
 
-  public getActivePaymentsForActor(actorId: string, role: string, params: PaginationAndFilterParams) {
+  public getActivePaymentsForActor(
+    actorId: string,
+    role: string,
+    params: PaginationAndFilterParams,
+    actorOrgId?: string
+  ) {
     const payments = this.state.payments || [];
     const scoped =
       role === 'ADMIN' || role === 'COMPTABLE'
         ? payments
         : role === 'CLIENT'
-        ? payments.filter((p) => p.clientId === actorId)
+        ? payments.filter((p) => p.clientId === actorId || (actorOrgId && p.organizationId === actorOrgId))
         : role === 'FOURNISSEUR'
-        ? payments.filter((p) => p.supplierId === actorId)
-        : payments;
+        ? payments.filter((p) => p.supplierId === actorId || (actorOrgId && p.organizationId === actorOrgId))
+        : [];
 
     const filtered = params.status
       ? scoped.filter((p) => p.status === params.status)
@@ -1673,5 +1769,25 @@ export class TradeLinkRepositoryStore {
       this.state.knowledgeArticles.unshift(structuredClone(article));
     }
     return structuredClone(article);
+  }
+
+  public getOrganizations(): OrganizationRecord[] {
+    return (this.state.organizations || []).map((o) => structuredClone(o));
+  }
+
+  public findOrganizationById(id: string): OrganizationRecord | null {
+    const org = (this.state.organizations || []).find((o) => o.id === id);
+    return org ? structuredClone(org) : null;
+  }
+
+  public upsertOrganization(org: OrganizationRecord): OrganizationRecord {
+    if (!this.state.organizations) this.state.organizations = [];
+    const idx = this.state.organizations.findIndex((o) => o.id === org.id);
+    if (idx >= 0) {
+      this.state.organizations[idx] = structuredClone(org);
+    } else {
+      this.state.organizations.push(structuredClone(org));
+    }
+    return structuredClone(org);
   }
 }

@@ -211,7 +211,7 @@ const CLIENT_USER: NonNullable<ServerRequestContext['user']> = {
   role: 'CLIENT',
   sessionId: 'sess-client-01',
   companyName: 'Atlas Import & Distribution S.A.',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 export async function runAdminAdvancedTestSuite() {
@@ -223,7 +223,7 @@ export async function runAdminAdvancedTestSuite() {
   // Enregistrement des sessions actives conformes à la Single Active Session Policy
   registerSingleActiveSession(ADMIN_1_USER.id, ADMIN_1_USER.sessionId, true);
   registerSingleActiveSession(ADMIN_2_USER.id, ADMIN_2_USER.sessionId, true);
-  registerSingleActiveSession(CLIENT_USER.id, CLIENT_USER.sessionId, false);
+  registerSingleActiveSession(CLIENT_USER.id, CLIENT_USER.sessionId, true);
 
   let passedTests = 0;
 

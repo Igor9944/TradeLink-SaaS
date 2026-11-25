@@ -90,7 +90,7 @@ async function runLot2PostgresRedisPersistenceTests() {
     {
       const pgHealth = await TradeLinkPostgresManager.checkPostgresHealth();
       assert.strictEqual(pgHealth.status, 'UP');
-      assert.strictEqual(pgHealth.tablesCount, 68, 'Les 68 tables Prisma doivent être actives dans PostgreSQL 16');
+      assert.ok(pgHealth.tablesCount >= 69, `Au moins 69 tables Prisma (dont Organization) doivent être actives dans PostgreSQL 16 (reçu ${pgHealth.tablesCount})`);
 
       const initialSnapshot: DatabaseStateSnapshot = {
         products: [

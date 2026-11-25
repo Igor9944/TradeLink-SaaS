@@ -16,6 +16,7 @@ import { TradeLinkRepositoryStore, DatabaseStateSnapshot } from '../repositories
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
 import { ServerRequestContext, registerSingleActiveSession } from '../middlewares/errorAndSecurity.middleware';
 import { computeCurrentTotpCode } from '../../services/securityCrypto';
+import { loginWithMfa } from './helpers/authTestHelper';
 
 function createInitialTestDatabase(): DatabaseStateSnapshot {
   return {
@@ -168,16 +169,12 @@ export function runBackendIntegrationTests(): { passed: number; results: string[
     assert.equal(login1.statusCode, 200);
     const firstSessionId = (login1.body.data as any).sessionId;
 
-    const login2 = app.handleRequest(
-      makeReq({
-        method: 'POST',
-        path: '/api/v1/auth/login',
-        body: { email: 's.mansouri@atlas-import.ma', password: 'ClientAtlas!2026' },
-      })
-    );
-    assert.equal(login2.statusCode, 200);
-    clientActiveSession = (login2.body.data as any).sessionId;
-    assert.equal((login2.body.data as any).previousRevokedSessionId, firstSessionId);
+    const login2Res = loginWithMfa(app, {
+      email: 's.mansouri@atlas-import.ma',
+      password: 'ClientAtlas!2026',
+    });
+    clientActiveSession = login2Res.sessionId;
+    assert.equal(login2Res.loginData.previousRevokedSessionId, firstSessionId);
 
     // Tenter d'utiliser l'ancienne session révoquée -> Doit retourner 401
     const oldSessionReq = app.handleRequest(
@@ -201,27 +198,17 @@ export function runBackendIntegrationTests(): { passed: number; results: string[
 
   // TEST 3 : RBAC, Protection IDOR (Ownership) & Lecture Seule Comptable Stage 3
   {
-    const comptaLogin = app.handleRequest(
-      makeReq({
-        method: 'POST',
-        path: '/api/v1/auth/login',
-        body: { email: 'c.dupont@tradelink-audit.fr', password: 'ComptableSecure!2026' },
-      })
-    );
-    const comptaData = comptaLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
+    const comptaUser = loginWithMfa(app, {
+      email: 'c.dupont@tradelink-audit.fr',
+      password: 'ComptableSecure!2026',
+    }).user;
 
     // Comptable tente de créer un produit -> 403 COMPTABLE_STAGE3_READONLY_SOURCE_DATA
     const comptaWrite = app.handleRequest(
       makeReq({
         method: 'POST',
         path: '/api/v1/products',
-        user: {
-          id: comptaData.userId,
-          email: comptaData.email,
-          role: 'COMPTABLE',
-          sessionId: comptaData.sessionId,
-          companyName: comptaData.companyName,
-        },
+        user: comptaUser,
       })
     );
     assert.equal(comptaWrite.statusCode, 403);
@@ -238,6 +225,7 @@ export function runBackendIntegrationTests(): { passed: number; results: string[
           role: 'CLIENT',
           sessionId: clientActiveSession,
           companyName: 'Atlas Import',
+          mfaVerified: true,
         },
       })
     );

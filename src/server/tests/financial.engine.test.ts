@@ -15,6 +15,7 @@ import { TradeLinkRepositoryStore } from '../repositories/domain.repositories';
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
 import { ServerRequestContext, ServerResponsePayload } from '../middlewares/errorAndSecurity.middleware';
 import { computeCurrentTotpCode } from '../../services/securityCrypto';
+import { loginWithMfa } from './helpers/authTestHelper';
 import { AccountingEngine } from '../../services/accountingEngine';
 import { InvoiceRecord, PaymentRecord, UserRoleCode } from '../../types';
 
@@ -180,23 +181,10 @@ async function runFinancialEngineTests() {
   const adminMfaCode = computeCurrentTotpCode((adminMfaSetup.body.data as { secretBase32: string }).secretBase32);
   makeReq({ method: 'POST', path: '/api/v1/auth/mfa/verify', user: adminUser, body: { code: adminMfaCode } });
 
-  const accountantLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: {
-      email: 'c.dupont@tradelink-audit.fr',
-      password: 'ComptableSecure!2026',
-    },
-  });
-  const accountantData = accountantLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const accountantUser = {
-    id: accountantData.userId,
-    email: accountantData.email,
-    role: 'COMPTABLE' as UserRoleCode,
-    sessionId: accountantData.sessionId,
-    companyName: accountantData.companyName,
-    mfaVerified: true,
-  };
+  const accountantUser = loginWithMfa(app, {
+    email: 'c.dupont@tradelink-audit.fr',
+    password: 'ComptableSecure!2026',
+  }).user;
 
   // --------------------------------------------------------------------------
   // [FIN-01] Moteur Déterministe Decimal.js & Formule Fondamentale

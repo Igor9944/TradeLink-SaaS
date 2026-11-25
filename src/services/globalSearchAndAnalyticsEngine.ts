@@ -233,17 +233,22 @@ export class GlobalSearchEngine {
    */
   public static executeGlobalSearch(params: {
     query: GlobalSearchQuery;
-    actor: { id: string; role: UserRoleCode; companyName?: string };
+    actor: { id: string; role: UserRoleCode; companyName?: string; organizationId?: string };
     snapshot: DatasetRepositorySnapshot;
   }): GlobalSearchResponse {
     const startTime = Date.now();
-    const rawQuery = params.query.query.trim();
+    const rawQuery = (params.query?.query ?? '').trim();
     const normQuery = normalizeSearchText(rawQuery);
     const page = Math.max(1, params.query.page || 1);
     const limit = Math.max(1, Math.min(50, params.query.limit || 10));
+    const actorId = typeof params.actor.id === 'string' && params.actor.id.trim().length > 0 ? params.actor.id : null;
+    const actorOrgId =
+      typeof params.actor.organizationId === 'string' && params.actor.organizationId.trim().length > 0
+        ? params.actor.organizationId
+        : null;
 
-    // Clé de cache : rôle + userId + hash requête
-    const cacheKey = `search:${params.actor.role}:${params.actor.id}:${computeSha256Hex(
+    // Clé de cache : rôle + userId + orgId + hash requête
+    const cacheKey = `search:${params.actor.role}:${actorId ?? 'anon'}:${actorOrgId ?? 'no-org'}:${computeSha256Hex(
       `${normQuery}:${(params.query.domains || []).join(',')}:${page}:${limit}`
     ).slice(0, 16)}`;
 
@@ -259,7 +264,7 @@ export class GlobalSearchEngine {
     // Filtrage des domaines autorisés par rôle RBAC (Zero-Knowledge Isolation)
     const roleAllowedDomains: Record<UserRoleCode, GlobalSearchDomain[]> = {
       ADMIN: ['PRODUCTS', 'ORDERS', 'QUOTES', 'INVOICES', 'SUPPLIERS', 'CLIENTS', 'DOCUMENTS', 'SHIPMENTS', 'TICKETS', 'MESSAGES'],
-      SUPPORT: ['PRODUCTS', 'ORDERS', 'QUOTES', 'INVOICES', 'SUPPLIERS', 'CLIENTS', 'DOCUMENTS', 'SHIPMENTS', 'TICKETS', 'MESSAGES'],
+      SUPPORT: ['PRODUCTS', 'TICKETS', 'MESSAGES'],
       COMPTABLE: ['ORDERS', 'INVOICES', 'DOCUMENTS', 'TICKETS', 'MESSAGES'],
       CLIENT: ['PRODUCTS', 'ORDERS', 'QUOTES', 'INVOICES', 'SUPPLIERS', 'DOCUMENTS', 'SHIPMENTS', 'TICKETS', 'MESSAGES'],
       FOURNISSEUR: ['PRODUCTS', 'ORDERS', 'QUOTES', 'INVOICES', 'CLIENTS', 'DOCUMENTS', 'SHIPMENTS', 'TICKETS', 'MESSAGES'],
@@ -296,8 +301,18 @@ export class GlobalSearchEngine {
     // 1. PRODUITS (accessible à tous, filtrage interne)
     if (activeDomains.includes('PRODUCTS')) {
       for (const p of params.snapshot.products) {
-        if (p.isPublished === false && params.actor.role === 'CLIENT') continue;
-        if (params.actor.role === 'FOURNISSEUR' && p.supplierId !== params.actor.id) continue;
+        if (
+          p.isPublished === false &&
+          (params.actor.role === 'CLIENT' || params.actor.role === 'SUPPORT' || params.actor.role === 'VISITEUR')
+        ) {
+          continue;
+        }
+        if (params.actor.role === 'FOURNISSEUR') {
+          const ownsProduct =
+            (Boolean(actorId) && p.supplierId === actorId) ||
+            (Boolean(actorOrgId) && (p as any).organizationId === actorOrgId);
+          if (!ownsProduct) continue;
+        }
 
         const nameFr = typeof p.name === 'string' ? p.name : (p.name?.fr || '');
         const nameEn = typeof p.name === 'object' ? (p.name?.en || '') : '';
@@ -337,15 +352,26 @@ export class GlobalSearchEngine {
       }
     }
 
-    // 2. COMMANDES (filtré par acteur)
+    // 2. COMMANDES (filtré par acteur — jamais par companyName ni undefined === undefined)
     if (activeDomains.includes('ORDERS')) {
       for (const ord of params.snapshot.orders) {
-        const isClientOwner = ord.clientId === params.actor.id || ord.clientName === params.actor.companyName;
-        const isSupplierOwner = ord.supplierId === params.actor.id || ord.supplierName === params.actor.companyName;
+        const ordAny = ord as any;
+        const isClientOwner =
+          (Boolean(actorId) && ord.clientId === actorId) ||
+          (Boolean(actorOrgId) && ordAny.organizationId === actorOrgId);
+        const isSupplierOwner =
+          (Boolean(actorId) && ord.supplierId === actorId) ||
+          (Boolean(actorOrgId) && ordAny.supplierOrganizationId === actorOrgId);
 
         if (params.actor.role === 'CLIENT' && !isClientOwner) continue;
         if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) continue;
-        if (params.actor.role === 'TRANSPORTEUR') continue; // Les transporteurs n'ont pas accès direct aux commandes brutes
+        if (
+          params.actor.role === 'TRANSPORTEUR' ||
+          params.actor.role === 'SUPPORT' ||
+          params.actor.role === 'VISITEUR'
+        ) {
+          continue; // Ces rôles n'ont pas accès direct aux commandes brutes
+        }
 
         const orderNum = ord.orderNumber || ord.id || '';
         const matchNum = orderNum.toLowerCase().includes(normQuery);
@@ -381,12 +407,23 @@ export class GlobalSearchEngine {
     // 3. DEVIS (QUOTES)
     if (activeDomains.includes('QUOTES')) {
       for (const q of params.snapshot.quotes) {
-        const isClientOwner = q.clientId === params.actor.id;
-        const isSupplierOwner = q.supplierId === params.actor.id;
+        const qAny = q as any;
+        const isClientOwner =
+          (Boolean(actorId) && q.clientId === actorId) ||
+          (Boolean(actorOrgId) && qAny.organizationId === actorOrgId);
+        const isSupplierOwner =
+          (Boolean(actorId) && q.supplierId === actorId) ||
+          (Boolean(actorOrgId) && qAny.supplierOrganizationId === actorOrgId);
 
         if (params.actor.role === 'CLIENT' && !isClientOwner) continue;
         if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) continue;
-        if (params.actor.role === 'TRANSPORTEUR') continue;
+        if (
+          params.actor.role === 'TRANSPORTEUR' ||
+          params.actor.role === 'SUPPORT' ||
+          params.actor.role === 'VISITEUR'
+        ) {
+          continue;
+        }
 
         const quoteNum = q.quoteNumber || q.id || '';
         const matchNum = quoteNum.toLowerCase().includes(normQuery);
@@ -416,12 +453,23 @@ export class GlobalSearchEngine {
     // 4. FACTURES (INVOICES)
     if (activeDomains.includes('INVOICES')) {
       for (const inv of params.snapshot.invoices) {
-        const isClient = inv.clientId === params.actor.id;
-        const isSupplier = inv.supplierId === params.actor.id;
+        const invAny = inv as any;
+        const isClient =
+          (Boolean(actorId) && inv.clientId === actorId) ||
+          (Boolean(actorOrgId) && invAny.organizationId === actorOrgId);
+        const isSupplier =
+          (Boolean(actorId) && inv.supplierId === actorId) ||
+          (Boolean(actorOrgId) && invAny.supplierOrganizationId === actorOrgId);
 
         if (params.actor.role === 'CLIENT' && !isClient) continue;
         if (params.actor.role === 'FOURNISSEUR' && !isSupplier) continue;
-        if (params.actor.role === 'TRANSPORTEUR') continue;
+        if (
+          params.actor.role === 'TRANSPORTEUR' ||
+          params.actor.role === 'SUPPORT' ||
+          params.actor.role === 'VISITEUR'
+        ) {
+          continue;
+        }
 
         const invNum = inv.invoiceNumber || inv.id || '';
         const matchNum = invNum.toLowerCase().includes(normQuery);
@@ -454,14 +502,37 @@ export class GlobalSearchEngine {
 
     // 5. LIVRAISONS & EXPÉDITIONS (SHIPMENTS)
     if (activeDomains.includes('SHIPMENTS')) {
+      const supplierAccessibleOrderIds =
+        params.actor.role === 'FOURNISSEUR'
+          ? new Set(
+              params.snapshot.orders
+                .filter(
+                  (o: any) =>
+                    (Boolean(actorId) && o.supplierId === actorId) ||
+                    (Boolean(actorOrgId) && o.supplierOrganizationId === actorOrgId)
+                )
+                .map((o) => o.id)
+            )
+          : null;
+
       for (const shp of params.snapshot.shipments) {
-        const isCarrierOwner = shp.carrierId === params.actor.id;
-        const isSupplierOwner = shp.supplierId === params.actor.id;
-        const isClientOwner = shp.clientId === params.actor.id;
+        const shpAny = shp as any;
+        const isCarrierOwner =
+          (Boolean(actorId) && shp.carrierId === actorId) ||
+          (Boolean(actorOrgId) && shpAny.carrierOrganizationId === actorOrgId);
+        const isSupplierOwner =
+          (Boolean(actorId) && shp.supplierId === actorId) ||
+          (Boolean(actorOrgId) &&
+            (shpAny.supplierOrganizationId === actorOrgId ||
+              (Boolean(shp.orderId) && Boolean(supplierAccessibleOrderIds?.has(shp.orderId)))));
+        const isClientOwner =
+          (Boolean(actorId) && shp.clientId === actorId) ||
+          (Boolean(actorOrgId) && shpAny.organizationId === actorOrgId);
 
         if (params.actor.role === 'TRANSPORTEUR' && !isCarrierOwner) continue;
         if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) continue;
         if (params.actor.role === 'CLIENT' && !isClientOwner) continue;
+        if (params.actor.role === 'SUPPORT' || params.actor.role === 'VISITEUR') continue;
 
         const tracking = shp.trackingNumber || shp.id || '';
         const matchTrack = tracking.toLowerCase().includes(normQuery);
@@ -491,7 +562,69 @@ export class GlobalSearchEngine {
 
     // 6. DOCUMENTS COMMERCIAUX & TRANSPORT
     if (activeDomains.includes('DOCUMENTS')) {
+      const isPrivilegedDocReader = params.actor.role === 'ADMIN' || params.actor.role === 'COMPTABLE';
+      const accessibleOrderIds = new Set<string>();
+      const accessibleInvoiceIds = new Set<string>();
+      const accessibleShipmentIds = new Set<string>();
+      if (!isPrivilegedDocReader) {
+        for (const o of params.snapshot.orders as any[]) {
+          if (
+            (params.actor.role === 'CLIENT' &&
+              ((Boolean(actorId) && o.clientId === actorId) || (Boolean(actorOrgId) && o.organizationId === actorOrgId))) ||
+            (params.actor.role === 'FOURNISSEUR' &&
+              ((Boolean(actorId) && o.supplierId === actorId) ||
+                (Boolean(actorOrgId) && o.supplierOrganizationId === actorOrgId)))
+          ) {
+            accessibleOrderIds.add(o.id);
+          }
+        }
+        for (const inv of params.snapshot.invoices as any[]) {
+          if (
+            (params.actor.role === 'CLIENT' &&
+              ((Boolean(actorId) && inv.clientId === actorId) || (Boolean(actorOrgId) && inv.organizationId === actorOrgId))) ||
+            (params.actor.role === 'FOURNISSEUR' &&
+              ((Boolean(actorId) && inv.supplierId === actorId) ||
+                (Boolean(actorOrgId) && inv.supplierOrganizationId === actorOrgId)))
+          ) {
+            accessibleInvoiceIds.add(inv.id);
+          }
+        }
+        for (const s of params.snapshot.shipments as any[]) {
+          if (
+            (params.actor.role === 'CLIENT' &&
+              ((Boolean(actorId) && s.clientId === actorId) || (Boolean(actorOrgId) && s.organizationId === actorOrgId))) ||
+            (params.actor.role === 'FOURNISSEUR' &&
+              ((Boolean(actorId) && s.supplierId === actorId) ||
+                (Boolean(actorOrgId) &&
+                  (s.supplierOrganizationId === actorOrgId || (Boolean(s.orderId) && accessibleOrderIds.has(s.orderId)))))) ||
+            (params.actor.role === 'TRANSPORTEUR' &&
+              ((Boolean(actorId) && s.carrierId === actorId) || (Boolean(actorOrgId) && s.carrierOrganizationId === actorOrgId)))
+          ) {
+            accessibleShipmentIds.add(s.id);
+          }
+        }
+      }
+
       for (const doc of params.snapshot.documents) {
+        if (!isPrivilegedDocReader) {
+          if (params.actor.role === 'SUPPORT' || params.actor.role === 'VISITEUR') continue;
+          const dAny = doc as any;
+          const ownsDoc =
+            (Boolean(actorId) && dAny.uploadedById === actorId) ||
+            (params.actor.role === 'CLIENT' &&
+              ((Boolean(actorId) && dAny.clientId === actorId) || (Boolean(actorOrgId) && dAny.organizationId === actorOrgId))) ||
+            (params.actor.role === 'FOURNISSEUR' &&
+              ((Boolean(actorId) && dAny.supplierId === actorId) ||
+                (Boolean(actorOrgId) && dAny.supplierOrganizationId === actorOrgId))) ||
+            (params.actor.role === 'TRANSPORTEUR' &&
+              ((Boolean(actorId) && dAny.carrierId === actorId) ||
+                (Boolean(actorOrgId) && dAny.carrierOrganizationId === actorOrgId))) ||
+            (Boolean(dAny.orderId) && accessibleOrderIds.has(dAny.orderId)) ||
+            (Boolean(dAny.invoiceId) && accessibleInvoiceIds.has(dAny.invoiceId)) ||
+            (Boolean(dAny.shipmentId) && accessibleShipmentIds.has(dAny.shipmentId));
+          if (!ownsDoc) continue;
+        }
+
         const docNum = doc.documentNumber || doc.id || '';
         const docType = doc.documentType || '';
         const docTitle = `${docType} N° ${docNum}`;
@@ -520,9 +653,13 @@ export class GlobalSearchEngine {
     // 7. TICKETS D'ASSISTANCE (SUPPORT)
     if (activeDomains.includes('TICKETS')) {
       for (const tck of params.snapshot.tickets) {
-        // Anti-IDOR : les clients/fournisseurs/transporteurs ne voient QUE leurs propres tickets
+        // Anti-IDOR : les clients/fournisseurs/transporteurs ne voient QUE les tickets de leur organisation / compte
         if (params.actor.role !== 'ADMIN' && params.actor.role !== 'SUPPORT') {
-          if (tck.requesterId !== params.actor.id) continue;
+          const tckOrgId = (tck as any).organizationId;
+          const ownsTicket =
+            (Boolean(actorId) && tck.requesterId === actorId) ||
+            (Boolean(actorOrgId) && tckOrgId === actorOrgId);
+          if (!ownsTicket) continue;
         }
 
         const tckId = tck.id || '';
@@ -558,7 +695,13 @@ export class GlobalSearchEngine {
     // 8. FOURNISSEURS & CLIENTS (ANNUAIRE AUTORISÉ)
     if (activeDomains.includes('SUPPLIERS') || activeDomains.includes('CLIENTS')) {
       for (const u of params.snapshot.usersDirectory) {
-        if (u.role === 'CLIENT' && params.actor.role === 'CLIENT' && u.id !== params.actor.id) continue;
+        if (params.actor.role !== 'ADMIN' && params.actor.role !== 'COMPTABLE') {
+          if (params.actor.role === 'CLIENT') {
+            if (u.role !== 'FOURNISSEUR' && !(Boolean(actorId) && u.id === actorId)) continue;
+          } else if (!(Boolean(actorId) && u.id === actorId)) {
+            continue;
+          }
+        }
 
         const matchName = normalizeSearchText(u.companyName).includes(normQuery);
         const matchEmail = u.email.toLowerCase().includes(normQuery);
@@ -586,7 +729,7 @@ export class GlobalSearchEngine {
     // 9. CONVERSATIONS & MESSAGES
     if (activeDomains.includes('MESSAGES')) {
       for (const conv of params.snapshot.conversations) {
-        const isParticipant = (conv.participantIds || []).includes(params.actor.id);
+        const isParticipant = Boolean(actorId) && (conv.participantIds || []).includes(actorId as string);
         if (params.actor.role !== 'ADMIN' && !isParticipant) continue;
 
         const matchTitle = normalizeSearchText(conv.title || '').includes(normQuery);
@@ -594,7 +737,7 @@ export class GlobalSearchEngine {
 
         if (matchTitle || matchLast) {
           facets.MESSAGES++;
-          const unread = conv.unreadCountByUser?.[params.actor.id] || 0;
+          const unread = actorId ? conv.unreadCountByUser?.[actorId] || 0 : 0;
           rawMatches.push({
             id: conv.id,
             domain: 'MESSAGES',
@@ -648,7 +791,7 @@ export class GlobalSearchEngine {
   }
 
   public static getAutocompleteSuggestions(
-    actor: { id: string; role: UserRoleCode },
+    actor: { id: string; role: UserRoleCode; organizationId?: string },
     query: string,
     snapshot: DatasetRepositorySnapshot,
     domain?: GlobalSearchDomain

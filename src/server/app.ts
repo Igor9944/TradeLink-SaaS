@@ -22,6 +22,7 @@ import {
   verifyJwtAccessToken,
   constantTimeEqual,
   isWeakOrExposedSecret,
+  validateProductionSecurityEnv,
 } from '../services/securityCrypto';
 import { TradeLinkRedisManager } from './database/redis.client';
 import { TradeLinkPostgresManager } from './database/prisma.client';
@@ -56,6 +57,10 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
 }
 
 export function createApp(options: AppOptions = {}): Application {
+  if (process.env.NODE_ENV === 'production') {
+    validateProductionSecurityEnv();
+  }
+
   const app = express();
   app.set('trust proxy', 1);
 
@@ -277,18 +282,31 @@ export function createApp(options: AppOptions = {}): Application {
           email: payload.email,
           role: payload.role,
           sessionId: payload.sessionId,
-          companyName: 'TradeLink B2B Network',
+          companyName: payload.companyName || 'TradeLink B2B Network',
+          organizationId: payload.organizationId,
+          companyId: payload.companyId ?? payload.organizationId,
           mfaVerified: payload.mfaVerified,
         };
       }
     }
 
     // Protection CSRF double-submit pour les requêtes mutantes authentifiées par cookie (sans Bearer)
+    const normalizedPath = req.path.length > 1 ? req.path.replace(/\/+$/, '') : req.path;
+    const CSRF_EXEMPT_EXACT_PATHS = new Set([
+      '/api/v1/auth/login',
+      '/api/v1/auth/register',
+      '/api/v1/auth/verify-otp',
+      '/api/v1/auth/verify-email',
+      '/api/v1/auth/verify-phone',
+      '/api/v1/auth/forgot-password',
+      '/api/v1/auth/reset-password',
+      '/api/v1/auth/refresh',
+      '/api/v1/payments/stripe/webhook',
+    ]);
     const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
     const isCsrfExemptPath =
-      req.path.startsWith('/api/v1/auth/') ||
-      req.path === '/api/v1/payments/stripe/webhook' ||
-      req.path.startsWith('/api/v1/webhooks/payments/');
+      CSRF_EXEMPT_EXACT_PATHS.has(normalizedPath) ||
+      normalizedPath.startsWith('/api/v1/webhooks/payments/');
     if (isMutating && !isBearerAuth && Boolean(cookieJwt) && !isCsrfExemptPath) {
       const csrfCookie = cookies.tradelink_csrf || '';
       const csrfHeader = String(req.headers['x-csrf-token'] || '');

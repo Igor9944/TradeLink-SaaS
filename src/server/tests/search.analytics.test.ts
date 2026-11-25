@@ -72,7 +72,7 @@ const CLIENT_USER: NonNullable<ServerRequestContext['user']> = {
   role: 'CLIENT',
   sessionId: 'sess-client-01',
   companyName: 'Casablanca Import SAS',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 const SUPPLIER_USER: NonNullable<ServerRequestContext['user']> = {
@@ -81,7 +81,7 @@ const SUPPLIER_USER: NonNullable<ServerRequestContext['user']> = {
   role: 'FOURNISSEUR',
   sessionId: 'sess-supp-01',
   companyName: 'Atlas Agri SARL',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 const CARRIER_USER: NonNullable<ServerRequestContext['user']> = {
@@ -90,7 +90,7 @@ const CARRIER_USER: NonNullable<ServerRequestContext['user']> = {
   role: 'TRANSPORTEUR',
   sessionId: 'sess-carrier-01',
   companyName: 'TransMaghreb Logistics',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 const ACCOUNTANT_USER: NonNullable<ServerRequestContext['user']> = {
@@ -99,7 +99,7 @@ const ACCOUNTANT_USER: NonNullable<ServerRequestContext['user']> = {
   role: 'COMPTABLE',
   sessionId: 'sess-compta-01',
   companyName: 'Cabinet Fiduciaire Atlas',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 // ============================================================================
@@ -408,10 +408,10 @@ export async function runSearchAnalyticsTestSuite(): Promise<void> {
 
   // Enregistrement des sessions uniques actives (Single Active Session Policy)
   registerSingleActiveSession(ADMIN_USER.id, ADMIN_USER.sessionId, true);
-  registerSingleActiveSession(CLIENT_USER.id, CLIENT_USER.sessionId, false);
-  registerSingleActiveSession(SUPPLIER_USER.id, SUPPLIER_USER.sessionId, false);
-  registerSingleActiveSession(CARRIER_USER.id, CARRIER_USER.sessionId, false);
-  registerSingleActiveSession(ACCOUNTANT_USER.id, ACCOUNTANT_USER.sessionId, false);
+  registerSingleActiveSession(CLIENT_USER.id, CLIENT_USER.sessionId, true);
+  registerSingleActiveSession(SUPPLIER_USER.id, SUPPLIER_USER.sessionId, true);
+  registerSingleActiveSession(CARRIER_USER.id, CARRIER_USER.sessionId, true);
+  registerSingleActiveSession(ACCOUNTANT_USER.id, ACCOUNTANT_USER.sessionId, true);
 
   let passedTests = 0;
   SearchAndAnalyticsCache.clear();

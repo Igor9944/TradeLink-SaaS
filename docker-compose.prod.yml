@@ -48,6 +48,7 @@ services:
       - "3000"
     environment:
       - NODE_ENV=production
+      - SESSION_TTL_SECONDS=${SESSION_TTL_SECONDS:-1800}
       - METRICS_SCRAPE_TOKEN=${METRICS_SCRAPE_TOKEN:?METRICS_SCRAPE_TOKEN_REQUIRED}
     cap_drop:
       - ALL

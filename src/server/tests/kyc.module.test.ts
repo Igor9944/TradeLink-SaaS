@@ -17,6 +17,7 @@ import {
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
 import { registerSingleActiveSession } from '../middlewares/errorAndSecurity.middleware';
 import { computeCurrentTotpCode } from '../../services/securityCrypto';
+import { loginWithMfa } from './helpers/authTestHelper';
 import { translateStatus } from '../../i18n/translations';
 import { KYC_CANONICAL_STATUSES, KYC_JURISDICTION_REGISTRY } from '../../services/kycEngine';
 import { KYCPresignedUrlResponse } from '../../types';
@@ -140,25 +141,12 @@ export function runKycModuleTests(): {
     user: adminUser,
   });
 
-  const clientLogin = app.handleRequest({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    headers: {},
-    query: {},
-    params: {},
-    body: { email: 's.mansouri@atlas-import.ma', password: 'ClientAtlas!2026' },
-    correlationId: 'kyc-corr-client',
+  const clientUser = loginWithMfa(app, {
+    email: 's.mansouri@atlas-import.ma',
+    password: 'ClientAtlas!2026',
     ipAddress: '41.214.0.10',
-  });
-  const clientData = clientLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const clientUser = {
-    id: clientData.userId,
-    email: clientData.email,
-    role: 'CLIENT' as const,
-    sessionId: clientData.sessionId,
-    companyName: clientData.companyName,
-    mfaVerified: true,
-  };
+    correlationId: 'kyc-corr-client',
+  }).user;
 
   const otherSessionId = 'sess-other-kyc-02';
   registerSingleActiveSession('usr-other-02', otherSessionId, true);
@@ -300,17 +288,12 @@ export function runKycModuleTests(): {
     });
 
     // Un autre transporteur/client tente de prévisualiser la pièce d'Atlas Import -> 403 RESOURCE_OWNERSHIP_VIOLATION
-    const otherLogin = app.handleRequest({
-      method: 'POST',
-      path: '/api/v1/auth/login',
-      headers: {},
-      query: {},
-      params: {},
-      body: { email: 't.alami@logistrading.ma', password: 'CarrierLogis!2026' },
+    const otherAuth = loginWithMfa(app, {
+      email: 't.alami@logistrading.ma',
+      password: 'CarrierLogis!2026',
       correlationId: 'kyc-t3-login-other',
       ipAddress: '34.10.0.5',
     });
-    const otherData = otherLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
 
     const idorPreview = app.handleRequest({
       method: 'GET',
@@ -321,13 +304,7 @@ export function runKycModuleTests(): {
       body: {},
       correlationId: 'kyc-t3-idor',
       ipAddress: '34.10.0.5',
-      user: {
-        id: otherData.userId,
-        email: otherData.email,
-        role: 'TRANSPORTEUR',
-        sessionId: otherData.sessionId,
-        companyName: otherData.companyName,
-      },
+      user: otherAuth.user,
     });
 
     const passedPreview =

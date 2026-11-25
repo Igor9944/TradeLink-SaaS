@@ -31,6 +31,7 @@ import {
   ServerRequestContext,
   ServerResponsePayload,
 } from '../middlewares/errorAndSecurity.middleware';
+import { loginWithMfa } from './helpers/authTestHelper';
 
 export interface AuthLifecycleTestResult {
   testId: string;
@@ -452,6 +453,31 @@ export function runAuthLifecycleTests(): {
 
     const jwtDecoded = clientAccessToken ? verifyJwtAccessToken(clientAccessToken) : null;
 
+    // Étape 2 MFA obligatoire en session pour un CLIENT
+    const setupClientMfa = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/mfa/setup',
+      correlationId: 'corr-client-mfa-setup',
+      ipAddress: '196.200.10.21',
+      headers: { authorization: `Bearer ${clientAccessToken}` },
+    });
+    const clientTotpCode = computeCurrentTotpCode(setupClientMfa.body.data.secretBase32);
+    const verifyClientMfa = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/mfa/verify',
+      correlationId: 'corr-client-mfa-verify',
+      ipAddress: '196.200.10.21',
+      headers: { authorization: `Bearer ${clientAccessToken}` },
+      body: { code: clientTotpCode },
+    });
+    const postMfaRedirect = makeReq(app, {
+      method: 'GET',
+      path: '/api/v1/auth/redirect-target',
+      correlationId: 'corr-client-redirect-after-mfa',
+      ipAddress: '196.200.10.21',
+      headers: { authorization: `Bearer ${verifyClientMfa.body.data?.accessToken}` },
+    });
+
     const passed =
       loginRes.statusCode === 200 &&
       Boolean(clientActiveSessionId) &&
@@ -461,7 +487,12 @@ export function runAuthLifecycleTests(): {
       cookieHeader.includes('HttpOnly') &&
       cookieHeader.includes('Secure') &&
       cookieHeader.includes('SameSite=Strict') &&
-      loginRes.body.data.redirectTarget === '/client';
+      cookieHeader.includes('Max-Age=1800') &&
+      loginRes.body.data.redirectTarget === '/mfa-challenge' &&
+      verifyClientMfa.statusCode === 200 &&
+      (verifyClientMfa.headers['Set-Cookie'] ?? '').includes('Max-Age=1800') &&
+      postMfaRedirect.statusCode === 200 &&
+      postMfaRedirect.body.data?.targetPath === '/client';
 
     results.push({
       testId: 'AUTH-06',
@@ -535,20 +566,16 @@ export function runAuthLifecycleTests(): {
   // TEST 08 : Session Unique Déterministe (Single Active Session Policy)
   // --------------------------------------------------------------------------
   {
-    const session1 = makeReq(app, {
-      method: 'POST',
-      path: '/api/v1/auth/login',
+    const session1Auth = loginWithMfa(app, {
+      email: 'h.weber@eurotech-supply.de',
+      password: 'SupplierEuro!2026',
+      deviceName: 'Ordinateur Bureau (Chrome/Windows)',
       correlationId: 'corr-session-1',
       ipAddress: '196.200.10.31',
-      body: {
-        email: 'h.weber@eurotech-supply.de',
-        password: 'SupplierEuro!2026',
-        deviceName: 'Ordinateur Bureau (Chrome/Windows)',
-      },
     });
 
-    const tokenSession1 = session1.body.data.accessToken;
-    const sessionId1 = session1.body.data.sessionId;
+    const tokenSession1 = session1Auth.accessToken;
+    const sessionId1 = session1Auth.sessionId;
 
     const testSession1Access = makeReq(app, {
       method: 'GET',
@@ -560,19 +587,15 @@ export function runAuthLifecycleTests(): {
       },
     });
 
-    const session2 = makeReq(app, {
-      method: 'POST',
-      path: '/api/v1/auth/login',
+    const session2Auth = loginWithMfa(app, {
+      email: 'h.weber@eurotech-supply.de',
+      password: 'SupplierEuro!2026',
+      deviceName: 'Smartphone Mobile (Safari/iOS)',
       correlationId: 'corr-session-2',
       ipAddress: '196.200.10.32',
-      body: {
-        email: 'h.weber@eurotech-supply.de',
-        password: 'SupplierEuro!2026',
-        deviceName: 'Smartphone Mobile (Safari/iOS)',
-      },
     });
 
-    const tokenSession2 = session2.body.data.accessToken;
+    const tokenSession2 = session2Auth.accessToken;
 
     const testSession1AfterRevoke = makeReq(app, {
       method: 'GET',
@@ -596,8 +619,7 @@ export function runAuthLifecycleTests(): {
 
     const passed =
       testSession1Access.statusCode === 200 &&
-      session2.statusCode === 200 &&
-      session2.body.data.previousRevokedSessionId === sessionId1 &&
+      session2Auth.loginData.previousRevokedSessionId === sessionId1 &&
       testSession1AfterRevoke.statusCode === 401 &&
       testSession1AfterRevoke.body.error?.code === 'SESSION_REVOKED_SINGLE_ACCESS_POLICY' &&
       testSession2Access.statusCode === 200;
@@ -607,7 +629,7 @@ export function runAuthLifecycleTests(): {
       title: 'Session Unique Déterministe (Single Active Session : révocation immédiate de la session précédente, 401 SESSION_REVOKED)',
       passed,
       statusCode: testSession1AfterRevoke.statusCode,
-      assertionSummary: `Session 1 initiale=200 ; Session 2 ouverte (previousRevoked=${session2.body.data?.previousRevokedSessionId}) ; Session 1 rejetée=${testSession1AfterRevoke.statusCode} (${testSession1AfterRevoke.body.error?.code}) ; Session 2 valide=${testSession2Access.statusCode}`,
+      assertionSummary: `Session 1 initiale=200 ; Session 2 ouverte (previousRevoked=${session2Auth.loginData?.previousRevokedSessionId}) ; Session 1 rejetée=${testSession1AfterRevoke.statusCode} (${testSession1AfterRevoke.body.error?.code}) ; Session 2 valide=${testSession2Access.statusCode}`,
     });
   }
 
@@ -875,19 +897,15 @@ export function runAuthLifecycleTests(): {
   // TEST 13 : Consultation et gestion unitaire des sessions
   // --------------------------------------------------------------------------
   {
-    const loginTrans = makeReq(app, {
-      method: 'POST',
-      path: '/api/v1/auth/login',
+    const transAuth = loginWithMfa(app, {
+      email: 't.alami@logistrading.ma',
+      password: 'CarrierLogis!2026',
       correlationId: 'corr-trans-sess',
       ipAddress: '196.200.10.80',
-      body: {
-        email: 't.alami@logistrading.ma',
-        password: 'CarrierLogis!2026',
-      },
     });
 
-    const transToken = loginTrans.body.data.accessToken;
-    const transSessionId = loginTrans.body.data.sessionId;
+    const transToken = transAuth.accessToken;
+    const transSessionId = transAuth.sessionId;
 
     const sessionsList = makeReq(app, {
       method: 'GET',

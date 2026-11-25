@@ -67,7 +67,7 @@ const CLIENT_ALICE: NonNullable<ServerRequestContext['user']> = {
   role: 'CLIENT',
   sessionId: 'sess-client-alice',
   companyName: 'Casablanca Import Distribution',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 const CLIENT_BOB: NonNullable<ServerRequestContext['user']> = {
@@ -76,7 +76,7 @@ const CLIENT_BOB: NonNullable<ServerRequestContext['user']> = {
   role: 'CLIENT',
   sessionId: 'sess-client-bob',
   companyName: 'Alger Négoce SARL',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 const SUPPLIER_USER: NonNullable<ServerRequestContext['user']> = {
@@ -85,7 +85,7 @@ const SUPPLIER_USER: NonNullable<ServerRequestContext['user']> = {
   role: 'FOURNISSEUR',
   sessionId: 'sess-supp-olive',
   companyName: 'Agri Olive Export',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 // ============================================================================
@@ -168,9 +168,9 @@ export async function runSupportHelpdeskTestSuite(): Promise<void> {
 
   // Enregistrement des sessions uniques actives (Single Active Session Policy)
   registerSingleActiveSession(ADMIN_USER.id, ADMIN_USER.sessionId, true);
-  registerSingleActiveSession(CLIENT_ALICE.id, CLIENT_ALICE.sessionId, false);
-  registerSingleActiveSession(CLIENT_BOB.id, CLIENT_BOB.sessionId, false);
-  registerSingleActiveSession(SUPPLIER_USER.id, SUPPLIER_USER.sessionId, false);
+  registerSingleActiveSession(CLIENT_ALICE.id, CLIENT_ALICE.sessionId, true);
+  registerSingleActiveSession(CLIENT_BOB.id, CLIENT_BOB.sessionId, true);
+  registerSingleActiveSession(SUPPLIER_USER.id, SUPPLIER_USER.sessionId, true);
 
   let passedTests = 0;
   const repo = createFreshTestRepository();

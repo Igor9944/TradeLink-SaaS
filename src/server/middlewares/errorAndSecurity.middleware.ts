@@ -43,6 +43,8 @@ export interface ServerRequestContext {
     role: UserRoleCode;
     sessionId: string;
     companyName: string;
+    organizationId?: string;
+    companyId?: string;
     mfaVerified?: boolean;
   };
 }
@@ -125,6 +127,16 @@ export function revokeUserActiveSession(userId: string): boolean {
   return TradeLinkRedisManager.revokeActiveSessionForUser(userId);
 }
 
+const PRE_MFA_ALLOWED_PATHS = new Set([
+  '/api/v1/auth/mfa/setup',
+  '/api/v1/auth/mfa/enroll',
+  '/api/v1/auth/mfa/verify',
+  '/api/v1/auth/mfa/verify-recovery',
+  '/api/v1/auth/logout',
+  '/api/v1/auth/session',
+  '/api/v1/auth/redirect-target',
+]);
+
 // Middleware d'authentification et vérification de session unique via Redis 7
 export function requireAuthenticatedSession(
   ctx: ServerRequestContext
@@ -145,7 +157,7 @@ export function requireAuthenticatedSession(
     );
   }
 
-  // Vérification MFA obligatoire pour l'Administrateur (Chapitre 2.2 & PROMPT 5)
+  // Vérification MFA obligatoire en session pour tous les rôles opérationnels (hors VISITEUR)
   // Si la session en registre Redis est explicitement marquée non vérifiée (false), bloquer même si le payload non élevé tente de passer
   const registryMfa = TradeLinkRedisManager.getSessionMfaVerified(ctx.user.sessionId);
   const mfaOk =
@@ -155,21 +167,27 @@ export function requireAuthenticatedSession(
       ? (ctx.user.mfaVerified ?? true)
       : Boolean(ctx.user.mfaVerified);
 
-  if (ctx.user.role === 'ADMIN' && !mfaOk && !ctx.path.startsWith('/api/v1/auth/mfa')) {
+  const normalizedPath = ctx.path.length > 1 ? ctx.path.replace(/\/+$/, '') : ctx.path;
+  if (ctx.user.role !== 'VISITEUR' && !mfaOk && !PRE_MFA_ALLOWED_PATHS.has(normalizedPath)) {
+    const isAdmin = ctx.user.role === 'ADMIN';
     recordSecurityEventLog({
-      event: 'ADMIN_MFA_BYPASS_ATTEMPT_BLOCKED',
+      event: isAdmin ? 'ADMIN_MFA_BYPASS_ATTEMPT_BLOCKED' : 'SESSION_MFA_BYPASS_ATTEMPT_BLOCKED',
       severity: 'CRITICAL',
       correlationId: ctx.correlationId,
       ipAddress: ctx.ipAddress,
       actorId: ctx.user.id,
       actorRole: ctx.user.role,
       path: ctx.path,
-      details: 'Tentative d’accès administrateur sans validation MFA TOTP.',
+      details: isAdmin
+        ? 'Tentative d’accès administrateur sans validation MFA TOTP.'
+        : `Tentative d’accès session (${ctx.user.role}) sans validation MFA TOTP.`,
     });
     throw new AppError(
       403,
-      'ADMIN_MFA_MANDATORY',
-      'Sécurité TRADELINK (Chapitre 2.2) : La double authentification TOTP (MFA) est strictement obligatoire pour tout compte Administrateur.'
+      isAdmin ? 'ADMIN_MFA_MANDATORY' : 'SESSION_MFA_MANDATORY',
+      isAdmin
+        ? 'Sécurité TRADELINK (Chapitre 2.2) : La double authentification TOTP (MFA) est strictement obligatoire pour tout compte Administrateur.'
+        : 'Sécurité TRADELINK : La double authentification TOTP (MFA) est obligatoire pour accéder aux ressources de la session.'
     );
   }
 

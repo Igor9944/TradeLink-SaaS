@@ -11,9 +11,10 @@
 import crypto from 'node:crypto';
 import { TradeLinkRepositoryStore } from '../repositories/domain.repositories';
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
+import { loginWithMfa } from './helpers/authTestHelper';
 import { ServerRequestContext, ServerResponsePayload } from '../middlewares/errorAndSecurity.middleware';
 import { getServiceHmacSecret } from '../../services/securityCrypto';
-import { ProductItem, UserRoleCode } from '../../types';
+import { ProductItem } from '../../types';
 
 function assert(condition: boolean, message: string) {
   if (!condition) {
@@ -96,51 +97,21 @@ export function runCommercialWorkflowTests(): { passed: number; results: string[
     return app.handleRequest(ctx);
   };
 
-  // 1. Initialisation des sessions actives via /api/v1/auth/login (Argon2id)
-  const clientLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: { email: 's.mansouri@atlas-import.ma', password: 'ClientAtlas!2026' },
-  });
-  const clientData = clientLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const clientUser = {
-    id: clientData.userId,
-    email: clientData.email,
-    role: 'CLIENT' as UserRoleCode,
-    sessionId: clientData.sessionId,
-    companyName: clientData.companyName,
-    mfaVerified: true,
-  };
+  // 1. Initialisation des sessions actives via /api/v1/auth/login + MFA TOTP
+  const clientUser = loginWithMfa(app, {
+    email: 's.mansouri@atlas-import.ma',
+    password: 'ClientAtlas!2026',
+  }).user;
 
-  const supplierLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: { email: 'h.weber@eurotech-supply.de', password: 'SupplierEuro!2026' },
-  });
-  const supplierData = supplierLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const supplierUser = {
-    id: supplierData.userId,
-    email: supplierData.email,
-    role: 'FOURNISSEUR' as UserRoleCode,
-    sessionId: supplierData.sessionId,
-    companyName: supplierData.companyName,
-    mfaVerified: true,
-  };
+  const supplierUser = loginWithMfa(app, {
+    email: 'h.weber@eurotech-supply.de',
+    password: 'SupplierEuro!2026',
+  }).user;
 
-  const accountantLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: { email: 'c.dupont@tradelink-audit.fr', password: 'ComptableSecure!2026' },
-  });
-  const accountantData = accountantLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const accountantUser = {
-    id: accountantData.userId,
-    email: accountantData.email,
-    role: 'COMPTABLE' as UserRoleCode,
-    sessionId: accountantData.sessionId,
-    companyName: accountantData.companyName,
-    mfaVerified: true,
-  };
+  const accountantUser = loginWithMfa(app, {
+    email: 'c.dupont@tradelink-audit.fr',
+    password: 'ComptableSecure!2026',
+  }).user;
 
   // ==========================================================================
   // [COMM-01] Catalogue & Catégories trilingues avec Icônes 3D

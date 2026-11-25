@@ -238,7 +238,7 @@ export const TRADELINK_ACTOR_SPECIFICATIONS: Record<UserRoleCode, ActorRoleSpeci
     labelAr: 'عميل / مشتري مهني للشركات',
     publicRegistrationAllowed: true,
     requiresKyc: true,
-    mfaMandatory: false,
+    mfaMandatory: true,
     canCreateRoomLive: false, // Règle impérative : Le Client rejoint uniquement les salles autorisées
     canJoinInvitedRoomLive: true,
     sourceCommercialDataAccess: 'OWN_SCOPED',
@@ -270,7 +270,7 @@ export const TRADELINK_ACTOR_SPECIFICATIONS: Record<UserRoleCode, ActorRoleSpeci
     labelAr: 'مورد / مصدر صناعي للشركات',
     publicRegistrationAllowed: true,
     requiresKyc: true,
-    mfaMandatory: false,
+    mfaMandatory: true,
     canCreateRoomLive: true,
     canJoinInvitedRoomLive: true,
     sourceCommercialDataAccess: 'OWN_SCOPED',
@@ -302,7 +302,7 @@ export const TRADELINK_ACTOR_SPECIFICATIONS: Record<UserRoleCode, ActorRoleSpeci
     labelAr: 'ناقل / مشغل خدمات لوجستية',
     publicRegistrationAllowed: true,
     requiresKyc: true,
-    mfaMandatory: false,
+    mfaMandatory: true,
     canCreateRoomLive: true,
     canJoinInvitedRoomLive: true,
     sourceCommercialDataAccess: 'OWN_SCOPED',
@@ -332,7 +332,7 @@ export const TRADELINK_ACTOR_SPECIFICATIONS: Record<UserRoleCode, ActorRoleSpeci
     labelAr: 'محاسب / مدقق مالي',
     publicRegistrationAllowed: false, // Provisionné manuellement
     requiresKyc: false,
-    mfaMandatory: false,
+    mfaMandatory: true,
     canCreateRoomLive: true,
     canJoinInvitedRoomLive: true,
     sourceCommercialDataAccess: 'READ_ONLY_AUDIT', // Règle Stage 3 : Lecture seule sur données commerciales sources
@@ -362,7 +362,7 @@ export const TRADELINK_ACTOR_SPECIFICATIONS: Record<UserRoleCode, ActorRoleSpeci
     labelAr: 'وكيل الدعم والمساعدة التقنية',
     publicRegistrationAllowed: false, // Provisionné manuellement
     requiresKyc: false,
-    mfaMandatory: false,
+    mfaMandatory: true,
     canCreateRoomLive: true,
     canJoinInvitedRoomLive: true,
     sourceCommercialDataAccess: 'NONE', // Aucun accès libre aux mots de passe, moyens de paiement ou coffre KYC privé

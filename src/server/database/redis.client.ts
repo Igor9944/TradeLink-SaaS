@@ -43,7 +43,14 @@ const sharedCluster = globalScope[GLOBAL_REDIS_SYMBOL];
 export class TradeLinkRedisManager {
   private static ioRedisClient: Redis | null = null;
   private static isExternalRedisConnected = false;
-  private static defaultSessionTtlSec = Number(process.env.SESSION_TTL_SECONDS || 86400);
+
+  public static getSessionTtlSeconds(): number {
+    const rawStr = typeof process !== 'undefined' ? process.env?.SESSION_TTL_SECONDS : undefined;
+    if (!rawStr || rawStr.trim() === '') return 1800;
+    const raw = Number(rawStr);
+    const floored = Math.floor(raw);
+    return Number.isFinite(raw) && floored >= 1 ? floored : 1800;
+  }
 
   /**
    * Initialise la connexion au serveur Redis 7 externe via ioredis si REDIS_URL est disponible
@@ -202,12 +209,16 @@ export class TradeLinkRedisManager {
 
   public static setKey(key: string, value: string, ttlSeconds?: number): void {
     this.assertRedisAvailable();
-    const expiresAtMs = ttlSeconds && ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : null;
+    const normalizedTtl =
+      ttlSeconds !== undefined && Number.isFinite(ttlSeconds) && ttlSeconds > 0
+        ? Math.max(1, Math.floor(ttlSeconds))
+        : null;
+    const expiresAtMs = normalizedTtl !== null ? Date.now() + normalizedTtl * 1000 : null;
     sharedCluster.kvStore.set(key, { value, expiresAtMs });
 
     if (this.isExternalRedisConnected && this.ioRedisClient) {
-      if (ttlSeconds && ttlSeconds > 0) {
-        this.ioRedisClient.set(key, value, 'EX', ttlSeconds).catch(() => {});
+      if (normalizedTtl !== null) {
+        this.ioRedisClient.set(key, value, 'EX', normalizedTtl).catch(() => {});
       } else {
         this.ioRedisClient.set(key, value).catch(() => {});
       }
@@ -241,7 +252,7 @@ export class TradeLinkRedisManager {
     userId: string,
     sessionId: string,
     mfaVerified = true,
-    ttlSeconds = this.defaultSessionTtlSec
+    ttlSeconds = TradeLinkRedisManager.getSessionTtlSeconds()
   ): { previousRevokedSessionId: string | null } {
     const sessionKey = `tradelink:session:active:${userId}`;
     const previous = this.getKey(sessionKey);
@@ -280,7 +291,7 @@ export class TradeLinkRedisManager {
   public static setSessionMfaVerified(
     sessionId: string,
     verified: boolean,
-    ttlSeconds = this.defaultSessionTtlSec
+    ttlSeconds = TradeLinkRedisManager.getSessionTtlSeconds()
   ): void {
     this.setKey(`tradelink:session:mfa:${sessionId}`, verified ? '1' : '0', ttlSeconds);
   }

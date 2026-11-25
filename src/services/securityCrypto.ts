@@ -253,6 +253,9 @@ const FORBIDDEN_WEAK_PATTERNS = [
   'whsec_test_secret_key',
   'secret_key_v6',
   'replace_with',
+  'dev-local-metrics-token',
+  'tradelink-oauth-token-encryption-key-v6',
+  'tradelink-google-oauth-client-id',
 ];
 
 export function isWeakOrExposedSecret(value: string | undefined | null, minLength = 32): boolean {
@@ -358,6 +361,27 @@ export function validateProductionSecurityEnv(
 
     if (isWeakOrExposedSecret(env.STRIPE_SECRET_KEY, 24)) {
       errors.push('STRIPE_SECRET_KEY_MISSING_OR_WEAK: Clé secrète API Stripe (STRIPE_SECRET_KEY) absente ou compromise.');
+    }
+
+    if (
+      isWeakOrExposedSecret(env.METRICS_SCRAPE_TOKEN, 24) ||
+      env.METRICS_SCRAPE_TOKEN?.trim() === 'dev-local-metrics-token'
+    ) {
+      errors.push(
+        'METRICS_SCRAPE_TOKEN_MISSING_OR_WEAK: Jeton Prometheus (METRICS_SCRAPE_TOKEN) absent, < 24 caractères ou valeur de développement interdite.'
+      );
+    }
+
+    if (env.KMS_MASTER_KEY !== undefined && isWeakOrExposedSecret(env.KMS_MASTER_KEY, 32)) {
+      errors.push(
+        'KMS_MASTER_KEY_WEAK_OR_EXPOSED: Clé maître KMS (KMS_MASTER_KEY) < 32 caractères ou valeur exposée.'
+      );
+    }
+
+    if (env.GOOGLE_MEET_CLIENT_ID !== undefined && isWeakOrExposedSecret(env.GOOGLE_MEET_CLIENT_ID, 8)) {
+      errors.push(
+        'GOOGLE_MEET_CLIENT_ID_EXPOSED: GOOGLE_MEET_CLIENT_ID contient une valeur par défaut compromise.'
+      );
     }
   }
 
@@ -647,6 +671,9 @@ export interface JwtAccessPayload {
   role: UserRoleCode;
   sessionId: string;
   mfaVerified: boolean;
+  organizationId?: string;
+  companyId?: string;
+  companyName?: string;
   deviceId?: string;
   ttlSeconds?: number;
   iss?: string;
@@ -726,20 +753,29 @@ function getUserInvalidatedBeforeFromCluster(userId: string): number | undefined
 let cachedJwtSecret: string | null = null;
 
 function getJwtSecret(): string {
-  if (cachedJwtSecret) return cachedJwtSecret;
-
+  const isProd = typeof process !== 'undefined' && process.env?.NODE_ENV === 'production';
   const rawEnvSecret =
     (typeof process !== 'undefined' &&
       (process.env?.JWT_SECRET || process.env?.JWT_ACCESS_SECRET || process.env?.SERVER_JWT_SECRET)) ||
     '';
   const envSecret = rawEnvSecret.trim() || null;
 
-  if (envSecret && !isWeakOrExposedSecret(envSecret, 32)) {
-    cachedJwtSecret = envSecret;
-    return cachedJwtSecret;
+  if (isProd) {
+    if (isWeakOrExposedSecret(envSecret, 32)) {
+      throw new Error(
+        'FATAL_SECURITY_CONFIG_ERROR: Secret JWT_SECRET absent, < 32 caractères ou compromis en environnement de production.'
+      );
+    }
+    return envSecret!;
   }
 
-  // Génération d'une clé cryptographique aléatoire de 256 bits (32 octets)
+  if (envSecret && !isWeakOrExposedSecret(envSecret, 32)) {
+    return envSecret;
+  }
+
+  if (cachedJwtSecret) return cachedJwtSecret;
+
+  // En développement/test uniquement : génération d'une clé cryptographique aléatoire de 256 bits (32 octets)
   const randomSecret = bytesToHex(getSecureRandomBytes(32));
   cachedJwtSecret = randomSecret;
   return cachedJwtSecret;

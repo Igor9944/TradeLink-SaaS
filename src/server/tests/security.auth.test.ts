@@ -22,6 +22,7 @@ import {
   verifyJwtAccessToken,
   verifyPasswordArgon2id,
 } from '../../services/securityCrypto';
+import { loginWithMfa } from './helpers/authTestHelper';
 
 export interface SecurityTestAssertionResult {
   testId: string;
@@ -630,20 +631,12 @@ export function runSecurityAndAuthTests(): {
       correlationId: 'sec-corr-07-otp-cb',
       ipAddress: '41.214.0.99',
     });
-    const loginClientB = app.handleRequest({
-      method: 'POST',
-      path: '/api/v1/auth/login',
-      headers: {},
-      query: {},
-      params: {},
-      body: {
-        email: 'autre.client@concurrent.ma',
-        password: 'ClientB!Strong2026',
-      },
+    const clientBAuth = loginWithMfa(app, {
+      email: 'autre.client@concurrent.ma',
+      password: 'ClientB!Strong2026',
       correlationId: 'sec-corr-07-cb',
       ipAddress: '41.214.0.99',
     });
-    const clientBSession = loginClientB.body.data as { userId: string; sessionId: string };
 
     // 7a. Client B tente de lire la commande ord-101 appartenant à Client A -> 403 RESOURCE_OWNERSHIP_VIOLATION
     const idorOrderAttempt = app.handleRequest({
@@ -655,13 +648,7 @@ export function runSecurityAndAuthTests(): {
       body: {},
       correlationId: 'sec-corr-07-idor-order',
       ipAddress: '41.214.0.99',
-      user: {
-        id: clientBSession.userId,
-        email: 'autre.client@concurrent.ma',
-        role: 'CLIENT',
-        sessionId: clientBSession.sessionId,
-        companyName: 'Concurrent SARL',
-      },
+      user: clientBAuth.user,
     });
 
     // 7b. Client B tente de révoquer l'appareil de Client A -> 403 RESOURCE_OWNERSHIP_VIOLATION
@@ -674,13 +661,7 @@ export function runSecurityAndAuthTests(): {
       body: {},
       correlationId: 'sec-corr-07-idor-device',
       ipAddress: '41.214.0.99',
-      user: {
-        id: clientBSession.userId,
-        email: 'autre.client@concurrent.ma',
-        role: 'CLIENT',
-        sessionId: clientBSession.sessionId,
-        companyName: 'Concurrent SARL',
-      },
+      user: clientBAuth.user,
     });
 
     // 7c. Fournisseur B tente de supprimer le produit prd-001 appartenant à Fournisseur A (usr-supp-01) -> 403 RESOURCE_OWNERSHIP_VIOLATION
@@ -713,20 +694,12 @@ export function runSecurityAndAuthTests(): {
       correlationId: 'sec-corr-07-otp-sb',
       ipAddress: '192.0.2.99',
     });
-    const loginSupplierB = app.handleRequest({
-      method: 'POST',
-      path: '/api/v1/auth/login',
-      headers: {},
-      query: {},
-      params: {},
-      body: {
-        email: 'intruder@other-supplier.de',
-        password: 'SupplierB!Strong2026',
-      },
+    const suppBAuth = loginWithMfa(app, {
+      email: 'intruder@other-supplier.de',
+      password: 'SupplierB!Strong2026',
       correlationId: 'sec-corr-07-sb',
       ipAddress: '192.0.2.99',
     });
-    const suppBSession = loginSupplierB.body.data as { userId: string; sessionId: string };
 
     const idorProductDeleteAttempt = app.handleRequest({
       method: 'DELETE',
@@ -737,13 +710,7 @@ export function runSecurityAndAuthTests(): {
       body: {},
       correlationId: 'sec-corr-07-idor-prod',
       ipAddress: '192.0.2.99',
-      user: {
-        id: suppBSession.userId,
-        email: 'intruder@other-supplier.de',
-        role: 'FOURNISSEUR',
-        sessionId: suppBSession.sessionId,
-        companyName: 'Other Supplier GmbH',
-      },
+      user: suppBAuth.user,
     });
 
     // 7d. Un compte encore à l'état VISITEUR (non validé par OTP) tente de passer une commande B2B -> 403 VISITOR_ACCOUNT_PENDING_APPROVAL

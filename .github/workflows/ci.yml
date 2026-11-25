@@ -139,6 +139,9 @@ jobs:
       - name: 9.5. Lot 9 Security Regression & Prod Bundle Guard (R1)
         run: pnpm run test:lot9-security
 
+      - name: 9.6. Lot 12 Multi-Tenant Organization & Security Isolation (M2)
+        run: pnpm run test:lot12-multitenant
+
       - name: 10. Authentication, RBAC & Security Tests (R1)
         run: pnpm run test:security
 

@@ -5,6 +5,8 @@
 // ============================================================================
 
 import crypto from 'node:crypto';
+import Decimal from 'decimal.js';
+import { z } from 'zod';
 import {
   AppError,
   checkIdempotencyCache,
@@ -67,6 +69,99 @@ import {
 } from '../../services/circuitBreaker';
 import { TradeLinkPostgresManager } from '../database/prisma.client';
 import { TradeLinkRedisManager } from '../database/redis.client';
+
+const isValidFiniteDecimal = (val: string | number, opts?: { positive?: boolean }): boolean => {
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return false;
+    return opts?.positive ? val > 0 : val >= 0;
+  }
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  try {
+    const dec = new Decimal(trimmed);
+    if (dec.isNaN() || !dec.isFinite()) return false;
+    return opts?.positive ? dec.gt(0) : dec.gte(0);
+  } catch {
+    return false;
+  }
+};
+
+const DocumentPartyZodSchema = z
+  .object({
+    companyName: z.string().trim().min(1),
+    address: z.string().optional(),
+    city: z.string().optional(),
+    country: z.string().optional(),
+    email: z.string().optional(),
+    taxId: z.string().optional(),
+    registrationNumber: z.string().optional(),
+  })
+  .passthrough();
+
+const DocumentLineZodSchema = z
+  .object({
+    sku: z.string().trim().min(1),
+    description: z.union([z.record(z.string(), z.string()), z.string().trim().min(1)]),
+    quantity: z
+      .union([z.number(), z.string()])
+      .refine((v) => isValidFiniteDecimal(v, { positive: true }), {
+        message: 'quantity must be a finite positive number',
+      }),
+    unit: z.string().trim().min(1).optional(),
+    unitPrice: z
+      .union([z.string(), z.number()])
+      .refine((v) => isValidFiniteDecimal(v), {
+        message: 'unitPrice must be a valid non-negative decimal',
+      }),
+    discountPct: z
+      .union([z.string(), z.number()])
+      .refine((v) => isValidFiniteDecimal(v), {
+        message: 'discountPct must be a valid non-negative decimal',
+      })
+      .optional(),
+    taxRatePct: z
+      .union([z.string(), z.number()])
+      .refine((v) => isValidFiniteDecimal(v), {
+        message: 'taxRatePct must be a valid non-negative decimal',
+      })
+      .optional(),
+    hsCode: z.string().optional(),
+  })
+  .passthrough();
+
+const CommercialDocumentCreateZodSchema = z
+  .object({
+    documentType: z.enum([
+      'QUOTE',
+      'PURCHASE_ORDER',
+      'ORDER_CONFIRMATION',
+      'COMMERCIAL_INVOICE',
+      'CREDIT_NOTE',
+      'PAYMENT_RECEIPT',
+      'DELIVERY_NOTE',
+      'TRANSPORT_DOCUMENT',
+    ]),
+    jurisdiction: z.enum(['FR_UE', 'MA', 'TN', 'AE_GCC', 'INTL_EXPORT']).optional(),
+    issuer: DocumentPartyZodSchema,
+    recipient: DocumentPartyZodSchema,
+    carrier: DocumentPartyZodSchema.optional(),
+    lines: z.array(DocumentLineZodSchema).min(1),
+    shippingAmount: z
+      .union([z.string(), z.number()])
+      .refine((v) => isValidFiniteDecimal(v), {
+        message: 'shippingAmount must be a valid non-negative decimal',
+      })
+      .optional(),
+    validityDays: z.number().int().positive().optional(),
+    dueInDays: z.number().int().positive().optional(),
+    shipmentId: z.string().trim().min(1).optional(),
+    trackingNumber: z.string().trim().min(1).optional(),
+    orderId: z.string().trim().min(1).optional(),
+    orderNumber: z.string().trim().optional(),
+    quoteId: z.string().trim().min(1).optional(),
+    quoteNumber: z.string().trim().optional(),
+  })
+  .passthrough();
 
 export class TradeLinkApiApplication {
   private readonly services: TradeLinkDomainServices;
@@ -379,7 +474,8 @@ export class TradeLinkApiApplication {
         ipAddress: ctx.ipAddress,
       });
 
-      const sessionCookie = `tradelink_session=${sessionData.accessToken}; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Strict`;
+      const sessionTtlSec = TradeLinkRedisManager.getSessionTtlSeconds();
+      const sessionCookie = `tradelink_session=${sessionData.accessToken}; Path=/; Max-Age=${sessionTtlSec}; HttpOnly; Secure; SameSite=Strict`;
 
       return this.ok(ctx, sessionData, 200, undefined, {
         'Set-Cookie': sessionCookie,
@@ -413,6 +509,8 @@ export class TradeLinkApiApplication {
             role: user.role,
             sessionId: user.sessionId,
             companyName: user.companyName,
+            organizationId: user.organizationId,
+            companyId: user.companyId ?? user.organizationId,
             mfaVerified: Boolean(user.mfaVerified),
           },
         },
@@ -488,7 +586,10 @@ export class TradeLinkApiApplication {
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
-      return this.ok(ctx, verified, 200);
+      const sessionTtlSec = TradeLinkRedisManager.getSessionTtlSeconds();
+      return this.ok(ctx, verified, 200, undefined, {
+        'Set-Cookie': `tradelink_session=${verified.accessToken}; Path=/; Max-Age=${sessionTtlSec}; HttpOnly; Secure; SameSite=Strict`,
+      });
     }
 
     // 2E. Rotation des Refresh Tokens & Détection de vol de jeton
@@ -499,7 +600,10 @@ export class TradeLinkApiApplication {
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
-      return this.ok(ctx, rotated, 200);
+      const sessionTtlSec = TradeLinkRedisManager.getSessionTtlSeconds();
+      return this.ok(ctx, rotated, 200, undefined, {
+        'Set-Cookie': `tradelink_session=${rotated.accessToken}; Path=/; Max-Age=${sessionTtlSec}; HttpOnly; Secure; SameSite=Strict`,
+      });
     }
 
     // 2F. Mot de passe oublié & Réinitialisation sécurisée à usage unique
@@ -615,7 +719,10 @@ export class TradeLinkApiApplication {
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
-      return this.ok(ctx, res, 200);
+      const sessionTtlSec = TradeLinkRedisManager.getSessionTtlSeconds();
+      return this.ok(ctx, res, 200, undefined, {
+        'Set-Cookie': `tradelink_session=${res.accessToken}; Path=/; Max-Age=${sessionTtlSec}; HttpOnly; Secure; SameSite=Strict`,
+      });
     }
 
     // Gouvernance des 7 acteurs (Spécifications et permissions serveur)
@@ -1464,7 +1571,7 @@ export class TradeLinkApiApplication {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
       const pagination = validatePaginationAndFilters(ctx.query);
-      const res = this.repo.getActiveOrdersForActor(user.id, user.role, pagination);
+      const res = this.repo.getActiveOrdersForActor(user.id, user.role, pagination, user.organizationId);
       return this.ok(ctx, res.items, 200, {
         page: res.page,
         limit: res.limit,
@@ -1558,9 +1665,19 @@ export class TradeLinkApiApplication {
       if (!order) {
         throw new AppError(404, 'ORDER_NOT_FOUND', 'Commande introuvable.');
       }
+      const orderWithOrg = order as typeof order & { organizationId?: string; supplierOrganizationId?: string };
+      const isClientOwner =
+        user.role === 'CLIENT' &&
+        (order.clientId === user.id || (Boolean(user.organizationId) && orderWithOrg.organizationId === user.organizationId));
+      const isSupplierOwner =
+        user.role === 'FOURNISSEUR' &&
+        (order.supplierId === user.id ||
+          (Boolean(user.organizationId) &&
+            (orderWithOrg.supplierOrganizationId === user.organizationId ||
+              orderWithOrg.organizationId === user.organizationId)));
       if (
-        (user.role === 'CLIENT' && order.clientId !== user.id) ||
-        (user.role === 'FOURNISSEUR' && order.supplierId !== user.id)
+        (user.role === 'CLIENT' && !isClientOwner) ||
+        (user.role === 'FOURNISSEUR' && !isSupplierOwner)
       ) {
         throw new AppError(
           403,
@@ -1600,14 +1717,24 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/quotes') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
-      const allQuotes = this.repo.getSnapshot().quotes;
+      const allQuotes = this.repo.getSnapshot().quotes as Array<
+        ReturnType<TradeLinkRepositoryStore['getSnapshot']>['quotes'][number] & {
+          organizationId?: string;
+          supplierOrganizationId?: string;
+        }
+      >;
       const scoped =
         user.role === 'ADMIN' || user.role === 'COMPTABLE'
           ? allQuotes
           : user.role === 'CLIENT'
-          ? allQuotes.filter((q) => q.clientId === user.id)
+          ? allQuotes.filter((q) => q.clientId === user.id || (Boolean(user.organizationId) && q.organizationId === user.organizationId))
           : user.role === 'FOURNISSEUR'
-          ? allQuotes.filter((q) => q.supplierId === user.id)
+          ? allQuotes.filter(
+              (q) =>
+                q.supplierId === user.id ||
+                (Boolean(user.organizationId) &&
+                  (q.supplierOrganizationId === user.organizationId || q.organizationId === user.organizationId))
+            )
           : [];
       return this.ok(ctx, scoped);
     }
@@ -1671,10 +1798,22 @@ export class TradeLinkApiApplication {
       if (!quote) {
         throw new AppError(404, 'QUOTE_NOT_FOUND', 'Devis introuvable.');
       }
+      const quoteWithOrg = quote as typeof quote & { organizationId?: string; supplierOrganizationId?: string };
+      const resolvedOwnerId =
+        user.role === 'CLIENT'
+          ? user.organizationId && quoteWithOrg.organizationId === user.organizationId
+            ? user.id
+            : quote.clientId
+          : user.role === 'FOURNISSEUR'
+          ? user.organizationId &&
+            (quoteWithOrg.supplierOrganizationId === user.organizationId || quoteWithOrg.organizationId === user.organizationId)
+            ? user.id
+            : quote.supplierId
+          : undefined;
       enforceRBACAndOwnership(
         ctx,
         ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN'],
-        user.role === 'CLIENT' ? quote.clientId : user.role === 'FOURNISSEUR' ? quote.supplierId : undefined
+        resolvedOwnerId
       );
       return this.ok(ctx, quote);
     }
@@ -1753,13 +1892,22 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/invoices') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
-      const allInvoices = this.repo.getSnapshot().invoices;
+      const allInvoices = this.repo.getSnapshot().invoices as Array<
+        ReturnType<TradeLinkRepositoryStore['getSnapshot']>['invoices'][number] & {
+          organizationId?: string;
+          supplierOrganizationId?: string;
+        }
+      >;
       const scoped =
         user.role === 'ADMIN' || user.role === 'COMPTABLE'
           ? allInvoices
           : user.role === 'CLIENT'
-          ? allInvoices.filter((i) => i.clientId === user.id)
-          : allInvoices.filter((i) => i.supplierId === user.id);
+          ? allInvoices.filter((i) => i.clientId === user.id || (Boolean(user.organizationId) && i.organizationId === user.organizationId))
+          : allInvoices.filter(
+              (i) =>
+                i.supplierId === user.id ||
+                (Boolean(user.organizationId) && i.supplierOrganizationId === user.organizationId)
+            );
       return this.ok(ctx, scoped);
     }
 
@@ -1884,14 +2032,23 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/payments') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
-      const allPayments = this.repo.getSnapshot().payments;
+      const allPayments = this.repo.getSnapshot().payments as Array<
+        ReturnType<TradeLinkRepositoryStore['getSnapshot']>['payments'][number] & {
+          organizationId?: string;
+          supplierOrganizationId?: string;
+        }
+      >;
       const scoped =
         user.role === 'ADMIN' || user.role === 'COMPTABLE'
           ? allPayments
           : user.role === 'CLIENT'
-          ? allPayments.filter((p) => p.clientId === user.id)
+          ? allPayments.filter((p) => p.clientId === user.id || (Boolean(user.organizationId) && p.organizationId === user.organizationId))
           : user.role === 'FOURNISSEUR'
-          ? allPayments.filter((p) => p.supplierId === user.id)
+          ? allPayments.filter(
+              (p) =>
+                p.supplierId === user.id ||
+                (Boolean(user.organizationId) && p.supplierOrganizationId === user.organizationId)
+            )
           : [];
       return this.ok(ctx, scoped);
     }
@@ -2349,11 +2506,12 @@ export class TradeLinkApiApplication {
     // 6.1. Liste des salles accessibles ou invitations spécifiques
     if (method === 'GET' && (path === '/api/v1/rooms' || path === '/api/v1/rooms/invitations')) {
       const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
       if (path === '/api/v1/rooms/invitations' || ctx.query?.scope === 'invitations') {
         const invitations = this.services.listUserInvitationsService(user.id, user.email);
         return this.ok(ctx, invitations, 200);
       }
-      const rooms = this.services.listAccessibleRoomsService(user.id, user.role);
+      const rooms = this.services.listAccessibleRoomsService(user.id, user.role, user.organizationId);
       return this.ok(ctx, rooms, 200);
     }
 
@@ -3548,8 +3706,9 @@ export class TradeLinkApiApplication {
 
     // 24C. État de la file d'attente OCR
     if (method === 'GET' && path === '/api/v1/ocr/queue') {
-      requireAuthenticatedSession(ctx);
-      const status = this.services.getOcrQueueStatusService();
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
+      const status = this.services.getOcrQueueStatusService(user);
       return this.ok(ctx, status, 200);
     }
 
@@ -3788,26 +3947,51 @@ export class TradeLinkApiApplication {
     // 26B. Création d'un document commercial
     if (method === 'POST' && path === '/api/v1/documents') {
       const user = requireAuthenticatedSession(ctx);
-      const b = ctx.body || {};
+      if (user.role === 'COMPTABLE') {
+        throw new AppError(
+          403,
+          'COMPTABLE_STAGE3_READONLY_SOURCE_DATA',
+          'Le profil COMPTABLE est en lecture seule sur les documents légaux.'
+        );
+      }
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN']);
+      const b = parseWithZod(
+        CommercialDocumentCreateZodSchema,
+        ctx.body ?? {},
+        'INVALID_DOCUMENT_PAYLOAD'
+      );
       const doc = this.services.createCommercialDocumentService({
         actor: user,
         documentType: b.documentType,
-        jurisdiction: b.jurisdiction,
-        issuer: b.issuer,
-        recipient: b.recipient,
-        carrier: b.carrier,
-        lines: b.lines || [],
+        jurisdiction: b.jurisdiction ?? 'FR_UE',
+        issuer: b.issuer as any,
+        recipient: b.recipient as any,
+        carrier: b.carrier as any,
+        lines: b.lines.map((l) => ({
+          ...l,
+          description:
+            typeof l.description === 'string'
+              ? { fr: l.description, en: l.description, ar: l.description }
+              : l.description,
+          quantity: Number(l.quantity),
+          unit: l.unit || 'UNIT',
+          unitPrice: String(l.unitPrice),
+          discountPct: l.discountPct !== undefined ? String(l.discountPct) : undefined,
+          taxRatePct: l.taxRatePct !== undefined ? String(l.taxRatePct) : undefined,
+        })) as any,
         orderId: b.orderId,
         orderNumber: b.orderNumber,
         quoteId: b.quoteId,
         quoteNumber: b.quoteNumber,
-        shippingAmount: b.shippingAmount,
-        currency: b.currency,
+        shipmentId: b.shipmentId,
+        trackingNumber: b.trackingNumber,
+        shippingAmount: b.shippingAmount !== undefined ? String(b.shippingAmount) : undefined,
+        currency: b.currency as string | undefined,
         validityDays: b.validityDays,
         dueInDays: b.dueInDays,
-        incoterm: b.incoterm,
-        incotermLocation: b.incotermLocation,
-        transportDetails: b.transportDetails,
+        incoterm: b.incoterm as string | undefined,
+        incotermLocation: b.incotermLocation as string | undefined,
+        transportDetails: b.transportDetails as any,
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });

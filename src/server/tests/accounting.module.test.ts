@@ -13,8 +13,9 @@
 
 import { TradeLinkRepositoryStore } from '../repositories/domain.repositories';
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
+import { loginWithMfa } from './helpers/authTestHelper';
 import { ServerRequestContext, ServerResponsePayload } from '../middlewares/errorAndSecurity.middleware';
-import { InvoiceRecord, PaymentRecord, UserRoleCode } from '../../types';
+import { InvoiceRecord, PaymentRecord } from '../../types';
 import Decimal from 'decimal.js';
 
 function assert(condition: boolean, message: string) {
@@ -103,21 +104,11 @@ export function runAccountingModuleTests(): { passed: number; results: string[] 
     return app.handleRequest(ctx);
   };
 
-  // 1. Initialisation des sessions actives via /api/v1/auth/login (Argon2id)
-  const accountantLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: { email: 'c.dupont@tradelink-audit.fr', password: 'ComptableSecure!2026' },
-  });
-  const accountantData = accountantLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const accountantUser = {
-    id: accountantData.userId,
-    email: accountantData.email,
-    role: 'COMPTABLE' as UserRoleCode,
-    sessionId: accountantData.sessionId,
-    companyName: accountantData.companyName,
-    mfaVerified: true,
-  };
+  // 1. Initialisation des sessions actives via /api/v1/auth/login + MFA TOTP
+  const accountantUser = loginWithMfa(app, {
+    email: 'c.dupont@tradelink-audit.fr',
+    password: 'ComptableSecure!2026',
+  }).user;
 
   // ==========================================================================
   // [ACCT-01] Plans comptables configurables par juridiction (PCG, IFRS, OHADA)

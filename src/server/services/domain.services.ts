@@ -182,6 +182,8 @@ import {
 import { ImportExportEngine } from '../../services/importExportEngine';
 import {
   BillingDocumentEngine,
+  BillingDocumentError,
+  ScopedCommercialDocumentRecord,
 } from '../../services/billingDocumentEngine';
 import {
   defaultStockEngine,
@@ -315,6 +317,7 @@ export interface RegisteredAccountRecord {
   locale?: 'fr' | 'en' | 'ar';
   themePreference?: 'system' | 'light' | 'dark';
   companyId?: string;
+  organizationId?: string;
 }
 
 export interface PhoneOtpChallengeRecord {
@@ -417,6 +420,32 @@ export class TradeLinkDomainServices {
     }
   }
 
+  private resolveAccountOrganizationId(acc?: RegisteredAccountRecord): string | undefined {
+    if (!acc) return undefined;
+    if (acc.organizationId) return acc.organizationId;
+    if (acc.companyId) return acc.companyId;
+    const comp = this.companyEngine.findCompanyByUserId(acc.userId, acc.email);
+    if (comp) return comp.id;
+    return undefined;
+  }
+
+  private resolveActorOrganizationId(actor?: {
+    id: string;
+    email?: string;
+    organizationId?: string;
+    companyId?: string;
+  }): string | undefined {
+    if (!actor) return undefined;
+    if (actor.organizationId) return actor.organizationId;
+    if (actor.companyId) return actor.companyId;
+    const acc = this.findAccountByIdOrEmail(actor.id) ?? (actor.email ? this.accountsByEmail.get(actor.email.trim().toLowerCase()) : undefined);
+    if (acc?.organizationId || acc?.companyId) {
+      return acc.organizationId ?? acc.companyId;
+    }
+    const comp = this.companyEngine.findCompanyByUserId(actor.id, actor.email);
+    return comp?.id;
+  }
+
   private seedProvisionedAccounts(): void {
     const adminSecret = generateTotpSecretBase32('usr-admin-01-tradelink-v6');
     this.accountsByEmail.set('k.benali@tradelink-global.com', {
@@ -439,6 +468,8 @@ export class TradeLinkDomainServices {
       mfaEnabled: true,
       mfaSecretBase32: adminSecret,
       failedLoginAttempts: 0,
+      companyId: 'org-tradelink-hq',
+      organizationId: 'org-tradelink-hq',
       createdAt: '2026-01-01T00:00:00Z',
     });
 
@@ -464,6 +495,8 @@ export class TradeLinkDomainServices {
       kycStatus: 'VALIDATED',
       mfaEnabled: false,
       failedLoginAttempts: 0,
+      companyId: 'comp-atlas-01',
+      organizationId: 'comp-atlas-01',
       createdAt: '2026-02-10T00:00:00Z',
     });
 
@@ -486,6 +519,8 @@ export class TradeLinkDomainServices {
       kycStatus: 'VALIDATED',
       mfaEnabled: false,
       failedLoginAttempts: 0,
+      companyId: 'comp-eurotech-01',
+      organizationId: 'comp-eurotech-01',
       createdAt: '2026-02-12T00:00:00Z',
     });
 
@@ -511,6 +546,8 @@ export class TradeLinkDomainServices {
       kycStatus: 'VALIDATED',
       mfaEnabled: false,
       failedLoginAttempts: 0,
+      companyId: 'comp-logis-01',
+      organizationId: 'comp-logis-01',
       createdAt: '2026-02-14T00:00:00Z',
     });
 
@@ -533,6 +570,8 @@ export class TradeLinkDomainServices {
       kycStatus: 'VALIDATED',
       mfaEnabled: false,
       failedLoginAttempts: 0,
+      companyId: 'org-tradelink-hq',
+      organizationId: 'org-tradelink-hq',
       createdAt: '2026-02-15T00:00:00Z',
     });
 
@@ -555,6 +594,8 @@ export class TradeLinkDomainServices {
       kycStatus: 'VALIDATED',
       mfaEnabled: false,
       failedLoginAttempts: 0,
+      companyId: 'org-tradelink-hq',
+      organizationId: 'org-tradelink-hq',
       createdAt: '2026-02-16T00:00:00Z',
     });
   }
@@ -653,7 +694,8 @@ export class TradeLinkDomainServices {
       throw new AppError(409, 'EMAIL_ALREADY_REGISTERED', 'Un compte existe déjà avec cet email.');
     }
 
-    const userId = `usr-vis-${Date.now().toString(36)}`;
+    const userId = `usr-vis-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+    const orgId = `org-${userId}`;
     const passwordHashArgon2id = hashPasswordArgon2id(params.password);
     const targetRole: UserRoleCode =
       params.requestedRole === 'FOURNISSEUR'
@@ -667,6 +709,18 @@ export class TradeLinkDomainServices {
     ).trim() || params.companyName.trim();
 
     const nowIso = new Date().toISOString();
+
+    this.repo.upsertOrganization({
+      id: orgId,
+      name: params.companyName.trim(),
+      slug: `${params.companyName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'org'}-${userId}`,
+      type: targetRole === 'FOURNISSEUR' ? 'SUPPLIER' : targetRole === 'TRANSPORTEUR' ? 'CARRIER' : 'BUYER',
+      status: 'PENDING_KYC',
+      country: params.country.trim().slice(0, 8) || 'MA',
+      taxId: params.taxId?.trim() ?? null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
 
     // Le demandeur démarre à l'état pré-client VISITEUR jusqu'à vérification OTP et approbation
     const record: RegisteredAccountRecord = {
@@ -690,6 +744,8 @@ export class TradeLinkDomainServices {
       kycStatus: 'PENDING_OTP',
       mfaEnabled: false,
       failedLoginAttempts: 0,
+      companyId: orgId,
+      organizationId: orgId,
       termsAcceptedAt: nowIso,
       privacyAcceptedAt: nowIso,
       createdAt: nowIso,
@@ -737,11 +793,13 @@ export class TradeLinkDomainServices {
       });
     });
 
+    const hideSandboxCodes = process.env.NODE_ENV === 'production' || this.repo.isProductionDatabaseConnected;
     return {
       userId,
       email: normalizedEmail,
       fullName: resolvedFullName,
       companyName: record.companyName,
+      organizationId: record.organizationId,
       role: record.role,
       requestedRole: record.requestedRole,
       kycStatus: record.kycStatus,
@@ -751,9 +809,9 @@ export class TradeLinkDomainServices {
       passwordHashAlgorithm: 'Argon2id (v=19, m=65536, t=3, p=4)',
       otpIssued: true,
       otpExpiresInSeconds: 600,
-      sandboxOtpCode: this.repo.isProductionDatabaseConnected ? undefined : otpCode,
+      sandboxOtpCode: hideSandboxCodes ? undefined : otpCode,
       phoneOtpIssued: Boolean(phoneOtpCode),
-      sandboxPhoneOtpCode: this.repo.isProductionDatabaseConnected ? undefined : phoneOtpCode,
+      sandboxPhoneOtpCode: hideSandboxCodes ? undefined : phoneOtpCode,
     };
   }
 
@@ -810,6 +868,16 @@ export class TradeLinkDomainServices {
     if (params.approveClientOnboarding !== false) {
       account.role = account.requestedRole;
       account.kycStatus = 'SUBMITTED';
+      if (account.organizationId) {
+        const existingOrg = this.repo.findOrganizationById(account.organizationId);
+        if (existingOrg) {
+          this.repo.upsertOrganization({
+            ...existingOrg,
+            status: 'ACTIVE',
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
     }
 
     this.repo.executeTransaction((tx) => {
@@ -1102,6 +1170,7 @@ export class TradeLinkDomainServices {
     const resolvedUserId = account.userId;
     const resolvedRole = account.role;
     const resolvedCompany = account.companyName;
+    const resolvedOrgId = this.resolveAccountOrganizationId(account);
 
     // Journalisation tentative réussie
     this.repo.recordLoginAttempt({
@@ -1113,19 +1182,21 @@ export class TradeLinkDomainServices {
       correlationId: params.correlationId,
     });
 
-    // MFA obligatoire pour tout compte Administrateur (flux 2 étapes ou vérification directe par mfaCode)
+    // MFA obligatoire en session pour tous les rôles opérationnels (hors VISITEUR)
     let mfaVerified = true;
-    if (resolvedRole === 'ADMIN') {
+    if (resolvedRole !== 'VISITEUR') {
       if (params.mfaCode) {
         if (!account.mfaSecretBase32 || !verifyTotpCode(account.mfaSecretBase32, params.mfaCode)) {
-          throw new AppError(401, 'AUTH_INVALID_MFA_TOTP', 'Code TOTP Administrateur invalide.');
+          throw new AppError(401, 'AUTH_INVALID_MFA_TOTP', 'Code TOTP MFA invalide.');
         }
+        account.mfaEnabled = true;
         mfaVerified = true;
       } else {
         mfaVerified = false;
       }
     }
 
+    const sessionTtlSeconds = TradeLinkRedisManager.getSessionTtlSeconds();
     const newSessionId = `sess-redis-${crypto.randomBytes(24).toString('hex')}`;
     const { previousRevokedSessionId } = registerSingleActiveSession(
       resolvedUserId,
@@ -1169,19 +1240,24 @@ export class TradeLinkDomainServices {
       isCurrent: true,
       isRevoked: false,
       createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+      expiresAt: new Date(Date.now() + sessionTtlSeconds * 1000).toISOString(),
       lastActiveAt: new Date().toISOString(),
     });
 
-    const accessToken = signJwtAccessToken({
-      sub: resolvedUserId,
-      email: normalizedEmail,
-      role: resolvedRole,
-      sessionId: newSessionId,
-      mfaVerified,
-      deviceId,
-      ttlSeconds: 900,
-    });
+    const accessToken = signJwtAccessToken(
+      {
+        sub: resolvedUserId,
+        email: normalizedEmail,
+        role: resolvedRole,
+        sessionId: newSessionId,
+        mfaVerified,
+        organizationId: resolvedOrgId,
+        companyId: resolvedOrgId,
+        companyName: resolvedCompany,
+        deviceId,
+      },
+      Math.min(900, sessionTtlSeconds)
+    );
 
     const refreshToken = `rt-rot-${crypto.randomBytes(32).toString('hex')}`;
     this.refreshTokens.set(refreshToken, {
@@ -1236,9 +1312,11 @@ export class TradeLinkDomainServices {
       email: normalizedEmail,
       role: resolvedRole,
       companyName: resolvedCompany,
+      organizationId: resolvedOrgId,
+      companyId: resolvedOrgId,
       sessionId: newSessionId,
       previousRevokedSessionId,
-      mfaRequired: resolvedRole === 'ADMIN',
+      mfaRequired: resolvedRole !== 'VISITEUR',
       mfaVerified,
       accessToken,
       refreshToken,
@@ -1265,12 +1343,15 @@ export class TradeLinkDomainServices {
       };
     }
 
-    if (params.role === 'ADMIN' && params.mfaVerified === false) {
+    if (params.role !== 'VISITEUR' && params.mfaVerified === false) {
       return {
-        targetPath: '/admin/mfa-challenge',
+        targetPath: params.role === 'ADMIN' ? '/admin/mfa-challenge' : '/mfa-challenge',
         role: params.role,
         accountStatus: 'PENDING_MFA',
-        reason: 'Double authentification TOTP requise pour l’administration.',
+        reason:
+          params.role === 'ADMIN'
+            ? 'Double authentification TOTP requise pour l’administration.'
+            : 'Double authentification TOTP obligatoire pour activer votre session.',
       };
     }
 
@@ -1362,11 +1443,23 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }) {
+    const userSessions = this.repo.getUserSessions(params.userId);
+    const ownedSession = userSessions.find((s) => s.id === params.targetSessionId);
+    if (!ownedSession) {
+      throw new AppError(
+        403,
+        'RESOURCE_OWNERSHIP_VIOLATION',
+        'Protection IDOR : vous ne pouvez révoquer que vos propres sessions.'
+      );
+    }
+
     const revoked = this.repo.revokeUserSession(params.targetSessionId, 'USER_REQUESTED_REVOCATION');
     this.repo.revokeRefreshTokensForSession(params.targetSessionId);
 
     // Si la session révoquée est la session active, la retirer de la mémoire active
-    revokeUserActiveSession(params.userId);
+    if (TradeLinkRedisManager.getActiveSessionForUser(params.userId) === params.targetSessionId) {
+      revokeUserActiveSession(params.userId);
+    }
 
     this.repo.executeTransaction((tx) => {
       tx.auditLogs.unshift({
@@ -1501,7 +1594,6 @@ export class TradeLinkDomainServices {
 
     if (account) {
       account.mfaSecretBase32 = secretBase32;
-      account.mfaEnabled = true;
     }
 
     const otpauthUri = buildOtpAuthUri(normalizedEmail, secretBase32);
@@ -1525,8 +1617,14 @@ export class TradeLinkDomainServices {
   }) {
     const normalizedEmail = params.user.email.trim().toLowerCase();
     const account = this.accountsByEmail.get(normalizedEmail);
-    const secretBase32 =
-      account?.mfaSecretBase32 ?? generateTotpSecretBase32(`${params.user.id}-${normalizedEmail}`);
+    const secretBase32 = account?.mfaSecretBase32;
+    if (!secretBase32) {
+      throw new AppError(
+        400,
+        'MFA_NOT_CONFIGURED',
+        'Configuration MFA TOTP non initialisée. Veuillez appeler /api/v1/auth/mfa/setup avant la vérification.'
+      );
+    }
 
     const check = verifyTotpCode(secretBase32, params.code);
     if (!check) {
@@ -1542,23 +1640,33 @@ export class TradeLinkDomainServices {
           result: 'DENIED',
           correlationId: params.correlationId,
           ipAddress: params.ipAddress,
-          details: 'Code TOTP MFA invalide lors de la vérification Administrateur.',
+          details: 'Code TOTP MFA invalide lors de la vérification de session.',
         });
       });
       throw new AppError(401, 'AUTH_INVALID_MFA_TOTP', 'Code TOTP à 6 chiffres invalide ou expiré.');
     }
 
+    if (account) {
+      account.mfaEnabled = true;
+    }
     markSessionMfaVerified(params.user.sessionId);
 
-    const upgradedAccessToken = signJwtAccessToken({
-      sub: params.user.id,
-      email: normalizedEmail,
-      role: params.user.role,
-      sessionId: params.user.sessionId,
-      mfaVerified: true,
-      deviceId: 'dev-mfa-verified',
-      ttlSeconds: 900,
-    });
+    const resolvedOrgId = this.resolveActorOrganizationId(params.user) ?? this.resolveAccountOrganizationId(account);
+    const sessionTtlSeconds = TradeLinkRedisManager.getSessionTtlSeconds();
+    const upgradedAccessToken = signJwtAccessToken(
+      {
+        sub: params.user.id,
+        email: normalizedEmail,
+        role: params.user.role,
+        sessionId: params.user.sessionId,
+        mfaVerified: true,
+        organizationId: resolvedOrgId,
+        companyId: resolvedOrgId,
+        companyName: account?.companyName ?? params.user.companyName,
+        deviceId: 'dev-mfa-verified',
+      },
+      Math.min(900, sessionTtlSeconds)
+    );
 
     this.repo.executeTransaction((tx) => {
       tx.auditLogs.unshift({
@@ -1632,6 +1740,20 @@ export class TradeLinkDomainServices {
       );
     }
 
+    const storedSession = this.repo
+      .getUserSessions(record.userId)
+      .find((s) => s.id === record.sessionId);
+    const isSessionExpiredInRepo =
+      storedSession?.isRevoked ||
+      (storedSession?.expiresAt ? new Date(storedSession.expiresAt).getTime() <= Date.now() : false);
+    if (!TradeLinkRedisManager.verifyActiveSession(record.userId, record.sessionId) || isSessionExpiredInRepo) {
+      throw new AppError(
+        401,
+        'SESSION_REVOKED_SINGLE_ACCESS_POLICY',
+        'Session expirée (TTL 30 min) ou révoquée. Reconnexion requise.'
+      );
+    }
+
     record.consumed = true;
 
     const newRefreshToken = `rt-rot-${crypto.randomBytes(32).toString('hex')}`;
@@ -1650,19 +1772,40 @@ export class TradeLinkDomainServices {
     );
     const resolvedRole = resolvedAccount?.role ?? 'CLIENT';
     const resolvedEmail = resolvedAccount?.email ?? `${record.userId}@tradelink.io`;
+    const resolvedOrgId = this.resolveAccountOrganizationId(resolvedAccount);
     const sessionMfa = TradeLinkRedisManager.getSessionMfaVerified(record.sessionId);
     const resolvedMfaVerified =
-      resolvedRole === 'ADMIN' ? Boolean(sessionMfa) : sessionMfa ?? true;
+      resolvedRole !== 'VISITEUR' ? Boolean(sessionMfa) : true;
 
-    const newAccessToken = signJwtAccessToken({
-      sub: record.userId,
-      email: resolvedEmail,
-      role: resolvedRole,
-      sessionId: record.sessionId,
-      mfaVerified: resolvedMfaVerified,
-      deviceId: record.deviceId,
-      ttlSeconds: 900,
-    });
+    const sessionTtlSeconds = TradeLinkRedisManager.getSessionTtlSeconds();
+    TradeLinkRedisManager.registerActiveSession(
+      record.userId,
+      record.sessionId,
+      resolvedMfaVerified,
+      sessionTtlSeconds
+    );
+    if (storedSession) {
+      this.repo.saveUserSession({
+        ...storedSession,
+        expiresAt: new Date(Date.now() + sessionTtlSeconds * 1000).toISOString(),
+        lastActiveAt: new Date().toISOString(),
+      });
+    }
+
+    const newAccessToken = signJwtAccessToken(
+      {
+        sub: record.userId,
+        email: resolvedEmail,
+        role: resolvedRole,
+        sessionId: record.sessionId,
+        mfaVerified: resolvedMfaVerified,
+        organizationId: resolvedOrgId,
+        companyId: resolvedOrgId,
+        companyName: resolvedAccount?.companyName,
+        deviceId: record.deviceId,
+      },
+      Math.min(900, sessionTtlSeconds)
+    );
 
     return {
       accessToken: newAccessToken,
@@ -1707,10 +1850,11 @@ export class TradeLinkDomainServices {
       });
     });
 
+    const hideSandboxTokens = process.env.NODE_ENV === 'production' || this.repo.isProductionDatabaseConnected;
     return {
       accepted: true,
       expiresInSeconds: 900,
-      sandboxResetToken: this.repo.isProductionDatabaseConnected ? undefined : resetToken,
+      sandboxResetToken: hideSandboxTokens ? undefined : resetToken,
     };
   }
 
@@ -2068,14 +2212,26 @@ export class TradeLinkDomainServices {
       );
     }
 
+    const acc = this.findAccountByIdOrEmail(params.actor.id);
+    if (acc) {
+      acc.mfaEnabled = true;
+    }
     markSessionMfaVerified(params.actor.sessionId);
-    const upgradedAccessToken = signJwtAccessToken({
-      sub: params.actor.id,
-      email: params.actor.email,
-      role: params.actor.role,
-      sessionId: params.actor.sessionId,
-      mfaVerified: true,
-    });
+    const resolvedOrgId = this.resolveActorOrganizationId(params.actor) ?? this.resolveAccountOrganizationId(acc);
+    const sessionTtlSeconds = TradeLinkRedisManager.getSessionTtlSeconds();
+    const upgradedAccessToken = signJwtAccessToken(
+      {
+        sub: params.actor.id,
+        email: params.actor.email,
+        role: params.actor.role,
+        sessionId: params.actor.sessionId,
+        mfaVerified: true,
+        organizationId: resolvedOrgId,
+        companyId: resolvedOrgId,
+        companyName: acc?.companyName ?? params.actor.companyName,
+      },
+      Math.min(900, sessionTtlSeconds)
+    );
 
     this.repo.executeTransaction((tx) => {
       tx.auditLogs.unshift({
@@ -2296,6 +2452,29 @@ export class TradeLinkDomainServices {
         actor: params.actor,
       });
 
+      this.repo.upsertOrganization({
+        id: created.id,
+        name: created.legalName,
+        slug: `${created.companyCode.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-${created.id.slice(-4)}`,
+        type:
+          created.actorType === 'FOURNISSEUR'
+            ? 'SUPPLIER'
+            : created.actorType === 'TRANSPORTEUR'
+            ? 'CARRIER'
+            : 'BUYER',
+        status: created.status || 'ACTIVE',
+        country: created.countryCode || 'MA',
+        taxId: created.taxId || null,
+        createdAt: created.createdAt,
+        updatedAt: created.updatedAt,
+      });
+
+      const ownerAccount = this.findAccountByIdOrEmail(params.actor.id);
+      if (ownerAccount && (!ownerAccount.companyId || ownerAccount.companyId === `org-${ownerAccount.userId}`)) {
+        ownerAccount.companyId = created.id;
+        ownerAccount.organizationId = created.id;
+      }
+
       this.repo.executeTransaction((tx) => {
         tx.auditLogs.unshift({
           id: `aud-${Date.now()}`,
@@ -2461,6 +2640,7 @@ export class TradeLinkDomainServices {
       });
       if (acc) {
         acc.companyId = params.companyId;
+        acc.organizationId = params.companyId;
       }
       return member;
     } catch (err: any) {
@@ -2715,13 +2895,23 @@ export class TradeLinkDomainServices {
       const shippingDec = new Decimal('650.00');
       const totalDec = subtotalDec.plus(taxDec).plus(shippingDec);
 
-      const createdOrder: OrderRecord = {
+      const buyerOrgId = this.resolveActorOrganizationId(params.actor);
+      const firstProdWithOrg = tx.products.find((p) => p.id === params.lines[0]?.productId && !p.deletedAt) as
+        | (ProductItem & { organizationId?: string })
+        | undefined;
+      const supplierAccount = this.findAccountByIdOrEmail(primarySupplierId);
+      const supplierOrgId =
+        firstProdWithOrg?.organizationId ?? this.resolveAccountOrganizationId(supplierAccount);
+
+      const createdOrder: OrderRecord & { organizationId?: string; supplierOrganizationId?: string } = {
         id: orderId,
         orderNumber,
         clientId: params.actor.id,
         clientName: params.actor.companyName,
         supplierId: primarySupplierId,
         supplierName: primarySupplierName,
+        organizationId: buyerOrgId,
+        supplierOrganizationId: supplierOrgId,
         status: 'PENDING',
         paymentStatus: 'UNPAID',
         idempotencyKey: params.idempotencyKey,
@@ -3557,7 +3747,8 @@ export class TradeLinkDomainServices {
     return this.repo.executeTransaction((tx) => {
       const roomId = `room-${Date.now()}`;
       const roomCode = `RM-LIVE-${crypto.randomInt(1000, 10000)}`;
-      const allowed = Array.from(new Set([params.actor.id, ...(params.allowedUserIds || ['usr-client-01'])]));
+      const allowed = Array.from(new Set([params.actor.id, ...(params.allowedUserIds || [])]));
+      const actorOrgId = this.resolveActorOrganizationId(params.actor);
 
       const token = RoomSfuTokenManager.generateToken({
         roomId,
@@ -3589,7 +3780,7 @@ export class TradeLinkDomainServices {
         });
       }
 
-      const room: RoomLiveRecord = {
+      const room: RoomLiveRecord & { organizationId?: string } = {
         id: roomId,
         roomCode,
         title: params.title,
@@ -3597,6 +3788,7 @@ export class TradeLinkDomainServices {
         createdById: params.actor.id,
         creatorName: params.actor.email,
         creatorRole: params.actor.role,
+        organizationId: actorOrgId,
         status: params.isImmediate ? 'LIVE' : 'SCHEDULED',
         scheduledAt: params.scheduledAt,
         durationMinutes: params.durationMinutes || 60,
@@ -3687,15 +3879,26 @@ export class TradeLinkDomainServices {
     });
   }
 
-  public listAccessibleRoomsService(userId: string, role: UserRoleCode): RoomLiveRecord[] {
-    const allRooms = this.repo.listRooms();
+  public listAccessibleRoomsService(
+    userId: string,
+    role: UserRoleCode,
+    organizationId?: string
+  ): RoomLiveRecord[] {
+    if (role === 'VISITEUR') {
+      throw new AppError(403, 'VISITOR_ACCOUNT_PENDING_APPROVAL', 'Accès aux salles Room Live interdit aux comptes Visiteur.');
+    }
+    const allRooms = this.repo.listRooms() as Array<RoomLiveRecord & { organizationId?: string }>;
     if (role === 'ADMIN') {
       return allRooms;
     }
+    const actorOrgId = organizationId ?? this.resolveActorOrganizationId({ id: userId });
     return allRooms.filter((r) => {
       if (r.createdById === userId) return true;
       if (r.allowedUserIds && r.allowedUserIds.includes(userId)) return true;
-      if (!r.isPrivate) return true;
+      if (!r.isPrivate) {
+        if (!r.organizationId) return true;
+        return Boolean(actorOrgId && r.organizationId === actorOrgId);
+      }
       return false;
     });
   }
@@ -3789,13 +3992,23 @@ export class TradeLinkDomainServices {
     roomIdOrCode: string,
     user?: NonNullable<ServerRequestContext['user']>
   ): { room: RoomLiveRecord; session?: RoomLiveSessionState } {
-    const room = this.repo.getRoom(roomIdOrCode);
+    if (user?.role === 'VISITEUR') {
+      throw new AppError(403, 'VISITOR_ACCOUNT_PENDING_APPROVAL', 'Accès aux salles Room Live interdit aux comptes Visiteur.');
+    }
+    const room = this.repo.getRoom(roomIdOrCode) as (RoomLiveRecord & { organizationId?: string }) | null;
     if (!room) {
       throw new AppError(404, 'ROOM_NOT_FOUND', `La salle "${roomIdOrCode}" est introuvable ou a été clôturée.`);
     }
 
-    if (user && room.isPrivate && user.role !== 'ADMIN' && room.createdById !== user.id && !room.allowedUserIds.includes(user.id)) {
-      throw new AppError(403, 'FORBIDDEN_ROOM_ACCESS', 'Accès refusé : vous ne figurez pas sur la liste des participants autorisés pour cette salle privée.');
+    if (user && user.role !== 'ADMIN') {
+      const actorOrgId = this.resolveActorOrganizationId(user);
+      const isCreatorOrAllowed = room.createdById === user.id || room.allowedUserIds.includes(user.id);
+      if (room.isPrivate && !isCreatorOrAllowed) {
+        throw new AppError(403, 'FORBIDDEN_ROOM_ACCESS', 'Accès refusé : vous ne figurez pas sur la liste des participants autorisés pour cette salle privée.');
+      }
+      if (!room.isPrivate && !isCreatorOrAllowed && room.organizationId && (!actorOrgId || room.organizationId !== actorOrgId)) {
+        throw new AppError(403, 'FORBIDDEN_ROOM_ACCESS', 'Accès refusé (isolation multi-tenant) : cette salle appartient à une autre organisation.');
+      }
     }
 
     let session = RoomLiveSfuEngine.getRoomSession(room.id);
@@ -4035,10 +4248,21 @@ export class TradeLinkDomainServices {
         'Interdit : Le profil Client ne peut pas initier de liaison OAuth organisateur Google Meet.'
       );
     }
-    return googleMeetService.getOAuthAuthorizationUrl({
-      redirectUri,
-      state: `tl-oauth-${actor.id}-${Date.now()}`,
-    });
+    try {
+      return googleMeetService.getOAuthAuthorizationUrl({
+        redirectUri,
+        state: `tl-oauth-${actor.id}-${Date.now()}`,
+      });
+    } catch (err: any) {
+      if (err instanceof Error && err.message === 'GOOGLE_MEET_CLIENT_ID_NOT_CONFIGURED') {
+        throw new AppError(
+          503,
+          'GOOGLE_MEET_OAUTH_NOT_CONFIGURED',
+          'Liaison OAuth Google Meet non configurée (GOOGLE_MEET_CLIENT_ID manquant).'
+        );
+      }
+      throw err;
+    }
   }
 
   public startRoomRecordingService(
@@ -4573,9 +4797,24 @@ export class TradeLinkDomainServices {
   }): ProductItem {
     CommercialEngine.enforceCommercialAccessControl(params.actor.role, 'CREATE_PRODUCT');
 
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const newProduct: ProductItem = {
+      const resolvedSupplierId =
+        params.actor.role === 'FOURNISSEUR' ? params.actor.id : params.product.supplierId || params.actor.id;
+      const supplierAcc = this.findAccountByIdOrEmail(resolvedSupplierId);
+      const resolvedOrgId =
+        params.actor.role === 'FOURNISSEUR'
+          ? actorOrgId
+          : (params.product as { organizationId?: string }).organizationId ?? this.resolveAccountOrganizationId(supplierAcc) ?? actorOrgId;
+
+      const newProduct: ProductItem & { organizationId?: string } = {
         ...params.product,
+        supplierId: resolvedSupplierId,
+        supplierName:
+          params.actor.role === 'FOURNISSEUR'
+            ? params.actor.companyName || params.product.supplierName
+            : params.product.supplierName,
+        organizationId: resolvedOrgId,
         id: `prod-${Date.now()}`,
       };
 
@@ -4675,7 +4914,16 @@ export class TradeLinkDomainServices {
               clientName: params.actor.companyName || params.actor.email,
             }
           : params.quoteInput;
-      const quote = CommercialEngine.createQuote(effectiveQuoteInput);
+      const buyerOrgId = this.resolveActorOrganizationId(params.actor);
+      const quote = CommercialEngine.createQuote(effectiveQuoteInput) as QuoteRecord & {
+        organizationId?: string;
+        supplierOrganizationId?: string;
+      };
+      const supplierAcc = this.findAccountByIdOrEmail(quote.supplierId);
+      const clientAcc = this.findAccountByIdOrEmail(quote.clientId);
+      quote.organizationId =
+        params.actor.role === 'CLIENT' ? buyerOrgId : this.resolveAccountOrganizationId(clientAcc) ?? buyerOrgId;
+      quote.supplierOrganizationId = this.resolveAccountOrganizationId(supplierAcc);
       tx.quotes.unshift(quote);
 
       const notif = defaultNotificationDispatcher.createQuoteNotification({
@@ -4709,13 +4957,20 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): QuoteRecord {
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const quote = tx.quotes.find((q) => q.id === params.respondInput.quoteId);
+      const quote = tx.quotes.find((q) => q.id === params.respondInput.quoteId) as
+        | (QuoteRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!quote) {
         throw new AppError(404, 'QUOTE_NOT_FOUND', 'Devis introuvable.');
       }
 
-      if (params.actor.role === 'FOURNISSEUR' && quote.supplierId !== params.actor.id) {
+      const isSupplierOwner =
+        quote.supplierId === params.actor.id ||
+        (Boolean(actorOrgId) &&
+          (quote.supplierOrganizationId === actorOrgId || quote.organizationId === actorOrgId));
+      if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez chiffrer que les devis qui vous sont adressés.');
       }
 
@@ -4763,12 +5018,17 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): QuoteRecord {
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const quote = tx.quotes.find((q) => q.id === params.quoteId);
+      const quote = tx.quotes.find((q) => q.id === params.quoteId) as
+        | (QuoteRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!quote) {
         throw new AppError(404, 'QUOTE_NOT_FOUND', 'Devis introuvable.');
       }
-      if (params.actor.role === 'CLIENT' && quote.clientId !== params.actor.id) {
+      const isClientOwner =
+        quote.clientId === params.actor.id || (Boolean(actorOrgId) && quote.organizationId === actorOrgId);
+      if (params.actor.role === 'CLIENT' && !isClientOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez accepter que vos propres devis.');
       }
 
@@ -4833,16 +5093,25 @@ export class TradeLinkDomainServices {
       );
     }
 
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const quote = tx.quotes.find((q) => q.id === params.quoteId);
+      const quote = tx.quotes.find((q) => q.id === params.quoteId) as
+        | (QuoteRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!quote) {
         throw new AppError(404, 'QUOTE_NOT_FOUND', 'Devis introuvable.');
       }
 
-      if (params.actor.role === 'CLIENT' && quote.clientId !== params.actor.id) {
+      const isClientOwner =
+        quote.clientId === params.actor.id || (Boolean(actorOrgId) && quote.organizationId === actorOrgId);
+      if (params.actor.role === 'CLIENT' && !isClientOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez négocier que vos propres devis.');
       }
-      if (params.actor.role === 'FOURNISSEUR' && quote.supplierId !== params.actor.id) {
+      const isSupplierOwner =
+        quote.supplierId === params.actor.id ||
+        (Boolean(actorOrgId) &&
+          (quote.supplierOrganizationId === actorOrgId || quote.organizationId === actorOrgId));
+      if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez négocier que les devis qui vous sont adressés.');
       }
 
@@ -4901,11 +5170,28 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): { expiredCount: number; expiredQuotes: QuoteRecord[] } {
+    if (!['ADMIN', 'FOURNISSEUR', 'CLIENT'].includes(params.actor.role)) {
+      throw new AppError(
+        403,
+        'RBAC_FORBIDDEN_ROLE',
+        'Rôle non autorisé pour le balayage des devis expirés.'
+      );
+    }
     const asOf = params.asOfDateStr || new Date().toISOString().split('T')[0];
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const expiredQuotes: QuoteRecord[] = [];
-      for (const q of tx.quotes) {
+      for (const q of tx.quotes as Array<QuoteRecord & { organizationId?: string; supplierOrganizationId?: string }>) {
+        const isTenantAllowed =
+          params.actor.role === 'ADMIN'
+            ? true
+            : params.actor.role === 'CLIENT'
+            ? q.clientId === params.actor.id || (Boolean(actorOrgId) && q.organizationId === actorOrgId)
+            : params.actor.role === 'FOURNISSEUR'
+            ? q.supplierId === params.actor.id || (Boolean(actorOrgId) && q.supplierOrganizationId === actorOrgId)
+            : false;
         if (
+          isTenantAllowed &&
           ['DRAFT', 'SENT', 'RFQ_SUBMITTED', 'RESPONDED', 'NEGOTIATING', 'QUOTATION_ISSUED'].includes(q.status) &&
           q.validUntil &&
           q.validUntil < asOf
@@ -4943,15 +5229,27 @@ export class TradeLinkDomainServices {
     ipAddress: string;
   }): { updatedQuote: QuoteRecord; createdOrder: OrderRecord } {
     CommercialEngine.enforceCommercialAccessControl(params.actor.role, 'CREATE_ORDER');
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
 
     return this.repo.executeTransaction((tx) => {
-      const quote = tx.quotes.find((q) => q.id === params.quoteId);
+      const quote = tx.quotes.find((q) => q.id === params.quoteId) as
+        | (QuoteRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!quote) {
         throw new AppError(404, 'QUOTE_NOT_FOUND', 'Devis introuvable.');
       }
 
-      if (params.actor.role === 'CLIENT' && quote.clientId !== params.actor.id) {
+      const isClientOwner =
+        quote.clientId === params.actor.id || (Boolean(actorOrgId) && quote.organizationId === actorOrgId);
+      if (params.actor.role === 'CLIENT' && !isClientOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez convertir que vos propres devis.');
+      }
+      const isSupplierOwner =
+        quote.supplierId === params.actor.id ||
+        (Boolean(actorOrgId) &&
+          (quote.supplierOrganizationId === actorOrgId || quote.organizationId === actorOrgId));
+      if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
+        throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez convertir que les devis qui vous sont adressés.');
       }
 
       const activeProds = tx.products.filter((p) => !p.deletedAt);
@@ -4972,6 +5270,17 @@ export class TradeLinkDomainServices {
         throw new AppError(409, code, msg);
       }
       const { updatedQuote, createdOrder, updatedProducts } = convResult;
+      const orderWithOrg = createdOrder as OrderRecord & {
+        organizationId?: string;
+        supplierOrganizationId?: string;
+      };
+      orderWithOrg.organizationId =
+        quote.organizationId ??
+        this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(createdOrder.clientId)) ??
+        actorOrgId;
+      orderWithOrg.supplierOrganizationId =
+        quote.supplierOrganizationId ??
+        this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(createdOrder.supplierId));
 
       for (const up of updatedProducts) {
         const idx = tx.products.findIndex((p) => p.id === up.id);
@@ -5017,10 +5326,25 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): InvoiceRecord {
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt);
+      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
+        | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!order) {
         throw new AppError(404, 'ORDER_NOT_FOUND', 'Commande introuvable.');
+      }
+
+      const isSupplierOwner =
+        order.supplierId === params.actor.id ||
+        (Boolean(actorOrgId) &&
+          (order.supplierOrganizationId === actorOrgId || order.organizationId === actorOrgId));
+      if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
+        throw new AppError(
+          403,
+          'RESOURCE_OWNERSHIP_VIOLATION',
+          'Vous ne pouvez facturer que les commandes qui vous sont attribuées.'
+        );
       }
 
       const invoice = CommercialEngine.generateInvoiceFromOrder(
@@ -5028,7 +5352,9 @@ export class TradeLinkDomainServices {
         params.dueInDays ?? 30,
         params.jurisdiction ?? 'France / UE (TVA 20%)',
         tx.invoices
-      );
+      ) as InvoiceRecord & { organizationId?: string; supplierOrganizationId?: string };
+      invoice.organizationId = order.organizationId;
+      invoice.supplierOrganizationId = order.supplierOrganizationId;
 
       const salesEntry = AccountingEngine.createSalesInvoiceEntry(
         invoice,
@@ -5068,14 +5394,22 @@ export class TradeLinkDomainServices {
   ): InvoiceRecord {
     const invoice = this.repo
       .getSnapshot()
-      .invoices.find((i) => i.id === invoiceIdOrNumber || i.invoiceNumber === invoiceIdOrNumber);
+      .invoices.find((i) => i.id === invoiceIdOrNumber || i.invoiceNumber === invoiceIdOrNumber) as
+      | (InvoiceRecord & { organizationId?: string; supplierOrganizationId?: string })
+      | undefined;
     if (!invoice) {
       throw new AppError(404, 'INVOICE_NOT_FOUND', 'Facture introuvable.');
     }
-    if (actor.role === 'CLIENT' && invoice.clientId !== actor.id) {
+    const actorOrgId = this.resolveActorOrganizationId(actor);
+    const isClientOwner =
+      invoice.clientId === actor.id || (Boolean(actorOrgId) && invoice.organizationId === actorOrgId);
+    if (actor.role === 'CLIENT' && !isClientOwner) {
       throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès interdit à cette facture.');
     }
-    if (actor.role === 'FOURNISSEUR' && invoice.supplierId !== actor.id) {
+    const isSupplierOwner =
+      invoice.supplierId === actor.id ||
+      (Boolean(actorOrgId) && invoice.supplierOrganizationId === actorOrgId);
+    if (actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
       throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès interdit à cette facture.');
     }
     return invoice;
@@ -5087,11 +5421,26 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): { overdueCount: number; overdueInvoices: InvoiceRecord[] } {
+    if (!['ADMIN', 'COMPTABLE', 'FOURNISSEUR'].includes(params.actor.role)) {
+      throw new AppError(
+        403,
+        'RBAC_FORBIDDEN_ROLE',
+        'Rôle non autorisé pour le balayage des factures arrivées à échéance.'
+      );
+    }
     const asOf = params.asOfDateStr || new Date().toISOString().slice(0, 10);
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const overdueInvoices: InvoiceRecord[] = [];
-      for (const inv of tx.invoices) {
-        if (inv.status === 'ISSUED' && inv.dueAt && inv.dueAt < asOf) {
+      for (const inv of tx.invoices as Array<
+        InvoiceRecord & { organizationId?: string; supplierOrganizationId?: string }
+      >) {
+        const isTenantAllowed =
+          params.actor.role === 'ADMIN' || params.actor.role === 'COMPTABLE'
+            ? true
+            : inv.supplierId === params.actor.id ||
+              (Boolean(actorOrgId) && inv.supplierOrganizationId === actorOrgId);
+        if (isTenantAllowed && inv.status === 'ISSUED' && inv.dueAt && inv.dueAt < asOf) {
           inv.status = 'OVERDUE';
           overdueInvoices.push(inv);
         }
@@ -5122,12 +5471,31 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): StripeCheckoutSessionSimulated {
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt);
-      const invoice = tx.invoices.find((i) => i.id === params.invoiceId);
+      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
+        | (OrderRecord & { organizationId?: string })
+        | undefined;
+      const invoice = tx.invoices.find((i) => i.id === params.invoiceId) as
+        | (InvoiceRecord & { organizationId?: string })
+        | undefined;
 
       if (!order || !invoice) {
         throw new AppError(404, 'ORDER_OR_INVOICE_NOT_FOUND', 'Commande ou facture introuvable.');
+      }
+
+      if (params.actor.role === 'CLIENT') {
+        const ownsOrder =
+          order.clientId === params.actor.id || (Boolean(actorOrgId) && order.organizationId === actorOrgId);
+        const ownsInvoice =
+          invoice.clientId === params.actor.id || (Boolean(actorOrgId) && invoice.organizationId === actorOrgId);
+        if (!ownsOrder || !ownsInvoice) {
+          throw new AppError(
+            403,
+            'RESOURCE_OWNERSHIP_VIOLATION',
+            'Vous ne pouvez initier un paiement Stripe que pour vos propres commandes et factures.'
+          );
+        }
       }
 
       const session = CommercialEngine.createStripeCheckoutSession(order, invoice, params.actor.email);
@@ -5217,6 +5585,19 @@ export class TradeLinkDomainServices {
       }
 
       if (result.paymentRecord) {
+        const linkedOrd = tx.orders.find((o) => o.id === result.paymentRecord!.orderId && !o.deletedAt) as
+          | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+          | undefined;
+        const payWithOrg = result.paymentRecord as PaymentRecord & {
+          organizationId?: string;
+          supplierOrganizationId?: string;
+        };
+        if (linkedOrd?.organizationId && !payWithOrg.organizationId) {
+          payWithOrg.organizationId = linkedOrd.organizationId;
+        }
+        if (linkedOrd?.supplierOrganizationId && !payWithOrg.supplierOrganizationId) {
+          payWithOrg.supplierOrganizationId = linkedOrd.supplierOrganizationId;
+        }
         tx.payments.unshift(result.paymentRecord);
       }
 
@@ -5325,17 +5706,26 @@ export class TradeLinkDomainServices {
       );
     }
 
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt);
+      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
+        | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!order) {
         throw new AppError(404, 'ORDER_NOT_FOUND', 'Commande introuvable.');
       }
 
-      // Contrôle de propriété ou de rôle
-      if (params.actor.role === 'CLIENT' && order.clientId !== params.actor.id) {
+      // Contrôle de propriété ou de rôle (utilisateur ou organisation)
+      const isClientOwner =
+        order.clientId === params.actor.id || (Boolean(actorOrgId) && order.organizationId === actorOrgId);
+      if (params.actor.role === 'CLIENT' && !isClientOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez modifier que vos propres commandes.');
       }
-      if (params.actor.role === 'FOURNISSEUR' && order.supplierId !== params.actor.id) {
+      const isSupplierOwner =
+        order.supplierId === params.actor.id ||
+        (Boolean(actorOrgId) &&
+          (order.supplierOrganizationId === actorOrgId || order.organizationId === actorOrgId));
+      if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez modifier que les commandes qui vous sont attribuées.');
       }
 
@@ -5510,16 +5900,38 @@ export class TradeLinkDomainServices {
       }
     }
 
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt);
+      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
+        | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!order) {
         throw new AppError(404, 'ORDER_NOT_FOUND', 'Commande introuvable.');
       }
 
+      if (params.actor.role === 'CLIENT') {
+        const ownsOrder =
+          order.clientId === params.actor.id || (Boolean(actorOrgId) && order.organizationId === actorOrgId);
+        if (!ownsOrder) {
+          throw new AppError(
+            403,
+            'RESOURCE_OWNERSHIP_VIOLATION',
+            'Vous ne pouvez initier un paiement que pour vos propres commandes.'
+          );
+        }
+      }
+
       // Trouver ou générer la facture correspondante
-      let invoice = tx.invoices.find((i) => i.id === params.invoiceId || i.orderId === order.id);
+      let invoice = tx.invoices.find((i) => i.id === params.invoiceId || i.orderId === order.id) as
+        | (InvoiceRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!invoice) {
-        invoice = CommercialEngine.generateInvoiceFromOrder(order);
+        invoice = CommercialEngine.generateInvoiceFromOrder(order) as InvoiceRecord & {
+          organizationId?: string;
+          supplierOrganizationId?: string;
+        };
+        invoice.organizationId = order.organizationId;
+        invoice.supplierOrganizationId = order.supplierOrganizationId;
         tx.invoices.unshift(invoice);
       }
 
@@ -5540,7 +5952,7 @@ export class TradeLinkDomainServices {
       );
 
       // Création d'un enregistrement de paiement PENDING
-      const paymentRecord: PaymentRecord = {
+      const paymentRecord: PaymentRecord & { organizationId?: string; supplierOrganizationId?: string } = {
         id: `pay-${Date.now()}`,
         paymentReference: `PAY-${params.provider}-${order.orderNumber.replace('CMD-', '')}`,
         invoiceId: invoice.id,
@@ -5549,6 +5961,8 @@ export class TradeLinkDomainServices {
         orderNumber: order.orderNumber,
         clientId: order.clientId,
         supplierId: order.supplierId,
+        organizationId: order.organizationId ?? actorOrgId,
+        supplierOrganizationId: order.supplierOrganizationId,
         provider: params.provider,
         amount: session.amount,
         currency: session.currency,
@@ -5778,10 +6192,24 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): PaymentRecord {
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const payment = tx.payments.find((p) => p.id === params.paymentId || p.paymentReference === params.paymentId);
+      const payment = tx.payments.find(
+        (p) => p.id === params.paymentId || p.paymentReference === params.paymentId
+      ) as (PaymentRecord & { organizationId?: string }) | undefined;
       if (!payment) {
         throw new AppError(404, 'PAYMENT_NOT_FOUND', 'Paiement introuvable.');
+      }
+      if (params.actor.role === 'CLIENT') {
+        const ownsPayment =
+          payment.clientId === params.actor.id || (Boolean(actorOrgId) && payment.organizationId === actorOrgId);
+        if (!ownsPayment) {
+          throw new AppError(
+            403,
+            'RESOURCE_OWNERSHIP_VIOLATION',
+            'Vous ne pouvez annuler ou modifier que vos propres paiements.'
+          );
+        }
       }
       if (payment.status === 'SUCCEEDED' || payment.status === 'REFUNDED') {
         throw new AppError(
@@ -5902,7 +6330,7 @@ export class TradeLinkDomainServices {
           completed: true,
         });
 
-        const payment: PaymentRecord = {
+        const payment: PaymentRecord & { organizationId?: string; supplierOrganizationId?: string } = {
           id: `pay-${Date.now()}`,
           paymentReference: `PAY-${params.provider}-${eventId.slice(-8).toUpperCase()}`,
           invoiceId: invoice.id,
@@ -5911,6 +6339,8 @@ export class TradeLinkDomainServices {
           orderNumber: order.orderNumber,
           clientId: order.clientId,
           supplierId: order.supplierId,
+          organizationId: (order as OrderRecord & { organizationId?: string }).organizationId,
+          supplierOrganizationId: (order as OrderRecord & { supplierOrganizationId?: string }).supplierOrganizationId,
           provider: params.provider,
           amount: invoice.totalAmount,
           currency: invoice.currency,
@@ -5958,16 +6388,25 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): { dispute: CommercialDisputeRecord; order: OrderRecord } {
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt);
+      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
+        | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!order) {
         throw new AppError(404, 'ORDER_NOT_FOUND', 'Commande introuvable.');
       }
 
-      if (params.actor.role === 'CLIENT' && order.clientId !== params.actor.id) {
+      const isClientOwner =
+        order.clientId === params.actor.id || (Boolean(actorOrgId) && order.organizationId === actorOrgId);
+      if (params.actor.role === 'CLIENT' && !isClientOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez ouvrir un litige que sur vos commandes.');
       }
-      if (params.actor.role === 'FOURNISSEUR' && order.supplierId !== params.actor.id) {
+      const isSupplierOwner =
+        order.supplierId === params.actor.id ||
+        (Boolean(actorOrgId) &&
+          (order.supplierOrganizationId === actorOrgId || order.organizationId === actorOrgId));
+      if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez ouvrir un litige que sur les commandes qui vous sont confiées.');
       }
 
@@ -6249,7 +6688,26 @@ export class TradeLinkDomainServices {
       }
 
       if (createdShipment) {
-        tx.shipments.unshift(createdShipment);
+        const order = tx.orders.find((o) => o.id === createdShipment.orderId && !o.deletedAt) as
+          | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+          | undefined;
+        const shipWithOrg = createdShipment as ShipmentRecord & {
+          organizationId?: string;
+          supplierOrganizationId?: string;
+          carrierOrganizationId?: string;
+        };
+        shipWithOrg.organizationId =
+          order?.organizationId ??
+          this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(createdShipment.clientId));
+        shipWithOrg.supplierOrganizationId =
+          order?.supplierOrganizationId ??
+          (createdShipment.supplierId
+            ? this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(createdShipment.supplierId))
+            : undefined);
+        shipWithOrg.carrierOrganizationId =
+          this.resolveActorOrganizationId(params.actor) ??
+          this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(createdShipment.carrierId));
+        tx.shipments.unshift(shipWithOrg);
       }
 
       tx.auditLogs.unshift({
@@ -6288,13 +6746,20 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): { shipment: ShipmentRecord; documents: TransportDocumentRecord[] } {
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt);
+      const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
+        | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!order) {
         throw new AppError(404, 'ORDER_NOT_FOUND', 'Commande introuvable pour l’expédition.');
       }
 
-      if (params.actor.role === 'FOURNISSEUR' && order.supplierId !== params.actor.id) {
+      const isSupplierOwner =
+        order.supplierId === params.actor.id ||
+        (Boolean(actorOrgId) &&
+          (order.supplierOrganizationId === actorOrgId || order.organizationId === actorOrgId));
+      if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez expédier que vos propres commandes.');
       }
 
@@ -6310,7 +6775,14 @@ export class TradeLinkDomainServices {
         handlingInstructions: params.handlingInstructions,
         customsNotes: params.customsNotes,
         transportMode: params.transportMode,
-      });
+      }) as ShipmentRecord & { organizationId?: string; supplierOrganizationId?: string; carrierOrganizationId?: string };
+
+      shipment.organizationId =
+        order.organizationId ?? this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(order.clientId));
+      shipment.supplierOrganizationId =
+        order.supplierOrganizationId ?? this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(order.supplierId));
+      shipment.carrierOrganizationId =
+        this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(shipment.carrierId));
 
       tx.shipments.unshift(shipment);
 
@@ -6651,15 +7123,46 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): TransportDocumentRecord[] {
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
-      const shipment = tx.shipments.find((s) => s.id === params.shipmentId || s.trackingNumber === params.shipmentId);
+      const shipment = tx.shipments.find(
+        (s) => s.id === params.shipmentId || s.trackingNumber === params.shipmentId
+      ) as (ShipmentRecord & { organizationId?: string; carrierOrganizationId?: string }) | undefined;
       if (!shipment) {
         throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
       }
 
-      const order = tx.orders.find((o) => o.id === shipment.orderId && !o.deletedAt);
+      const order = tx.orders.find((o) => o.id === shipment.orderId && !o.deletedAt) as
+        | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+        | undefined;
       if (!order) {
         throw new AppError(404, 'ORDER_NOT_FOUND', 'Commande introuvable.');
+      }
+
+      if (params.actor.role === 'TRANSPORTEUR') {
+        const ownsCarrier =
+          shipment.carrierId === params.actor.id ||
+          (Boolean(actorOrgId) && shipment.carrierOrganizationId === actorOrgId);
+        if (!ownsCarrier) {
+          throw new AppError(
+            403,
+            'RESOURCE_OWNERSHIP_VIOLATION',
+            'Vous ne pouvez générer les documents que pour vos propres expéditions.'
+          );
+        }
+      }
+      if (params.actor.role === 'FOURNISSEUR') {
+        const ownsSupplier =
+          order.supplierId === params.actor.id ||
+          (Boolean(actorOrgId) &&
+            (order.supplierOrganizationId === actorOrgId || order.organizationId === actorOrgId));
+        if (!ownsSupplier) {
+          throw new AppError(
+            403,
+            'RESOURCE_OWNERSHIP_VIOLATION',
+            'Vous ne pouvez générer les documents que pour vos propres commandes.'
+          );
+        }
       }
 
       const docs = LogisticsEngine.generateTransportDocuments(shipment, order, undefined, {
@@ -8106,15 +8609,23 @@ export class TradeLinkDomainServices {
       throw new AppError(400, 'INVALID_FILE_SIGNATURE', magicCheck.error || 'Signature de fichier invalide ou format interdit.');
     }
 
-    // 3. Calcul du hachage cryptographique SHA-256 pour intégrité et détection des doublons
+    // 3. Calcul du hachage cryptographique SHA-256 pour intégrité et détection des doublons (scopé par organisation/utilisateur)
+    const actorOrgId = this.resolveActorOrganizationId(actor);
     const sha256Hash = calculateDocumentSha256(rawBuffer);
-    const existingDuplicate = this.repo.findOcrDocumentByHash(sha256Hash);
+    const existingDuplicate = this.repo.findOcrDocumentByHash(sha256Hash) as
+      | (OcrDocumentDetail & { organizationId?: string })
+      | null;
     if (existingDuplicate) {
-      throw new AppError(
-        409,
-        'DOCUMENT_DUPLICATE_DETECTED',
-        `Ce document a déjà été importé sur la plateforme sous la référence "${existingDuplicate.fileName}" (ID: ${existingDuplicate.id}).`
-      );
+      const isSameTenant =
+        existingDuplicate.uploadedById === actor.id ||
+        (Boolean(actorOrgId) && existingDuplicate.organizationId === actorOrgId);
+      if (isSameTenant) {
+        throw new AppError(
+          409,
+          'DOCUMENT_DUPLICATE_DETECTED',
+          `Ce document a déjà été importé sur la plateforme sous la référence "${existingDuplicate.fileName}" (ID: ${existingDuplicate.id}).`
+        );
+      }
     }
 
     const docId = `ocr-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
@@ -8143,11 +8654,13 @@ export class TradeLinkDomainServices {
         maxAttempts: 3,
         createdAt: new Date().toISOString(),
         startedAt: new Date().toISOString(),
-      });
+        ...(actorOrgId ? { organizationId: actorOrgId } : {}),
+      } as OcrQueueJob);
     }
 
-    const docRecord: OcrDocumentDetail = {
+    const docRecord: OcrDocumentDetail & { organizationId?: string } = {
       id: docId,
+      organizationId: actorOrgId,
       fileName,
       fileSize: fileSizeBytes,
       fileType: effectiveMime.includes('pdf') ? 'PDF' : 'IMAGE',
@@ -8218,21 +8731,24 @@ export class TradeLinkDomainServices {
   }): OcrDocumentDetail[] {
     const isElevated = actor.role === 'ADMIN' || actor.role === 'COMPTABLE' || actor.role === 'SUPPORT';
     const targetUserId = isElevated ? undefined : actor.id;
-    return this.repo.listOcrDocuments(targetUserId, params.profile, params.status);
+    const targetOrgId = isElevated ? undefined : this.resolveActorOrganizationId(actor);
+    return this.repo.listOcrDocuments(targetUserId, params.profile, params.status, targetOrgId);
   }
 
   public getOcrDocumentByIdService(
     documentId: string,
     actor: NonNullable<ServerRequestContext['user']>
   ): OcrDocumentDetail {
-    const doc = this.repo.getOcrDocumentById(documentId);
+    const doc = this.repo.getOcrDocumentById(documentId) as (OcrDocumentDetail & { organizationId?: string }) | null;
     if (!doc) {
       throw new AppError(404, 'DOCUMENT_NOT_FOUND', `Document OCR "${documentId}" introuvable.`);
     }
 
-    // Anti-IDOR : propriétaire ou rôles habilités (ADMIN, COMPTABLE, SUPPORT)
+    // Anti-IDOR : propriétaire / même organisation ou rôles habilités (ADMIN, COMPTABLE, SUPPORT)
     const isElevated = actor.role === 'ADMIN' || actor.role === 'COMPTABLE' || actor.role === 'SUPPORT';
-    if (doc.uploadedById !== actor.id && !isElevated) {
+    const actorOrgId = this.resolveActorOrganizationId(actor);
+    const sameOrg = Boolean(actorOrgId && doc.organizationId && doc.organizationId === actorOrgId);
+    if (doc.uploadedById !== actor.id && !sameOrg && !isElevated) {
       throw new AppError(403, 'FORBIDDEN_IDOR_DOCUMENT_ACCESS', 'Accès interdit : vous ne pouvez consulter que les documents de votre organisation.');
     }
 
@@ -8403,8 +8919,27 @@ export class TradeLinkDomainServices {
     return { success: true };
   }
 
-  public getOcrQueueStatusService(): { queue: OcrQueueJob[]; totalPending: number; totalCompleted: number } {
-    const jobs = this.repo.getOcrQueueJobs();
+  public getOcrQueueStatusService(
+    actor?: NonNullable<ServerRequestContext['user']>
+  ): { queue: OcrQueueJob[]; totalPending: number; totalCompleted: number } {
+    if (actor?.role === 'VISITEUR') {
+      throw new AppError(403, 'VISITOR_ACCOUNT_PENDING_APPROVAL', 'Accès à la file OCR interdit aux comptes Visiteur.');
+    }
+    let jobs = this.repo.getOcrQueueJobs() as Array<OcrQueueJob & { organizationId?: string }>;
+    const isElevated = actor && (actor.role === 'ADMIN' || actor.role === 'COMPTABLE' || actor.role === 'SUPPORT');
+    if (actor && !isElevated) {
+      const actorOrgId = this.resolveActorOrganizationId(actor);
+      const accessibleDocs = new Set(
+        this.repo
+          .listOcrDocuments(actor.id, undefined, undefined, actorOrgId)
+          .map((d) => d.id)
+      );
+      jobs = jobs.filter(
+        (j) =>
+          accessibleDocs.has(j.documentId) ||
+          (Boolean(actorOrgId) && j.organizationId === actorOrgId)
+      );
+    }
     const totalPending = jobs.filter((j) => j.status === 'PENDING' || j.status === 'RUNNING').length;
     const totalCompleted = jobs.filter((j) => j.status === 'COMPLETED').length;
     return {
@@ -8540,6 +9075,90 @@ export class TradeLinkDomainServices {
       relatedEntityType?: 'ORDER' | 'SHIPMENT' | 'QUOTE' | 'TICKET' | 'OTHER';
     }
   ): ConversationRecord {
+    if (actor.role === 'VISITEUR') {
+      throw new AppError(403, 'VISITOR_ACCOUNT_PENDING_APPROVAL', 'Messagerie B2B non autorisée pour les comptes Visiteur.');
+    }
+    if (actor.role !== 'ADMIN' && !payload.participants.some((p) => p.id === actor.id)) {
+      throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous devez faire partie des participants de la conversation créée.');
+    }
+
+    const actorOrgId = this.resolveActorOrganizationId(actor);
+    if (payload.relatedEntityId && actor.role !== 'ADMIN') {
+      const snap = this.repo.getSnapshot();
+      if (payload.relatedEntityType === 'ORDER') {
+        const order = snap.orders.find((o) => (o.id === payload.relatedEntityId || o.orderNumber === payload.relatedEntityId) && !o.deletedAt) as
+          | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+          | undefined;
+        if (order) {
+          const allowed =
+            order.clientId === actor.id ||
+            order.supplierId === actor.id ||
+            (Boolean(actorOrgId) && (order.organizationId === actorOrgId || order.supplierOrganizationId === actorOrgId));
+          if (!allowed) {
+            throw new AppError(403, 'MULTI_TENANT_ISOLATION_VIOLATION', 'Impossible de lier une conversation à une commande d’une autre organisation.');
+          }
+        }
+      } else if (payload.relatedEntityType === 'QUOTE') {
+        const quote = snap.quotes.find((q) => q.id === payload.relatedEntityId || q.quoteNumber === payload.relatedEntityId) as
+          | (QuoteRecord & { organizationId?: string; supplierOrganizationId?: string })
+          | undefined;
+        if (quote) {
+          const allowed =
+            quote.clientId === actor.id ||
+            quote.supplierId === actor.id ||
+            (Boolean(actorOrgId) && (quote.organizationId === actorOrgId || quote.supplierOrganizationId === actorOrgId));
+          if (!allowed) {
+            throw new AppError(403, 'MULTI_TENANT_ISOLATION_VIOLATION', 'Impossible de lier une conversation à un devis d’une autre organisation.');
+          }
+        }
+      } else if (payload.relatedEntityType === 'SHIPMENT') {
+        const shipment = snap.shipments.find((s) => s.id === payload.relatedEntityId || s.trackingNumber === payload.relatedEntityId) as
+          | (ShipmentRecord & { organizationId?: string; carrierOrganizationId?: string })
+          | undefined;
+        if (shipment) {
+          const allowed =
+            shipment.clientId === actor.id ||
+            shipment.carrierId === actor.id ||
+            (Boolean(actorOrgId) && (shipment.organizationId === actorOrgId || shipment.carrierOrganizationId === actorOrgId));
+          if (!allowed) {
+            throw new AppError(403, 'MULTI_TENANT_ISOLATION_VIOLATION', 'Impossible de lier une conversation à une expédition d’une autre organisation.');
+          }
+        }
+      } else if (payload.relatedEntityType === 'TICKET' && actor.role !== 'SUPPORT') {
+        const ticket = this.repo.getSupportTicket(payload.relatedEntityId);
+        if (ticket && ticket.requesterId !== actor.id) {
+          throw new AppError(403, 'MULTI_TENANT_ISOLATION_VIOLATION', 'Impossible de lier une conversation au ticket d’une autre organisation.');
+        }
+      }
+    }
+
+    // Si conversation DIRECT sans entité liée, refuser d'attacher arbitrairement un utilisateur connu d'une autre organisation sans lien commercial
+    if (payload.type === 'DIRECT' && !payload.relatedEntityId && actor.role !== 'ADMIN' && actor.role !== 'SUPPORT') {
+      const snap = this.repo.getSnapshot();
+      for (const p of payload.participants) {
+        if (p.id === actor.id) continue;
+        const pAcc = this.findAccountByIdOrEmail(p.id) ?? (p.email ? this.accountsByEmail.get(p.email.trim().toLowerCase()) : undefined);
+        const pOrgId = this.resolveAccountOrganizationId(pAcc);
+        if (actorOrgId && pOrgId && pOrgId !== actorOrgId) {
+          const hasSharedOrder = snap.orders.some(
+            (o) =>
+              !o.deletedAt &&
+              ((o.clientId === actor.id && o.supplierId === p.id) || (o.supplierId === actor.id && o.clientId === p.id))
+          );
+          const hasSharedQuote = snap.quotes.some(
+            (q) => (q.clientId === actor.id && q.supplierId === p.id) || (q.supplierId === actor.id && q.clientId === p.id)
+          );
+          if (!hasSharedOrder && !hasSharedQuote) {
+            throw new AppError(
+              403,
+              'MULTI_TENANT_ISOLATION_VIOLATION',
+              'Création de conversation directe inter-organisations sans relation commerciale refusée.'
+            );
+          }
+        }
+      }
+    }
+
     const conv = defaultB2BMessagingEngine.createConversation({
       type: payload.type,
       title: payload.title,
@@ -8556,6 +9175,9 @@ export class TradeLinkDomainServices {
   public listConversationsService(
     actor: NonNullable<ServerRequestContext['user']>
   ): ConversationRecord[] {
+    if (actor.role === 'VISITEUR') {
+      throw new AppError(403, 'VISITOR_ACCOUNT_PENDING_APPROVAL', 'Messagerie B2B non autorisée pour les comptes Visiteur.');
+    }
     return this.repo.listConversationsForUser(actor.id, actor.role);
   }
 
@@ -8822,6 +9444,12 @@ export class TradeLinkDomainServices {
 
     const supplierId = actor.role === 'FOURNISSEUR' ? actor.id : payload.supplierId || actor.id;
     const supplierName = actor.role === 'FOURNISSEUR' ? (actor.companyName || actor.email || 'Fournisseur') : (payload.supplierName || 'Fournisseur Certifié');
+    const resolvedOrgId =
+      actor.role === 'FOURNISSEUR'
+        ? this.resolveActorOrganizationId(actor)
+        : payload.organizationId ??
+          this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(supplierId)) ??
+          this.resolveActorOrganizationId(actor);
 
     try {
       const createdProduct = defaultCatalogEngine.createProduct({
@@ -8829,7 +9457,8 @@ export class TradeLinkDomainServices {
         supplierId,
         supplierName,
         originalLanguage: payload.originalLanguage || 'fr',
-      });
+      }) as ProductItem & { organizationId?: string };
+      createdProduct.organizationId = resolvedOrgId;
 
       this.repo.executeTransaction((tx) => {
         tx.products.unshift(createdProduct);
@@ -9088,15 +9717,66 @@ export class TradeLinkDomainServices {
     actor?: ServerRequestContext['user'],
     supplierId?: string
   ) {
+    if (actor?.role === 'VISITEUR') {
+      throw new AppError(403, 'VISITOR_ACCOUNT_PENDING_APPROVAL', 'Accès aux stocks interdit aux comptes Visiteur.');
+    }
+    if (!actor || !['ADMIN', 'COMPTABLE', 'FOURNISSEUR', 'CLIENT'].includes(actor.role)) {
+      throw new AppError(403, 'FORBIDDEN_STOCK_ACCESS', 'Accès aux stocks refusé pour ce rôle.');
+    }
+    defaultCatalogEngine.syncProducts(
+      this.repo.getSnapshot().products.filter((p) => !p.deletedAt),
+      false
+    );
     if (actor?.role === 'FOURNISSEUR') {
-      return defaultStockEngine.getOverview(actor.id);
+      const actorOrgId = this.resolveActorOrganizationId(actor);
+      const ownedIds = new Set(
+        this.repo
+          .getSnapshot()
+          .products.filter(
+            (p: any) =>
+              !p.deletedAt &&
+              (p.supplierId === actor.id || (Boolean(actorOrgId) && p.organizationId === actorOrgId))
+          )
+          .map((p) => p.id)
+      );
+      const overview = defaultStockEngine.getOverview();
+      const visibleProducts = overview.products.filter((p) => ownedIds.has(p.id));
+      let totalAvailable = 0;
+      let totalReserved = 0;
+      let totalOrdered = 0;
+      let totalShipped = 0;
+      let lowStockItems = 0;
+      let outOfStockItems = 0;
+      for (const p of visibleProducts) {
+        totalAvailable += p.stockAvailable;
+        totalReserved += p.stockReserved;
+        totalOrdered += p.stockOrdered || 0;
+        totalShipped += p.stockShipped || 0;
+        if (p.stockStatus === 'OUT_OF_STOCK') outOfStockItems++;
+        else if (p.stockStatus === 'LOW_STOCK') lowStockItems++;
+      }
+      return {
+        totalAvailable,
+        totalReserved,
+        totalOrdered,
+        totalShipped,
+        lowStockItems,
+        outOfStockItems,
+        totalReferences: visibleProducts.length,
+        products: visibleProducts,
+      };
     }
     if (actor?.role === 'CLIENT') {
       const overview = defaultStockEngine.getOverview(supplierId);
-      return {
-        totalReferences: overview.totalReferences,
-        totalAvailable: overview.totalAvailable,
-        products: overview.products.map((p) => ({
+      const publishedIds = new Set(
+        this.repo
+          .getSnapshot()
+          .products.filter((p) => !p.deletedAt && p.isPublished !== false)
+          .map((p) => p.id)
+      );
+      const visibleProducts = overview.products
+        .filter((p) => publishedIds.has(p.id))
+        .map((p) => ({
           id: p.id,
           sku: p.sku,
           name: p.name,
@@ -9106,10 +9786,45 @@ export class TradeLinkDomainServices {
           stockAvailable: p.stockAvailable,
           stockStatus: p.stockStatus,
           minOrderQuantity: p.minOrderQuantity,
-        })),
+        }));
+      return {
+        totalReferences: visibleProducts.length,
+        totalAvailable: visibleProducts.reduce((sum, p) => sum + p.stockAvailable, 0),
+        products: visibleProducts,
       };
     }
-    return defaultStockEngine.getOverview(supplierId);
+    const activeRepoIds = new Set(
+      this.repo
+        .getSnapshot()
+        .products.filter((p) => !p.deletedAt)
+        .map((p) => p.id)
+    );
+    const overview = defaultStockEngine.getOverview(supplierId);
+    const visibleProducts = overview.products.filter((p) => activeRepoIds.has(p.id));
+    let totalAvailable = 0;
+    let totalReserved = 0;
+    let totalOrdered = 0;
+    let totalShipped = 0;
+    let lowStockItems = 0;
+    let outOfStockItems = 0;
+    for (const p of visibleProducts) {
+      totalAvailable += p.stockAvailable;
+      totalReserved += p.stockReserved;
+      totalOrdered += p.stockOrdered || 0;
+      totalShipped += p.stockShipped || 0;
+      if (p.stockStatus === 'OUT_OF_STOCK') outOfStockItems++;
+      else if (p.stockStatus === 'LOW_STOCK') lowStockItems++;
+    }
+    return {
+      totalAvailable,
+      totalReserved,
+      totalOrdered,
+      totalShipped,
+      lowStockItems,
+      outOfStockItems,
+      totalReferences: visibleProducts.length,
+      products: visibleProducts,
+    };
   }
 
   public listStockMovementsService(
@@ -9128,24 +9843,33 @@ export class TradeLinkDomainServices {
     }
     const effectiveFilter = { ...(filter || {}) };
     if (actor?.role === 'FOURNISSEUR') {
-      effectiveFilter.supplierId = actor.id;
+      delete effectiveFilter.supplierId;
     }
 
-    const engineList = defaultStockEngine.listMovements(effectiveFilter);
+    const actorOrgId = actor ? this.resolveActorOrganizationId(actor) : undefined;
+    const activeRepoProducts = this.repo.getSnapshot().products.filter((p) => !p.deletedAt);
+    const activeRepoProductIds = new Set(activeRepoProducts.map((p) => p.id));
     const supplierProductIds =
       actor?.role === 'FOURNISSEUR'
         ? new Set(
-            this.repo
-              .getSnapshot()
-              .products.filter((p) => p.supplierId === actor.id)
+            activeRepoProducts
+              .filter(
+                (p: any) =>
+                  p.supplierId === actor.id || (Boolean(actorOrgId) && p.organizationId === actorOrgId)
+              )
               .map((p) => p.id)
           )
         : null;
 
+    const allowedProductIds = supplierProductIds ?? activeRepoProductIds;
+    const engineList = defaultStockEngine
+      .listMovements(effectiveFilter)
+      .filter((m) => allowedProductIds.has(m.productId));
+
     const repoMovements = (this.repo.getSnapshot().stockMovements || []).filter((m) => {
       if (effectiveFilter.productId && m.productId !== effectiveFilter.productId) return false;
       if (effectiveFilter.movementType && m.movementType !== effectiveFilter.movementType) return false;
-      if (supplierProductIds && !supplierProductIds.has(m.productId)) return false;
+      if (!allowedProductIds.has(m.productId)) return false;
       return true;
     });
 
@@ -9175,6 +9899,10 @@ export class TradeLinkDomainServices {
     if (actor.role === 'CLIENT') {
       throw new AppError(403, 'FORBIDDEN_CLIENT_STOCK_MUTATION', 'Les clients ne peuvent pas enregistrer d’entrées de stock.');
     }
+    defaultCatalogEngine.syncProducts(
+      this.repo.getSnapshot().products.filter((p) => !p.deletedAt),
+      false
+    );
 
     try {
       const movement = defaultStockEngine.recordInbound({
@@ -9241,6 +9969,10 @@ export class TradeLinkDomainServices {
     if (actor.role === 'CLIENT') {
       throw new AppError(403, 'FORBIDDEN_CLIENT_STOCK_MUTATION', 'Les clients ne peuvent pas ajuster les stocks.');
     }
+    defaultCatalogEngine.syncProducts(
+      this.repo.getSnapshot().products.filter((p) => !p.deletedAt),
+      false
+    );
 
     try {
       const movement = defaultStockEngine.adjustStock({
@@ -9304,8 +10036,68 @@ export class TradeLinkDomainServices {
     if (actor.role === 'COMPTABLE') {
       throw new AppError(403, 'FORBIDDEN_COMPTABLE_READ_ONLY', "Le profil Comptable dispose d'un accès strictement en lecture seule.");
     }
+    if (actor.role === 'VISITEUR' || actor.role === 'SUPPORT' || actor.role === 'TRANSPORTEUR') {
+      throw new AppError(403, 'FORBIDDEN_STOCK_RESERVATION', 'Votre rôle ne permet pas de réserver du stock.');
+    }
 
-    const clientId = payload.clientId || (actor.role === 'CLIENT' ? actor.id : 'client-order');
+    const actorOrgId = this.resolveActorOrganizationId(actor);
+    const snap = this.repo.getSnapshot();
+    const linkedOrder = snap.orders.find(
+      (o) => (o.id === payload.orderId || o.orderNumber === payload.orderId) && !o.deletedAt
+    ) as (OrderRecord & { organizationId?: string; supplierOrganizationId?: string }) | undefined;
+
+    if (actor.role === 'CLIENT') {
+      if (payload.clientId && payload.clientId !== actor.id) {
+        throw new AppError(
+          403,
+          'RESOURCE_OWNERSHIP_VIOLATION',
+          'Protection IDOR : un client ne peut réserver du stock que pour son propre compte.'
+        );
+      }
+      if (
+        linkedOrder &&
+        linkedOrder.clientId !== actor.id &&
+        (!actorOrgId || linkedOrder.organizationId !== actorOrgId)
+      ) {
+        throw new AppError(
+          403,
+          'MULTI_TENANT_ISOLATION_VIOLATION',
+          'Accès refusé : cette commande appartient à une autre organisation.'
+        );
+      }
+    }
+
+    if (actor.role === 'FOURNISSEUR') {
+      if (
+        linkedOrder &&
+        linkedOrder.supplierId !== actor.id &&
+        (!actorOrgId || (linkedOrder.supplierOrganizationId !== actorOrgId && linkedOrder.organizationId !== actorOrgId))
+      ) {
+        throw new AppError(
+          403,
+          'MULTI_TENANT_ISOLATION_VIOLATION',
+          'Accès refusé : cette commande appartient à un autre fournisseur.'
+        );
+      }
+      for (const item of payload.items || []) {
+        const prod = snap.products.find((p) => p.id === item.productId && !p.deletedAt) as
+          | (ProductItem & { organizationId?: string })
+          | undefined;
+        if (
+          prod &&
+          prod.supplierId !== actor.id &&
+          (!actorOrgId || prod.organizationId !== actorOrgId)
+        ) {
+          throw new AppError(
+            403,
+            'RESOURCE_OWNERSHIP_VIOLATION',
+            'Protection IDOR : vous ne pouvez réserver du stock que pour vos propres produits.'
+          );
+        }
+      }
+    }
+
+    const clientId = actor.role === 'CLIENT' ? actor.id : payload.clientId || linkedOrder?.clientId || 'client-order';
     const clientName = payload.clientName || actor.companyName || actor.email;
 
     try {
@@ -9369,6 +10161,41 @@ export class TradeLinkDomainServices {
     if (actor.role === 'COMPTABLE') {
       throw new AppError(403, 'FORBIDDEN_COMPTABLE_READ_ONLY', "Le profil Comptable dispose d'un accès strictement en lecture seule.");
     }
+    if (actor.role === 'VISITEUR' || actor.role === 'SUPPORT' || actor.role === 'TRANSPORTEUR') {
+      throw new AppError(403, 'FORBIDDEN_STOCK_RELEASE', 'Votre rôle ne permet pas de libérer une réservation de stock.');
+    }
+
+    const actorOrgId = this.resolveActorOrganizationId(actor);
+    const snap = this.repo.getSnapshot();
+    const matchingReservations = defaultStockEngine.listReservations({}).filter(
+      (r) =>
+        (payload.reservationId && r.id === payload.reservationId) ||
+        (payload.orderId && (r.orderId === payload.orderId || r.orderNumber === payload.orderId))
+    );
+    if (actor.role === 'CLIENT') {
+      for (const r of matchingReservations) {
+        const resOrder = snap.orders.find((o) => o.id === r.orderId && !o.deletedAt) as
+          | (OrderRecord & { organizationId?: string })
+          | undefined;
+        const ownsRes =
+          r.clientId === actor.id || (Boolean(actorOrgId) && resOrder?.organizationId === actorOrgId);
+        if (!ownsRes) {
+          throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Protection IDOR : vous ne pouvez libérer que vos propres réservations.');
+        }
+      }
+    } else if (actor.role === 'FOURNISSEUR') {
+      for (const r of matchingReservations) {
+        const prod = snap.products.find((p) => p.id === r.productId && !p.deletedAt) as
+          | (ProductItem & { organizationId?: string })
+          | undefined;
+        const ownsProd =
+          prod &&
+          (prod.supplierId === actor.id || (Boolean(actorOrgId) && prod.organizationId === actorOrgId));
+        if (prod && !ownsProd) {
+          throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Protection IDOR : cette réservation concerne les produits d’un autre fournisseur.');
+        }
+      }
+    }
 
     try {
       const movements = defaultStockEngine.releaseReservation({
@@ -9431,6 +10258,41 @@ export class TradeLinkDomainServices {
   ): StockMovementRecord[] {
     if (actor.role === 'COMPTABLE') {
       throw new AppError(403, 'FORBIDDEN_COMPTABLE_READ_ONLY', "Le profil Comptable dispose d'un accès strictement en lecture seule.");
+    }
+    if (actor.role === 'VISITEUR' || actor.role === 'SUPPORT' || actor.role === 'TRANSPORTEUR') {
+      throw new AppError(403, 'FORBIDDEN_STOCK_FULFILL', 'Votre rôle ne permet pas de confirmer une expédition de stock.');
+    }
+
+    const actorOrgId = this.resolveActorOrganizationId(actor);
+    const snap = this.repo.getSnapshot();
+    const matchingReservations = defaultStockEngine.listReservations({}).filter(
+      (r) =>
+        (payload.reservationId && r.id === payload.reservationId) ||
+        (payload.orderId && (r.orderId === payload.orderId || r.orderNumber === payload.orderId))
+    );
+    if (actor.role === 'CLIENT') {
+      for (const r of matchingReservations) {
+        const resOrder = snap.orders.find((o) => o.id === r.orderId && !o.deletedAt) as
+          | (OrderRecord & { organizationId?: string })
+          | undefined;
+        const ownsRes =
+          r.clientId === actor.id || (Boolean(actorOrgId) && resOrder?.organizationId === actorOrgId);
+        if (!ownsRes) {
+          throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Protection IDOR : vous ne pouvez traiter que vos propres réservations.');
+        }
+      }
+    } else if (actor.role === 'FOURNISSEUR') {
+      for (const r of matchingReservations) {
+        const prod = snap.products.find((p) => p.id === r.productId && !p.deletedAt) as
+          | (ProductItem & { organizationId?: string })
+          | undefined;
+        const ownsProd =
+          prod &&
+          (prod.supplierId === actor.id || (Boolean(actorOrgId) && prod.organizationId === actorOrgId));
+        if (prod && !ownsProd) {
+          throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Protection IDOR : cette réservation concerne les produits d’un autre fournisseur.');
+        }
+      }
     }
 
     try {
@@ -9738,8 +10600,29 @@ export class TradeLinkDomainServices {
     actor: NonNullable<ServerRequestContext['user']>,
     alertId: string
   ): StockAlertRecord {
-    if (actor.role === 'COMPTABLE' || actor.role === 'CLIENT') {
+    if (actor.role === 'COMPTABLE' || actor.role === 'CLIENT' || actor.role === 'VISITEUR' || actor.role === 'SUPPORT' || actor.role === 'TRANSPORTEUR') {
       throw new AppError(403, 'FORBIDDEN_ALERT_MUTATION', 'Accès non autorisé.');
+    }
+    if (actor.role === 'FOURNISSEUR') {
+      const targetAlert = defaultStockEngine.getAlerts(undefined, false).find((a) => a.id === alertId);
+      if (targetAlert) {
+        const actorOrgId = this.resolveActorOrganizationId(actor);
+        const prod = this.repo
+          .getSnapshot()
+          .products.find((p) => p.id === targetAlert.productId && !p.deletedAt) as
+          | (ProductItem & { organizationId?: string })
+          | undefined;
+        const ownsAlert =
+          targetAlert.supplierId === actor.id ||
+          (Boolean(actorOrgId) && prod?.organizationId === actorOrgId);
+        if (!ownsAlert) {
+          throw new AppError(
+            403,
+            'RESOURCE_OWNERSHIP_VIOLATION',
+            'Protection IDOR : vous ne pouvez résoudre que les alertes de stock de votre organisation.'
+          );
+        }
+      }
     }
     try {
       return defaultStockEngine.resolveAlertManual(alertId);
@@ -9765,6 +10648,34 @@ export class TradeLinkDomainServices {
   // ============================================================================
   // PROMPT 12 : GESTION DOCUMENTAIRE & FACTURATION MULTI-JURIDICTIONS
   // ============================================================================
+
+  private enforceDocumentAccessOrThrow(
+    actor: NonNullable<ServerRequestContext['user']>,
+    document: CommercialDocumentRecord,
+    action: 'VIEW' | 'DOWNLOAD' | 'CREATE_CREDIT_NOTE' | 'ARCHIVE'
+  ): void {
+    const resolvedOrgId = this.resolveActorOrganizationId(actor);
+    const scopedActor = {
+      id: actor.id,
+      email: actor.email,
+      role: actor.role,
+      organizationId: resolvedOrgId,
+      companyId: actor.companyId,
+    };
+    try {
+      BillingDocumentEngine.enforceDocumentAccess(scopedActor, document, action);
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      if (err instanceof BillingDocumentError) {
+        throw new AppError(err.statusCode, err.errorCode, err.message);
+      }
+      throw new AppError(
+        403,
+        'DOCUMENT_ACCESS_FORBIDDEN',
+        err instanceof Error ? err.message : 'Accès refusé au document commercial.'
+      );
+    }
+  }
 
   public createCommercialDocumentService(params: {
     actor: NonNullable<ServerRequestContext['user']>;
@@ -9808,16 +10719,182 @@ export class TradeLinkDomainServices {
     if (params.actor.role === 'COMPTABLE') {
       throw new AppError(403, 'COMPTABLE_STAGE3_READONLY_SOURCE_DATA', 'Le profil COMPTABLE est en lecture seule sur les documents légaux.');
     }
-    // Client ne peut pas émettre de facture
-    if (params.actor.role === 'CLIENT' && (params.documentType === 'COMMERCIAL_INVOICE' || params.documentType === 'CREDIT_NOTE' || params.documentType === 'DELIVERY_NOTE')) {
-      throw new AppError(403, 'FORBIDDEN_CLIENT_DOCUMENT_CREATION', 'Le Client ne peut pas émettre de facture, d’avoir ou de bon de livraison.');
+    // RBAC: Seuls ADMIN, FOURNISSEUR, CLIENT et TRANSPORTEUR peuvent créer des documents (VISITEUR et SUPPORT bloqués)
+    if (!['ADMIN', 'FOURNISSEUR', 'CLIENT', 'TRANSPORTEUR'].includes(params.actor.role)) {
+      throw new AppError(
+        403,
+        'FORBIDDEN_DOCUMENT_CREATION',
+        `Le rôle ${params.actor.role} n’est pas autorisé à émettre des documents commerciaux.`
+      );
+    }
+    if (!params.documentType) {
+      throw new AppError(400, 'INVALID_DOCUMENT_PAYLOAD', 'Le type de document (documentType) est obligatoire.');
+    }
+    // Client limité aux documents acheteur (bon de commande / devis)
+    if (params.actor.role === 'CLIENT' && !['PURCHASE_ORDER', 'QUOTE'].includes(params.documentType)) {
+      throw new AppError(
+        403,
+        'FORBIDDEN_CLIENT_DOCUMENT_CREATION',
+        'Le Client ne peut émettre que des bons de commande ou des demandes de devis.'
+      );
+    }
+    // Transporteur limité aux documents logistiques (lettre de voiture / bon de livraison)
+    if (params.actor.role === 'TRANSPORTEUR' && !['TRANSPORT_DOCUMENT', 'DELIVERY_NOTE'].includes(params.documentType)) {
+      throw new AppError(
+        403,
+        'FORBIDDEN_DOCUMENT_CREATION',
+        'Le Transporteur ne peut émettre que des documents de transport (TRANSPORT_DOCUMENT) ou bons de livraison (DELIVERY_NOTE).'
+      );
     }
 
-    const doc = BillingDocumentEngine.createCommercialDocument({
-      ...params,
-      createdByUserId: params.actor.id,
-      createdByUserName: params.actor.email,
-    });
+    const actorOrgId = this.resolveActorOrganizationId(params.actor);
+
+    const relatedOrder = params.orderId
+      ? (this.repo.findOrderById(params.orderId) as (OrderRecord & { organizationId?: string; supplierOrganizationId?: string }) | null)
+      : null;
+    if (relatedOrder && params.actor.role !== 'ADMIN') {
+      const authorizedOrder =
+        (params.actor.role === 'CLIENT' &&
+          (relatedOrder.clientId === params.actor.id ||
+            (Boolean(actorOrgId) && relatedOrder.organizationId === actorOrgId))) ||
+        (params.actor.role === 'FOURNISSEUR' &&
+          (relatedOrder.supplierId === params.actor.id ||
+            (Boolean(actorOrgId) && relatedOrder.supplierOrganizationId === actorOrgId)));
+      if (!authorizedOrder) {
+        throw new AppError(403, 'DOCUMENT_ORDER_ACCESS_FORBIDDEN', 'Accès refusé (Anti-IDOR) : commande liée non autorisée pour votre organisation.');
+      }
+    }
+
+    const relatedQuote = params.quoteId
+      ? (this.repo.findQuoteById(params.quoteId) as (QuoteRecord & { organizationId?: string; supplierOrganizationId?: string }) | null)
+      : null;
+    if (relatedQuote && params.actor.role !== 'ADMIN') {
+      const authorizedQuote =
+        (params.actor.role === 'CLIENT' &&
+          (relatedQuote.clientId === params.actor.id ||
+            (Boolean(actorOrgId) && relatedQuote.organizationId === actorOrgId))) ||
+        (params.actor.role === 'FOURNISSEUR' &&
+          (relatedQuote.supplierId === params.actor.id ||
+            (Boolean(actorOrgId) && relatedQuote.supplierOrganizationId === actorOrgId)));
+      if (!authorizedQuote) {
+        throw new AppError(403, 'DOCUMENT_QUOTE_ACCESS_FORBIDDEN', 'Accès refusé (Anti-IDOR) : devis lié non autorisé pour votre organisation.');
+      }
+    }
+
+    const relatedShipment = params.shipmentId
+      ? (this.repo.findShipmentById(params.shipmentId) as (ShipmentRecord & { organizationId?: string; supplierOrganizationId?: string; carrierOrganizationId?: string }) | null)
+      : null;
+    if (relatedShipment && params.actor.role !== 'ADMIN') {
+      const authorizedShipment =
+        (params.actor.role === 'CLIENT' &&
+          (relatedShipment.clientId === params.actor.id ||
+            (Boolean(actorOrgId) && relatedShipment.organizationId === actorOrgId))) ||
+        (params.actor.role === 'FOURNISSEUR' &&
+          (relatedShipment.supplierId === params.actor.id ||
+            (Boolean(actorOrgId) && relatedShipment.supplierOrganizationId === actorOrgId))) ||
+        (params.actor.role === 'TRANSPORTEUR' &&
+          (relatedShipment.carrierId === params.actor.id ||
+            (Boolean(actorOrgId) && relatedShipment.carrierOrganizationId === actorOrgId)));
+      if (!authorizedShipment) {
+        throw new AppError(403, 'DOCUMENT_SHIPMENT_ACCESS_FORBIDDEN', 'Accès refusé (Anti-IDOR) : expédition liée non autorisée pour votre organisation.');
+      }
+    }
+
+    const issuerAccount = params.issuer?.id
+      ? this.findAccountByIdOrEmail(params.issuer.id)
+      : params.issuer?.email
+      ? this.findAccountByIdOrEmail(params.issuer.email)
+      : undefined;
+    const recipientAccount = params.recipient?.id
+      ? this.findAccountByIdOrEmail(params.recipient.id)
+      : params.recipient?.email
+      ? this.findAccountByIdOrEmail(params.recipient.email)
+      : undefined;
+    const carrierAccount = params.carrier?.id
+      ? this.findAccountByIdOrEmail(params.carrier.id)
+      : params.carrier?.email
+      ? this.findAccountByIdOrEmail(params.carrier.email)
+      : undefined;
+
+    const issuerOrgId =
+      this.resolveAccountOrganizationId(issuerAccount) ??
+      (params.actor.role === 'CLIENT' || params.actor.role === 'FOURNISSEUR' ? actorOrgId : undefined);
+    const recipientOrgId = this.resolveAccountOrganizationId(recipientAccount);
+
+    const organizationId =
+      relatedOrder?.organizationId ??
+      relatedQuote?.organizationId ??
+      relatedShipment?.organizationId ??
+      (params.actor.role === 'CLIENT'
+        ? actorOrgId
+        : recipientAccount?.role === 'CLIENT'
+        ? recipientOrgId
+        : undefined);
+
+    const supplierOrganizationId =
+      relatedOrder?.supplierOrganizationId ??
+      relatedQuote?.supplierOrganizationId ??
+      relatedShipment?.supplierOrganizationId ??
+      (params.actor.role === 'FOURNISSEUR'
+        ? actorOrgId
+        : recipientAccount?.role === 'FOURNISSEUR'
+        ? recipientOrgId
+        : issuerAccount?.role === 'FOURNISSEUR'
+        ? issuerOrgId
+        : undefined);
+
+    const carrierOrganizationId =
+      relatedShipment?.carrierOrganizationId ??
+      (params.actor.role === 'TRANSPORTEUR'
+        ? actorOrgId
+        : this.resolveAccountOrganizationId(carrierAccount));
+
+    let doc: ScopedCommercialDocumentRecord;
+    try {
+      doc = BillingDocumentEngine.createCommercialDocument({
+        ...params,
+        createdByUserId: params.actor.id,
+        createdByUserName: params.actor.email,
+        organizationId,
+        supplierOrganizationId,
+        carrierOrganizationId,
+        issuerOrganizationId: issuerOrgId,
+        recipientOrganizationId: recipientOrgId,
+        clientId:
+          relatedOrder?.clientId ??
+          relatedQuote?.clientId ??
+          relatedShipment?.clientId ??
+          (params.actor.role === 'CLIENT'
+            ? params.actor.id
+            : recipientAccount?.role === 'CLIENT'
+            ? recipientAccount.userId
+            : undefined),
+        supplierId:
+          relatedOrder?.supplierId ??
+          relatedQuote?.supplierId ??
+          relatedShipment?.supplierId ??
+          (params.actor.role === 'FOURNISSEUR'
+            ? params.actor.id
+            : recipientAccount?.role === 'FOURNISSEUR'
+            ? recipientAccount.userId
+            : issuerAccount?.role === 'FOURNISSEUR'
+            ? issuerAccount.userId
+            : undefined),
+        carrierId:
+          relatedShipment?.carrierId ??
+          (params.actor.role === 'TRANSPORTEUR' ? params.actor.id : carrierAccount?.userId),
+      });
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      if (err instanceof BillingDocumentError) {
+        throw new AppError(err.statusCode, err.errorCode, err.message);
+      }
+      throw new AppError(
+        400,
+        'INVALID_DOCUMENT_PAYLOAD',
+        err instanceof Error ? err.message : 'Données de document commercial invalides.'
+      );
+    }
 
     this.repo.saveCommercialDocument(doc);
 
@@ -9863,14 +10940,27 @@ export class TradeLinkDomainServices {
       role: params.actor.role,
     };
 
-    BillingDocumentEngine.enforceDocumentAccess(actorInfo, originalInvoice, 'CREATE_CREDIT_NOTE');
+    this.enforceDocumentAccessOrThrow(params.actor, originalInvoice, 'CREATE_CREDIT_NOTE');
 
-    const result = BillingDocumentEngine.createCreditNoteFromInvoice(
-      originalInvoice,
-      params.reason,
-      actorInfo,
-      params.partialLines
-    );
+    let result: { creditNote: CommercialDocumentRecord; updatedOriginalInvoice: CommercialDocumentRecord };
+    try {
+      result = BillingDocumentEngine.createCreditNoteFromInvoice(
+        originalInvoice,
+        params.reason,
+        actorInfo,
+        params.partialLines
+      );
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      if (err instanceof BillingDocumentError) {
+        throw new AppError(err.statusCode, err.errorCode, err.message);
+      }
+      throw new AppError(
+        400,
+        'CREDIT_NOTE_CREATION_FAILED',
+        err instanceof Error ? err.message : 'Impossible d’émettre la facture d’avoir.'
+      );
+    }
 
     this.repo.saveCommercialDocument(result.creditNote);
     this.repo.saveCommercialDocument(result.updatedOriginalInvoice);
@@ -9901,7 +10991,7 @@ export class TradeLinkDomainServices {
     if (!doc) {
       throw new AppError(404, 'DOCUMENT_NOT_FOUND', 'Document commercial introuvable.');
     }
-    BillingDocumentEngine.enforceDocumentAccess(actor, doc, 'VIEW');
+    this.enforceDocumentAccessOrThrow(actor, doc, 'VIEW');
     return doc;
   }
 
@@ -9925,7 +11015,7 @@ export class TradeLinkDomainServices {
     targetLocale: Locale = 'fr'
   ): { pdfBuffer: Buffer; filename: string; mimeType: string } {
     const doc = this.getCommercialDocumentByIdService(actor, documentId);
-    BillingDocumentEngine.enforceDocumentAccess(actor, doc, 'DOWNLOAD');
+    this.enforceDocumentAccessOrThrow(actor, doc, 'DOWNLOAD');
     const pdfBuffer = BillingDocumentEngine.generateStandardPdfBuffer(doc, targetLocale);
     return {
       pdfBuffer,
@@ -9940,7 +11030,7 @@ export class TradeLinkDomainServices {
     secretKey?: string
   ): TemporaryDownloadTokenPayload & { downloadUrl: string } {
     const doc = this.getCommercialDocumentByIdService(actor, documentId);
-    BillingDocumentEngine.enforceDocumentAccess(actor, doc, 'DOWNLOAD');
+    this.enforceDocumentAccessOrThrow(actor, doc, 'DOWNLOAD');
     const resolvedSecret = secretKey ?? getServiceHmacSecret('DOCUMENT_DOWNLOAD_SECRET');
     const tokenPayload = BillingDocumentEngine.generateTemporaryDownloadToken(
       doc.id,
@@ -9997,7 +11087,7 @@ export class TradeLinkDomainServices {
     // Filtrage RBAC strict
     return docs.filter((d) => {
       try {
-        BillingDocumentEngine.enforceDocumentAccess(actor, d, 'VIEW');
+        this.enforceDocumentAccessOrThrow(actor, d, 'VIEW');
         return true;
       } catch {
         return false;
@@ -10905,6 +11995,10 @@ export class TradeLinkDomainServices {
     if (payload.orderId) ticket.orderId = payload.orderId;
     if (payload.invoiceId) ticket.invoiceId = payload.invoiceId;
     if (payload.productId) ticket.productId = payload.productId;
+    const ticketOrgId = this.resolveActorOrganizationId(actor);
+    if (ticketOrgId) {
+      (ticket as SupportTicketRecord & { organizationId?: string }).organizationId = ticketOrgId;
+    }
 
     this.repo.saveSupportTicket(ticket);
 
@@ -11277,7 +12371,9 @@ export class TradeLinkDomainServices {
   // PROMPT 18 : RECHERCHE GLOBALE ET ANALYSE INTELLIGENTE (ANALYTICS)
   // ==========================================================================
 
-  private buildDatasetSnapshotForAnalytics(): DatasetRepositorySnapshot {
+  private buildDatasetSnapshotForAnalytics(
+    actor?: NonNullable<ServerRequestContext['user']>
+  ): DatasetRepositorySnapshot {
     const snap = this.repo.getSnapshot();
     const tickets = this.repo.listSupportTickets();
     const directory = [
@@ -11289,16 +12385,160 @@ export class TradeLinkDomainServices {
       { id: 'usr-compta-01', name: 'Cabinet Fiduciaire Atlas', email: 'compta@atlas-fiduciaire.com', role: 'COMPTABLE' as UserRoleCode, companyName: 'Atlas Fiduciaire', country: 'FR' },
     ];
 
+    const allActiveProducts = (snap.products || []).filter((p: any) => !p.deletedAt);
+    const allActiveOrders = (snap.orders || []).filter((o: any) => !o.deletedAt);
+    const allQuotes = snap.quotes || [];
+    const allInvoices = snap.invoices || [];
+    const allShipments = snap.shipments || [];
+    const allDocuments = snap.commercialDocuments || [];
+
+    if (!actor || actor.role === 'ADMIN' || actor.role === 'COMPTABLE') {
+      return {
+        products: allActiveProducts,
+        orders: allActiveOrders,
+        quotes: allQuotes,
+        invoices: allInvoices,
+        shipments: allShipments,
+        documents: allDocuments,
+        tickets: tickets || [],
+        conversations: [],
+        usersDirectory: directory,
+      };
+    }
+
+    const actorOrgId = this.resolveActorOrganizationId(actor);
+
+    if (actor.role === 'VISITEUR' || actor.role === 'SUPPORT') {
+      return {
+        products:
+          actor.role === 'SUPPORT'
+            ? allActiveProducts.filter((p: any) => p.isPublished !== false)
+            : [],
+        orders: [],
+        quotes: [],
+        invoices: [],
+        shipments: [],
+        documents: [],
+        tickets: actor.role === 'SUPPORT' ? tickets || [] : [],
+        conversations: [],
+        usersDirectory: directory.filter((u) => u.id === actor.id),
+      };
+    }
+
+    let scopedProducts = allActiveProducts;
+    let scopedOrders = allActiveOrders;
+    let scopedQuotes = allQuotes;
+    let scopedInvoices = allInvoices;
+    let scopedShipments = allShipments;
+
+    if (actor.role === 'CLIENT') {
+      scopedProducts = allActiveProducts.filter((p: any) => p.isPublished !== false);
+      scopedOrders = allActiveOrders.filter(
+        (o: any) => o.clientId === actor.id || (Boolean(actorOrgId) && o.organizationId === actorOrgId)
+      );
+      scopedQuotes = allQuotes.filter(
+        (q: any) => q.clientId === actor.id || (Boolean(actorOrgId) && q.organizationId === actorOrgId)
+      );
+      scopedInvoices = allInvoices.filter(
+        (i: any) => i.clientId === actor.id || (Boolean(actorOrgId) && i.organizationId === actorOrgId)
+      );
+      scopedShipments = allShipments.filter(
+        (s: any) => s.clientId === actor.id || (Boolean(actorOrgId) && s.organizationId === actorOrgId)
+      );
+    } else if (actor.role === 'FOURNISSEUR') {
+      scopedProducts = allActiveProducts.filter(
+        (p: any) => p.supplierId === actor.id || (Boolean(actorOrgId) && p.organizationId === actorOrgId)
+      );
+      scopedOrders = allActiveOrders.filter(
+        (o: any) =>
+          o.supplierId === actor.id || (Boolean(actorOrgId) && o.supplierOrganizationId === actorOrgId)
+      );
+      scopedQuotes = allQuotes.filter(
+        (q: any) =>
+          q.supplierId === actor.id || (Boolean(actorOrgId) && q.supplierOrganizationId === actorOrgId)
+      );
+      scopedInvoices = allInvoices.filter(
+        (i: any) =>
+          i.supplierId === actor.id || (Boolean(actorOrgId) && i.supplierOrganizationId === actorOrgId)
+      );
+      const supplierOrderIds = new Set(scopedOrders.map((o) => o.id));
+      scopedShipments = allShipments.filter(
+        (s: any) =>
+          s.supplierId === actor.id ||
+          (Boolean(actorOrgId) &&
+            (s.supplierOrganizationId === actorOrgId || (Boolean(s.orderId) && supplierOrderIds.has(s.orderId))))
+      );
+    } else if (actor.role === 'TRANSPORTEUR') {
+      scopedProducts = [];
+      scopedOrders = [];
+      scopedQuotes = [];
+      scopedInvoices = [];
+      scopedShipments = allShipments.filter(
+        (s: any) =>
+          s.carrierId === actor.id || (Boolean(actorOrgId) && s.carrierOrganizationId === actorOrgId)
+      );
+    } else {
+      scopedProducts = [];
+      scopedOrders = [];
+      scopedQuotes = [];
+      scopedInvoices = [];
+      scopedShipments = [];
+    }
+
+    const accessibleOrderIds = new Set(scopedOrders.map((o) => o.id));
+    const accessibleInvoiceIds = new Set(scopedInvoices.map((i) => i.id));
+    const accessibleShipmentIds = new Set(scopedShipments.map((s) => s.id));
+
+    const scopedDocuments = allDocuments.filter((doc: any) => {
+      if (doc.uploadedById === actor.id) return true;
+      if (actor.role === 'CLIENT') {
+        if (doc.clientId === actor.id || (Boolean(actorOrgId) && doc.organizationId === actorOrgId)) return true;
+      } else if (actor.role === 'FOURNISSEUR') {
+        if (doc.supplierId === actor.id || (Boolean(actorOrgId) && doc.supplierOrganizationId === actorOrgId)) return true;
+      } else if (actor.role === 'TRANSPORTEUR') {
+        if (doc.carrierId === actor.id || (Boolean(actorOrgId) && doc.carrierOrganizationId === actorOrgId)) return true;
+      }
+      if (doc.orderId && accessibleOrderIds.has(doc.orderId)) return true;
+      if (doc.invoiceId && accessibleInvoiceIds.has(doc.invoiceId)) return true;
+      if (doc.shipmentId && accessibleShipmentIds.has(doc.shipmentId)) return true;
+      return false;
+    });
+
+    const scopedTickets = (tickets || []).filter(
+      (t: any) => t.requesterId === actor.id || (Boolean(actorOrgId) && t.organizationId === actorOrgId)
+    );
+
+    const activeSupplierIds = new Set<string>();
+    if (actor.role === 'CLIENT') {
+      for (const p of scopedProducts) {
+        if (p.supplierId) activeSupplierIds.add(p.supplierId);
+      }
+      for (const o of scopedOrders) {
+        if (o.supplierId) activeSupplierIds.add(o.supplierId);
+      }
+      for (const q of scopedQuotes) {
+        if (q.supplierId) activeSupplierIds.add(q.supplierId);
+      }
+      for (const inv of scopedInvoices) {
+        if (inv.supplierId) activeSupplierIds.add(inv.supplierId);
+      }
+    }
+
+    const scopedDirectory =
+      actor.role === 'CLIENT'
+        ? directory.filter((u) => u.id === actor.id || (u.role === 'FOURNISSEUR' && activeSupplierIds.has(u.id)))
+        : directory.filter((u) => u.id === actor.id);
+
     return {
-      products: snap.products || [],
-      orders: snap.orders || [],
-      quotes: snap.quotes || [],
-      invoices: snap.invoices || [],
-      shipments: snap.shipments || [],
-      documents: snap.commercialDocuments || [],
-      tickets: tickets || [],
+      products: scopedProducts,
+      orders: scopedOrders,
+      quotes: scopedQuotes,
+      invoices: scopedInvoices,
+      shipments: scopedShipments,
+      documents: scopedDocuments,
+      tickets: scopedTickets,
       conversations: [],
-      usersDirectory: directory,
+      usersDirectory: scopedDirectory,
     };
   }
 
@@ -11315,7 +12555,8 @@ export class TradeLinkDomainServices {
       dateTo?: string;
     }
   ): GlobalSearchResponse {
-    const snapshot = this.buildDatasetSnapshotForAnalytics();
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    const actorOrgId = this.resolveActorOrganizationId(actor);
     return GlobalSearchEngine.executeGlobalSearch({
       query: {
         query: params.query || '',
@@ -11330,7 +12571,7 @@ export class TradeLinkDomainServices {
       actor: {
         id: actor.id,
         role: actor.role as UserRoleCode,
-        companyName: (actor as any).companyName,
+        organizationId: actorOrgId,
       },
       snapshot,
     });
@@ -11341,9 +12582,10 @@ export class TradeLinkDomainServices {
     query: string,
     domain?: GlobalSearchDomain
   ): { suggestions: AutocompleteSuggestion[] } {
-    const snapshot = this.buildDatasetSnapshotForAnalytics();
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    const actorOrgId = this.resolveActorOrganizationId(actor);
     const suggestions = GlobalSearchEngine.getAutocompleteSuggestions(
-      { id: actor.id, role: actor.role as UserRoleCode },
+      { id: actor.id, role: actor.role as UserRoleCode, organizationId: actorOrgId },
       query || '',
       snapshot,
       domain
@@ -11369,7 +12611,7 @@ export class TradeLinkDomainServices {
         `Le rôle ${actor.role} n'est pas autorisé à accéder au tableau de bord analytique.`
       );
     }
-    const snapshot = this.buildDatasetSnapshotForAnalytics();
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
     const period = params?.period || '30D';
     const targetRole = actor.role === 'ADMIN' && params?.roleOverride ? params.roleOverride : (actor.role as UserRoleCode);
 

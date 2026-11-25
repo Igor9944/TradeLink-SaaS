@@ -88,7 +88,7 @@ const SUPPLIER_USER: NonNullable<ServerRequestContext['user']> = {
   role: 'FOURNISSEUR',
   sessionId: 'sess-supp-sec-01',
   companyName: 'EuroTech Industrial GmbH',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 const CLIENT_USER: NonNullable<ServerRequestContext['user']> = {
@@ -97,7 +97,7 @@ const CLIENT_USER: NonNullable<ServerRequestContext['user']> = {
   role: 'CLIENT',
   sessionId: 'sess-client-sec-01',
   companyName: 'Atlas Import & Distribution S.A.',
-  mfaVerified: false,
+  mfaVerified: true,
 };
 
 function createInitialTestDatabase(): DatabaseStateSnapshot {
@@ -203,8 +203,8 @@ export async function runAdminSecurityAuditTestSuite() {
   // Enregistrement des sessions uniques actives
   registerSingleActiveSession(ADMIN_1_USER.id, ADMIN_1_USER.sessionId, true);
   registerSingleActiveSession(ADMIN_2_USER.id, ADMIN_2_USER.sessionId, true);
-  registerSingleActiveSession(SUPPLIER_USER.id, SUPPLIER_USER.sessionId, false);
-  registerSingleActiveSession(CLIENT_USER.id, CLIENT_USER.sessionId, false);
+  registerSingleActiveSession(SUPPLIER_USER.id, SUPPLIER_USER.sessionId, true);
+  registerSingleActiveSession(CLIENT_USER.id, CLIENT_USER.sessionId, true);
 
   let passedTests = 0;
 

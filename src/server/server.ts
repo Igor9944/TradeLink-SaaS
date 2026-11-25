@@ -45,7 +45,7 @@ async function bootstrap(): Promise<void> {
 
   const repositoryStore = new TradeLinkRepositoryStore(
     defaultSnapshot,
-    true,
+    process.env.NODE_ENV === 'production' || dbMode === 'PRISMA_POSTGRESQL_16',
     dbMode === 'PGLITE_POSTGRESQL_16'
       ? {
           autoLoadFromDisk: true,

@@ -115,7 +115,7 @@ export class TradeLinkPostgresManager {
   }
 
   /**
-   * Initialise le moteur PostgreSQL 16 embarqué ou externe et applique les 2 migrations SQL (68 tables)
+   * Initialise le moteur PostgreSQL 16 embarqué ou externe et applique l'ensemble des migrations SQL Prisma dans l'ordre chronologique
    */
   public static async getOrInitPostgres16Engine(dataDir?: string): Promise<PGlite> {
     this.assertDatabaseAvailable();
@@ -127,26 +127,65 @@ export class TradeLinkPostgresManager {
     }
 
     if (!this.isSchemaMigrated) {
-      const mig1Path = path.join(
-        process.cwd(),
-        'prisma',
-        'migrations',
-        '20261118000000_init_tradelink_v6',
-        'migration.sql'
+      await this.pgliteInstance.exec(`
+        CREATE TABLE IF NOT EXISTS "_tradelink_pglite_migrations" (
+          "name" TEXT PRIMARY KEY,
+          "appliedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      const appliedRes = await this.pgliteInstance.query<{ name: string }>(
+        `SELECT "name" FROM "_tradelink_pglite_migrations";`
       );
-      const mig2Path = path.join(
-        process.cwd(),
-        'prisma',
-        'migrations',
-        '20261120000000_complete_51_tables',
-        'migration.sql'
-      );
+      const appliedMigrations = new Set(appliedRes.rows.map((r) => r.name));
 
-      if (fs.existsSync(mig1Path) && fs.existsSync(mig2Path)) {
-        const sql1 = fs.readFileSync(mig1Path, 'utf-8');
-        const sql2 = fs.readFileSync(mig2Path, 'utf-8');
-        await this.pgliteInstance.exec(sql1);
-        await this.pgliteInstance.exec(sql2);
+      if (!appliedMigrations.has('20261118000000_init_tradelink_v6')) {
+        const initTblRes = await this.pgliteInstance.query<{ tbl: string | null }>(
+          `SELECT to_regclass('public."User"')::text AS tbl;`
+        );
+        if (initTblRes.rows[0]?.tbl) {
+          await this.pgliteInstance.query(
+            `INSERT INTO "_tradelink_pglite_migrations" ("name") VALUES ($1) ON CONFLICT ("name") DO NOTHING;`,
+            ['20261118000000_init_tradelink_v6']
+          );
+          appliedMigrations.add('20261118000000_init_tradelink_v6');
+        }
+      }
+      if (!appliedMigrations.has('20261120000000_complete_51_tables')) {
+        const fkRes = await this.pgliteInstance.query<{ exists_flag: number }>(
+          `SELECT 1 AS exists_flag FROM pg_constraint WHERE conname = 'RefreshToken_userId_fkey' LIMIT 1;`
+        );
+        if (fkRes.rows.length > 0) {
+          await this.pgliteInstance.query(
+            `INSERT INTO "_tradelink_pglite_migrations" ("name") VALUES ($1) ON CONFLICT ("name") DO NOTHING;`,
+            ['20261120000000_complete_51_tables']
+          );
+          appliedMigrations.add('20261120000000_complete_51_tables');
+        }
+      }
+
+      const migrationsRoot = path.join(process.cwd(), 'prisma', 'migrations');
+      if (fs.existsSync(migrationsRoot)) {
+        const migrationDirs = fs
+          .readdirSync(migrationsRoot, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+          .sort((a, b) => a.localeCompare(b));
+
+        for (const dirName of migrationDirs) {
+          if (appliedMigrations.has(dirName)) {
+            continue;
+          }
+          const sqlPath = path.join(migrationsRoot, dirName, 'migration.sql');
+          if (fs.existsSync(sqlPath)) {
+            const sql = fs.readFileSync(sqlPath, 'utf-8');
+            await this.pgliteInstance.exec(sql);
+            await this.pgliteInstance.query(
+              `INSERT INTO "_tradelink_pglite_migrations" ("name") VALUES ($1) ON CONFLICT ("name") DO NOTHING;`,
+              [dirName]
+            );
+            appliedMigrations.add(dirName);
+          }
+        }
       }
       this.isSchemaMigrated = true;
     }
@@ -180,10 +219,59 @@ export class TradeLinkPostgresManager {
    */
   public static async syncDomainSnapshotToPostgresTables(
     snapshot: Required<DatabaseStateSnapshot>,
-    extraUsers?: { id: string; email: string; passwordHash: string; firstName: string; lastName: string; role: string; companyName?: string }[]
+    extraUsers?: { id: string; email: string; passwordHash: string; firstName: string; lastName: string; role: string; companyName?: string; organizationId?: string }[]
   ): Promise<{ tablesPopulated: number; totalRowsSynced: number }> {
     return this.executeSqlTransaction(async (pg) => {
       let totalRows = 0;
+
+      // 0. Organisations multi-tenant (B2B)
+      const snapWithOrgs = snapshot as Required<DatabaseStateSnapshot> & {
+        organizations?: Array<{ id: string; name: string; slug: string; type?: string; status?: string; country?: string; taxId?: string }>;
+      };
+      const defaultOrgs = [
+        { id: 'org-tradelink-hq', name: 'TradeLink Platform HQ', slug: 'tradelink-hq', type: 'PLATFORM', status: 'ACTIVE', country: 'MA' },
+        { id: 'comp-atlas-01', name: 'Atlas Import Export SARL', slug: 'atlas-import-export', type: 'BUYER', status: 'ACTIVE', country: 'MA' },
+        { id: 'comp-eurotech-01', name: 'EuroTech Industries GmbH', slug: 'eurotech-industries', type: 'SUPPLIER', status: 'ACTIVE', country: 'DE' },
+        { id: 'comp-logis-01', name: 'TransMed Cargo Logistics', slug: 'transmed-cargo', type: 'CARRIER', status: 'ACTIVE', country: 'FR' },
+      ];
+      const orgMap = new Map<string, { id: string; name: string; slug: string; type?: string; status?: string; country?: string; taxId?: string }>();
+      for (const o of defaultOrgs) orgMap.set(o.id, o);
+      for (const o of snapWithOrgs.organizations ?? []) {
+        if (o?.id) orgMap.set(o.id, o);
+      }
+
+      const ensureOrgExists = async (orgId?: string | null): Promise<string | null> => {
+        if (!orgId) return null;
+        if (!orgMap.has(orgId)) {
+          orgMap.set(orgId, {
+            id: orgId,
+            name: `Organization ${orgId}`,
+            slug: `org-${orgId.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}`,
+            type: 'BUYER',
+            status: 'ACTIVE',
+            country: 'MA',
+          });
+          const dyn = orgMap.get(orgId)!;
+          await pg.query(
+            `INSERT INTO "Organization" ("id", "name", "slug", "type", "status", "country", "taxId", "updatedAt")
+             VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+             ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name", "type" = EXCLUDED."type", "status" = EXCLUDED."status", "updatedAt" = CURRENT_TIMESTAMP;`,
+            [dyn.id, dyn.name, dyn.slug, dyn.type || 'BUYER', dyn.status || 'ACTIVE', dyn.country || 'MA', dyn.taxId ?? null]
+          );
+          totalRows += 1;
+        }
+        return orgId;
+      };
+
+      for (const org of orgMap.values()) {
+        await pg.query(
+          `INSERT INTO "Organization" ("id", "name", "slug", "type", "status", "country", "taxId", "updatedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+           ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name", "type" = EXCLUDED."type", "status" = EXCLUDED."status", "updatedAt" = CURRENT_TIMESTAMP;`,
+          [org.id, org.name, org.slug, org.type || 'BUYER', org.status || 'ACTIVE', org.country || 'MA', org.taxId ?? null]
+        );
+        totalRows += 1;
+      }
 
       // 1. Utilisateurs & Rôles
       const usersToSync = extraUsers && extraUsers.length > 0
@@ -197,6 +285,7 @@ export class TradeLinkPostgresManager {
               lastName: 'Benali',
               role: 'ADMIN',
               companyName: 'TradeLink Global HQ',
+              organizationId: 'org-tradelink-hq',
             },
             {
               id: 'usr-client-01',
@@ -206,6 +295,7 @@ export class TradeLinkPostgresManager {
               lastName: 'Mansouri',
               role: 'CLIENT',
               companyName: 'Atlas Import & Distribution SARL',
+              organizationId: 'comp-atlas-01',
             },
             {
               id: 'usr-supp-01',
@@ -215,47 +305,60 @@ export class TradeLinkPostgresManager {
               lastName: 'Weber',
               role: 'FOURNISSEUR',
               companyName: 'EuroTech Industrial GmbH',
+              organizationId: 'comp-eurotech-01',
             },
           ];
 
       for (const u of usersToSync) {
+        const uOrgId = await ensureOrgExists(u.organizationId ?? (u.role === 'ADMIN' ? 'org-tradelink-hq' : u.role === 'FOURNISSEUR' ? 'comp-eurotech-01' : 'comp-atlas-01'));
         await pg.query(
-          `INSERT INTO "User" ("id", "email", "passwordHash", "firstName", "lastName", "companyName", "updatedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
-           ON CONFLICT ("id") DO UPDATE SET "email" = EXCLUDED."email", "companyName" = EXCLUDED."companyName", "updatedAt" = CURRENT_TIMESTAMP;`,
-          [u.id, u.email, u.passwordHash, u.firstName, u.lastName, u.companyName ?? null]
+          `INSERT INTO "User" ("id", "organizationId", "email", "passwordHash", "firstName", "lastName", "companyName", "updatedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+           ON CONFLICT ("id") DO UPDATE SET "organizationId" = EXCLUDED."organizationId", "email" = EXCLUDED."email", "companyName" = EXCLUDED."companyName", "updatedAt" = CURRENT_TIMESTAMP;`,
+          [u.id, uOrgId, u.email, u.passwordHash, u.firstName, u.lastName, u.companyName ?? null]
         );
         totalRows += 1;
       }
 
-      // 2. Profils Client & Supplier de référence pour les clés étrangères
+      // 2. Profils Utilisateurs / Client / Supplier de référence pour les clés étrangères
       await pg.query(
-        `INSERT INTO "Client" ("id", "userId", "companyCode", "billingAddress", "shippingAddress", "updatedAt")
-         VALUES ('usr-client-01', 'usr-client-01', 'CLI-ATLAS-01', 'Casablanca Finance City', 'Zone Franche Tanger Med', CURRENT_TIMESTAMP)
-         ON CONFLICT ("id") DO NOTHING;`
+        `INSERT INTO "User" ("id", "organizationId", "email", "passwordHash", "firstName", "lastName", "companyName", "updatedAt")
+         VALUES
+           ('usr-admin-01', 'org-tradelink-hq', 'k.benali@tradelink-global.com', '$argon2id$v=19$m=65536,t=3,p=4$c2FsdC1hZG1pbi0wMQ$seeded', 'Karim', 'Benali', 'TradeLink Global HQ', CURRENT_TIMESTAMP),
+           ('usr-client-01', 'comp-atlas-01', 's.mansouri@atlas-import.ma', '$argon2id$v=19$m=65536,t=3,p=4$c2FsdC1jbGllbnQtMDE$seeded', 'Sofia', 'Mansouri', 'Atlas Import & Distribution SARL', CURRENT_TIMESTAMP),
+           ('usr-supp-01', 'comp-eurotech-01', 'h.weber@eurotech-supply.de', '$argon2id$v=19$m=65536,t=3,p=4$c2FsdC1zdXBwLTAx$seeded', 'Hans', 'Weber', 'EuroTech Industrial GmbH', CURRENT_TIMESTAMP)
+         ON CONFLICT DO NOTHING;`
       );
       await pg.query(
-        `INSERT INTO "Supplier" ("id", "userId", "supplierCode", "warehouseAddr", "updatedAt")
-         VALUES ('usr-supp-01', 'usr-supp-01', 'SUP-EURO-01', 'Hamburg Industrial Port', CURRENT_TIMESTAMP)
-         ON CONFLICT ("id") DO NOTHING;`
+        `INSERT INTO "Client" ("id", "organizationId", "userId", "companyCode", "billingAddress", "shippingAddress", "updatedAt")
+         VALUES ('usr-client-01', 'comp-atlas-01', 'usr-client-01', 'CLI-ATLAS-01', 'Casablanca Finance City', 'Zone Franche Tanger Med', CURRENT_TIMESTAMP)
+         ON CONFLICT ("id") DO UPDATE SET "organizationId" = EXCLUDED."organizationId", "updatedAt" = CURRENT_TIMESTAMP;`
+      );
+      await pg.query(
+        `INSERT INTO "Supplier" ("id", "organizationId", "userId", "supplierCode", "warehouseAddr", "updatedAt")
+         VALUES ('usr-supp-01', 'comp-eurotech-01', 'usr-supp-01', 'SUP-EURO-01', 'Hamburg Industrial Port', CURRENT_TIMESTAMP)
+         ON CONFLICT ("id") DO UPDATE SET "organizationId" = EXCLUDED."organizationId", "updatedAt" = CURRENT_TIMESTAMP;`
       );
       totalRows += 2;
 
       // 3. Dossiers KYC
       for (const kyc of snapshot.kycDossiers) {
         const userId = kyc.userId || 'usr-client-01';
+        const kycWithOrg = kyc as typeof kyc & { organizationId?: string };
+        const kycOrgId = await ensureOrgExists(kycWithOrg.organizationId ?? 'comp-atlas-01');
         await pg.query(
-          `INSERT INTO "User" ("id", "email", "passwordHash", "firstName", "lastName", "companyName", "updatedAt")
-           VALUES ($1, $2, 'argon2id-kyc-user', $3, 'B2B', $4, CURRENT_TIMESTAMP)
+          `INSERT INTO "User" ("id", "organizationId", "email", "passwordHash", "firstName", "lastName", "companyName", "updatedAt")
+           VALUES ($1, $2, $3, 'argon2id-kyc-user', $4, 'B2B', $5, CURRENT_TIMESTAMP)
            ON CONFLICT ("id") DO NOTHING;`,
-          [userId, `${userId}@tradelink.ma`, kyc.companyName, kyc.companyName]
+          [userId, kycOrgId, `${userId}@tradelink.ma`, kyc.companyName, kyc.companyName]
         );
         await pg.query(
-          `INSERT INTO "KYC" ("id", "userId", "actorType", "jurisdiction", "status", "deadlineAt", "rejectionReason", "updatedAt")
-           VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP + INTERVAL '7 days', $6, CURRENT_TIMESTAMP)
-           ON CONFLICT ("id") DO UPDATE SET "status" = EXCLUDED."status", "rejectionReason" = EXCLUDED."rejectionReason", "updatedAt" = CURRENT_TIMESTAMP;`,
+          `INSERT INTO "KYC" ("id", "organizationId", "userId", "actorType", "jurisdiction", "status", "deadlineAt", "rejectionReason", "updatedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP + INTERVAL '7 days', $7, CURRENT_TIMESTAMP)
+           ON CONFLICT ("id") DO UPDATE SET "organizationId" = EXCLUDED."organizationId", "status" = EXCLUDED."status", "rejectionReason" = EXCLUDED."rejectionReason", "updatedAt" = CURRENT_TIMESTAMP;`,
           [
             kyc.id,
+            kycOrgId,
             userId,
             kyc.actorType || 'CLIENT',
             kyc.jurisdiction || 'MA',
@@ -268,17 +371,35 @@ export class TradeLinkPostgresManager {
 
       // 4. Produits & Traductions Produits
       for (const prod of snapshot.products) {
-        const suppId = 'usr-supp-01';
+        const prodWithOrg = prod as typeof prod & { organizationId?: string };
+        const suppId = prod.supplierId || 'usr-supp-01';
+        const prodOrgId = await ensureOrgExists(prodWithOrg.organizationId ?? 'comp-eurotech-01');
+        if (suppId !== 'usr-supp-01') {
+          await pg.query(
+            `INSERT INTO "User" ("id", "organizationId", "email", "passwordHash", "firstName", "lastName", "updatedAt")
+             VALUES ($1, $2, $3, 'argon2id-supp-sync', 'Supplier', 'User', CURRENT_TIMESTAMP)
+             ON CONFLICT ("id") DO NOTHING;`,
+            [suppId, prodOrgId, `${suppId}@tradelink.ma`]
+          );
+          await pg.query(
+            `INSERT INTO "Supplier" ("id", "organizationId", "userId", "supplierCode", "warehouseAddr", "updatedAt")
+             VALUES ($1, $2, $3, $4, 'Default Warehouse', CURRENT_TIMESTAMP)
+             ON CONFLICT ("id") DO NOTHING;`,
+            [suppId, prodOrgId, suppId, `SUP-${suppId.toUpperCase()}`]
+          );
+        }
         await pg.query(
-          `INSERT INTO "Product" ("id", "supplierId", "sku", "category", "unitPrice", "currency", "stockAvailable", "minStockAlert", "isPublished", "updatedAt", "deletedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, CURRENT_TIMESTAMP, $9)
+          `INSERT INTO "Product" ("id", "organizationId", "supplierId", "sku", "category", "unitPrice", "currency", "stockAvailable", "minStockAlert", "isPublished", "updatedAt", "deletedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, CURRENT_TIMESTAMP, $10)
            ON CONFLICT ("id") DO UPDATE SET
+             "organizationId" = EXCLUDED."organizationId",
              "unitPrice" = EXCLUDED."unitPrice",
              "stockAvailable" = EXCLUDED."stockAvailable",
              "deletedAt" = EXCLUDED."deletedAt",
              "updatedAt" = CURRENT_TIMESTAMP;`,
           [
             prod.id,
+            prodOrgId,
             suppId,
             prod.sku,
             prod.category || 'GENERAL',
@@ -294,13 +415,32 @@ export class TradeLinkPostgresManager {
 
       // 5. Commandes (Orders)
       for (const ord of snapshot.orders) {
-        const clientId = 'usr-client-01';
+        const ordWithOrg = ord as typeof ord & { organizationId?: string; supplierOrganizationId?: string };
+        const clientId = ord.clientId || 'usr-client-01';
+        const ordOrgId = await ensureOrgExists(ordWithOrg.organizationId ?? 'comp-atlas-01');
+        const ordSuppOrgId = await ensureOrgExists(ordWithOrg.supplierOrganizationId ?? null);
+        if (clientId !== 'usr-client-01') {
+          await pg.query(
+            `INSERT INTO "User" ("id", "organizationId", "email", "passwordHash", "firstName", "lastName", "updatedAt")
+             VALUES ($1, $2, $3, 'argon2id-client-sync', 'Client', 'User', CURRENT_TIMESTAMP)
+             ON CONFLICT ("id") DO NOTHING;`,
+            [clientId, ordOrgId, `${clientId}@tradelink.ma`]
+          );
+          await pg.query(
+            `INSERT INTO "Client" ("id", "organizationId", "userId", "companyCode", "billingAddress", "shippingAddress", "updatedAt")
+             VALUES ($1, $2, $3, $4, 'B2B Billing', 'B2B Shipping', CURRENT_TIMESTAMP)
+             ON CONFLICT ("id") DO NOTHING;`,
+            [clientId, ordOrgId, clientId, `CLI-${clientId.toUpperCase()}`]
+          );
+        }
         await pg.query(
-          `INSERT INTO "Order" ("id", "orderNumber", "clientId", "status", "subtotalAmount", "taxAmount", "shippingAmount", "totalAmount", "currency", "shippingAddress", "updatedAt", "deletedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, '0.0000', $7, $8, $9, CURRENT_TIMESTAMP, $10)
-           ON CONFLICT ("id") DO UPDATE SET "status" = EXCLUDED."status", "totalAmount" = EXCLUDED."totalAmount", "updatedAt" = CURRENT_TIMESTAMP;`,
+          `INSERT INTO "Order" ("id", "organizationId", "supplierOrganizationId", "orderNumber", "clientId", "status", "subtotalAmount", "taxAmount", "shippingAmount", "totalAmount", "currency", "shippingAddress", "updatedAt", "deletedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '0.0000', $9, $10, $11, CURRENT_TIMESTAMP, $12)
+           ON CONFLICT ("id") DO UPDATE SET "organizationId" = EXCLUDED."organizationId", "supplierOrganizationId" = EXCLUDED."supplierOrganizationId", "status" = EXCLUDED."status", "totalAmount" = EXCLUDED."totalAmount", "updatedAt" = CURRENT_TIMESTAMP;`,
           [
             ord.id,
+            ordOrgId,
+            ordSuppOrgId,
             ord.orderNumber || ord.id,
             clientId,
             ord.status,
@@ -317,12 +457,15 @@ export class TradeLinkPostgresManager {
 
       // 6. Journaux d'Audit (AuditLog)
       for (const aud of snapshot.auditLogs.slice(0, 100)) {
+        const audWithOrg = aud as typeof aud & { organizationId?: string };
+        const audOrgId = await ensureOrgExists(audWithOrg.organizationId ?? null);
         await pg.query(
-          `INSERT INTO "AuditLog" ("id", "actorRole", "action", "targetType", "targetId", "result", "correlationId", "ipAddress", "metadataJson")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          `INSERT INTO "AuditLog" ("id", "organizationId", "actorRole", "action", "targetType", "targetId", "result", "correlationId", "ipAddress", "metadataJson")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
            ON CONFLICT ("id") DO NOTHING;`,
           [
             aud.id,
+            audOrgId,
             aud.actorRole || 'SYSTEM',
             aud.action,
             aud.targetType || 'System',
@@ -338,14 +481,14 @@ export class TradeLinkPostgresManager {
 
       // 7. Sauvegarde de l'état agrégé sérialisé dans la table PostgreSQL "Setting" pour restauration complète multi-domaines
       await pg.query(
-        `INSERT INTO "Setting" ("id", "key", "valueJson", "jurisdiction", "updatedById", "updatedAt")
-         VALUES ('setting-domain-snapshot-v6', 'TRADELINK_DOMAIN_STATE_SNAPSHOT', $1, 'GLOBAL', 'usr-admin-01', CURRENT_TIMESTAMP)
-         ON CONFLICT ("key") DO UPDATE SET "valueJson" = EXCLUDED."valueJson", "updatedAt" = CURRENT_TIMESTAMP;`,
+        `INSERT INTO "Setting" ("id", "organizationId", "key", "valueJson", "jurisdiction", "updatedById", "updatedAt")
+         VALUES ('setting-domain-snapshot-v6', 'org-tradelink-hq', 'TRADELINK_DOMAIN_STATE_SNAPSHOT', $1, 'GLOBAL', 'usr-admin-01', CURRENT_TIMESTAMP)
+         ON CONFLICT ("key") DO UPDATE SET "organizationId" = EXCLUDED."organizationId", "valueJson" = EXCLUDED."valueJson", "updatedAt" = CURRENT_TIMESTAMP;`,
         [JSON.stringify(snapshot)]
       );
       totalRows += 1;
 
-      return { tablesPopulated: 7, totalRowsSynced: totalRows };
+      return { tablesPopulated: 8, totalRowsSynced: totalRows };
     });
   }
 

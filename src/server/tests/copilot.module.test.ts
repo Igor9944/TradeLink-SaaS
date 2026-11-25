@@ -26,6 +26,7 @@ import {
 } from '../repositories/domain.repositories';
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
 import { computeCurrentTotpCode } from '../../services/securityCrypto';
+import { loginWithMfa } from './helpers/authTestHelper';
 import { UserRoleCode } from '../../types';
 
 export interface CopilotTestResult {
@@ -164,45 +165,19 @@ export async function runCopilotModuleTestSuite(): Promise<{
     user: adminUser,
   });
 
-  const clientLogin = app.handleRequest({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    headers: {},
-    query: {},
-    params: {},
-    body: { email: 's.mansouri@atlas-import.ma', password: 'ClientAtlas!2026' },
-    correlationId: 'copilot-init-cli',
+  const clientUser = loginWithMfa(app, {
+    email: 's.mansouri@atlas-import.ma',
+    password: 'ClientAtlas!2026',
     ipAddress: '41.214.0.10',
-  });
-  const clientData = clientLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const clientUser = {
-    id: clientData.userId,
-    email: clientData.email,
-    role: 'CLIENT' as UserRoleCode,
-    companyName: clientData.companyName,
-    sessionId: clientData.sessionId,
-    mfaVerified: true,
-  };
+    correlationId: 'copilot-init-cli',
+  }).user;
 
-  const suppLogin = app.handleRequest({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    headers: {},
-    query: {},
-    params: {},
-    body: { email: 'h.weber@eurotech-supply.de', password: 'SupplierEuro!2026' },
-    correlationId: 'copilot-init-supp',
+  const supplierUser = loginWithMfa(app, {
+    email: 'h.weber@eurotech-supply.de',
+    password: 'SupplierEuro!2026',
     ipAddress: '88.198.0.1',
-  });
-  const suppData = suppLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const supplierUser = {
-    id: suppData.userId,
-    email: suppData.email,
-    role: 'FOURNISSEUR' as UserRoleCode,
-    companyName: suppData.companyName,
-    sessionId: suppData.sessionId,
-    mfaVerified: true,
-  };
+    correlationId: 'copilot-init-supp',
+  }).user;
 
   console.log('\n================================================================================');
   console.log('TRADELINK V6.0 — SUITE DE VALIDATION DU COPILOT IA FLOTTANT (PROMPT 03)');

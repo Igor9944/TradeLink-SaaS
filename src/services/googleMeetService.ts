@@ -7,6 +7,7 @@
 
 import crypto from 'node:crypto';
 import { MeetingProvider } from '../types';
+import { getServiceHmacSecret } from './securityCrypto';
 
 export interface GoogleMeetCredentials {
   clientId?: string;
@@ -552,7 +553,10 @@ export class GoogleMeetService {
     scopes?: string[];
   }): { authorizationUrl: string; scopes: string[]; state: string } {
     const creds = this.getCredentialsFromEnv();
-    const clientId = creds.clientId || 'tradelink-google-oauth-client-id';
+    const clientId = creds.clientId?.trim();
+    if (!clientId) {
+      throw new Error('GOOGLE_MEET_CLIENT_ID_NOT_CONFIGURED');
+    }
     const scopes = params.scopes && params.scopes.length > 0 ? params.scopes : GoogleMeetService.getRequiredScopes();
     const query = new URLSearchParams({
       client_id: clientId,
@@ -579,7 +583,7 @@ export class GoogleMeetService {
     ivHex: string;
     authTagHex: string;
   } {
-    const keySource = masterKeyHex || process.env.KMS_MASTER_KEY || 'tradelink-oauth-token-encryption-key-v6';
+    const keySource = masterKeyHex || getServiceHmacSecret('KMS_MASTER_KEY');
     const key = crypto.createHash('sha256').update(keySource).digest();
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -601,7 +605,7 @@ export class GoogleMeetService {
     authTagHex: string;
     masterKeyHex?: string;
   }): string {
-    const keySource = params.masterKeyHex || process.env.KMS_MASTER_KEY || 'tradelink-oauth-token-encryption-key-v6';
+    const keySource = params.masterKeyHex || getServiceHmacSecret('KMS_MASTER_KEY');
     const key = crypto.createHash('sha256').update(keySource).digest();
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(params.ivHex, 'hex'));
     decipher.setAuthTag(Buffer.from(params.authTagHex, 'hex'));

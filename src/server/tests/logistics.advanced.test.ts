@@ -18,6 +18,7 @@ import {
   registerSingleActiveSession,
 } from '../middlewares/errorAndSecurity.middleware';
 import { computeCurrentTotpCode } from '../../services/securityCrypto';
+import { loginWithMfa } from './helpers/authTestHelper';
 import { OrderRecord, ShipmentPackageDetail, ShipmentAddressDetail, UserRoleCode } from '../../types';
 import {
   calculateHaversineDistanceKm,
@@ -152,35 +153,15 @@ export function runAdvancedLogisticsTests(): { passed: number; results: string[]
     mfaVerified: true,
   };
 
-  const supplierLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: { email: 'h.weber@eurotech-supply.de', password: 'SupplierEuro!2026' },
-  });
-  const supplierData = supplierLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const supplierUser = {
-    id: supplierData.userId,
-    email: supplierData.email,
-    role: 'FOURNISSEUR' as UserRoleCode,
-    companyName: supplierData.companyName,
-    sessionId: supplierData.sessionId,
-    mfaVerified: true,
-  };
+  const supplierUser = loginWithMfa(app, {
+    email: 'h.weber@eurotech-supply.de',
+    password: 'SupplierEuro!2026',
+  }).user;
 
-  const clientLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: { email: 's.mansouri@atlas-import.ma', password: 'ClientAtlas!2026' },
-  });
-  const clientData = clientLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const clientUser = {
-    id: clientData.userId,
-    email: clientData.email,
-    role: 'CLIENT' as UserRoleCode,
-    companyName: clientData.companyName,
-    sessionId: clientData.sessionId,
-    mfaVerified: true,
-  };
+  const clientUser = loginWithMfa(app, {
+    email: 's.mansouri@atlas-import.ma',
+    password: 'ClientAtlas!2026',
+  }).user;
 
   const otherClientSessionId = 'sess-client-02-adv-test';
   registerSingleActiveSession('usr-client-02', otherClientSessionId, true);

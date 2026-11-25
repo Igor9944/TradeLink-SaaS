@@ -30,6 +30,8 @@ import {
   getServiceHmacSecret,
   hasGranularPermission,
   PERMISSION_CATALOG,
+  signJwtAccessToken,
+  validateProductionSecurityEnv,
 } from '../../services/securityCrypto';
 import { NotificationTemplateEngine } from '../../services/notificationEngine';
 import { exportDatasetToFormat } from '../../services/adminAdvancedEngine';
@@ -517,26 +519,72 @@ async function runLot9SecurityRegressionTests() {
       await new Promise<void>((r) => server.close(() => r()));
     }
 
-    // Vérification CORS 403 (et non 500) en NODE_ENV=production
-    const prevNodeEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = 'production';
-    const prodApp = createApp({ repositoryStore: repo });
-    const prodServer = http.createServer(prodApp);
-    await new Promise<void>((resolve) => prodServer.listen(0, '127.0.0.1', () => resolve()));
-    const prodPort = (prodServer.address() as { port: number }).port;
+    // Vérification CORS 403 (et non 500) en NODE_ENV=production + fail-closed validateProductionSecurityEnv()
+    const strongProdHex = 'a9f4e2c1b8d76543210fedcba9876543210fedcba9876543210fedcba9876543';
+    const prodEnvKeys = [
+      'NODE_ENV',
+      'JWT_SECRET',
+      'DATABASE_URL',
+      'REDIS_URL',
+      'S3_SECRET_KEY',
+      'KMS_VAULT_TOKEN',
+      'ATTACHMENT_SECRET',
+      'KYC_SIGNING_SECRET',
+      'OCR_HMAC_SECRET',
+      'ROOM_ACCESS_TOKEN_SECRET',
+      'STRIPE_WEBHOOK_SECRET',
+      'DOCUMENT_DOWNLOAD_SECRET',
+      'STRIPE_SECRET_KEY',
+      'METRICS_SCRAPE_TOKEN',
+    ] as const;
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const k of prodEnvKeys) savedEnv[k] = process.env[k];
+
     try {
-      const corsRes = await httpRequestJson({
-        hostname: '127.0.0.1',
-        port: prodPort,
-        path: '/health',
-        method: 'GET',
-        headers: { Origin: 'https://evil-attacker.example.com' },
-      });
-      assert.strictEqual(corsRes.statusCode, 403, 'CORS origine interdite en prod doit retourner 403 (pas 500)');
+      process.env.NODE_ENV = 'production';
+      delete process.env.JWT_SECRET;
+      process.env.METRICS_SCRAPE_TOKEN = 'dev-local-metrics-token';
+      assert.throws(
+        () => createApp({ repositoryStore: repo }),
+        (err: any) => String(err.message).includes('PRODUCTION_STARTUP_SECURITY_CHECK_FAILED'),
+        'createApp() en production sans secrets valides doit échouer (fail-closed)'
+      );
+
+      process.env.JWT_SECRET = strongProdHex;
+      process.env.DATABASE_URL = `postgresql://tradelink_prod:${strongProdHex}@db.internal:5432/tradelink`;
+      process.env.REDIS_URL = `redis://:${strongProdHex}@redis.internal:6379/0`;
+      process.env.S3_SECRET_KEY = strongProdHex;
+      process.env.KMS_VAULT_TOKEN = strongProdHex;
+      process.env.ATTACHMENT_SECRET = strongProdHex;
+      process.env.KYC_SIGNING_SECRET = strongProdHex;
+      process.env.OCR_HMAC_SECRET = strongProdHex;
+      process.env.ROOM_ACCESS_TOKEN_SECRET = strongProdHex;
+      process.env.STRIPE_WEBHOOK_SECRET = strongProdHex;
+      process.env.DOCUMENT_DOWNLOAD_SECRET = strongProdHex;
+      process.env.STRIPE_SECRET_KEY = `sk_live_${strongProdHex.slice(0, 32)}`;
+      process.env.METRICS_SCRAPE_TOKEN = strongProdHex;
+
+      const prodApp = createApp({ repositoryStore: repo });
+      const prodServer = http.createServer(prodApp);
+      await new Promise<void>((resolve) => prodServer.listen(0, '127.0.0.1', () => resolve()));
+      const prodPort = (prodServer.address() as { port: number }).port;
+      try {
+        const corsRes = await httpRequestJson({
+          hostname: '127.0.0.1',
+          port: prodPort,
+          path: '/health',
+          method: 'GET',
+          headers: { Origin: 'https://evil-attacker.example.com' },
+        });
+        assert.strictEqual(corsRes.statusCode, 403, 'CORS origine interdite en prod doit retourner 403 (pas 500)');
+      } finally {
+        await new Promise<void>((r) => prodServer.close(() => r()));
+      }
     } finally {
-      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
-      else process.env.NODE_ENV = prevNodeEnv;
-      await new Promise<void>((r) => prodServer.close(() => r()));
+      for (const k of prodEnvKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
     }
     console.log('✓ [LOT9-05] Express 5 ?search[x]=1 -> 200/400 (objet sans crash 500), ?search=a&search=b -> 400, /metrics auth, probes réels & CORS 403 validés.');
   }
@@ -668,7 +716,12 @@ async function runLot9SecurityRegressionTests() {
         mathRandomHits.push(f);
       }
       if (!f.endsWith('securityCrypto.ts')) {
-        if (content.includes('tradelink_doc_secret_key_9944') || content.includes('whsec_stripe_secret_key_v6')) {
+        if (
+          content.includes('tradelink_doc_secret_key_9944') ||
+          content.includes('whsec_stripe_secret_key_v6') ||
+          content.includes('tradelink-oauth-token-encryption-key-v6') ||
+          content.includes('tradelink-google-oauth-client-id')
+        ) {
           hardcodedSecretHits.push(f);
         }
       }
@@ -698,7 +751,7 @@ async function runLot9SecurityRegressionTests() {
       role: 'SUPPORT' as const,
       sessionId: 'sess-lot9-it2-sup',
       companyName: 'TradeLink Support',
-      mfaVerified: false,
+      mfaVerified: true,
     };
     const carrierUser = {
       id: 'usr-carrier-it2',
@@ -706,7 +759,7 @@ async function runLot9SecurityRegressionTests() {
       role: 'TRANSPORTEUR' as const,
       sessionId: 'sess-lot9-it2-car',
       companyName: 'Atlas Carrier',
-      mfaVerified: false,
+      mfaVerified: true,
     };
     const supplierHost = {
       id: 'usr-supp-01',
@@ -734,8 +787,8 @@ async function runLot9SecurityRegressionTests() {
     };
 
     registerSingleActiveSession(visitorUser.id, visitorUser.sessionId, false);
-    registerSingleActiveSession(supportUser.id, supportUser.sessionId, false);
-    registerSingleActiveSession(carrierUser.id, carrierUser.sessionId, false);
+    registerSingleActiveSession(supportUser.id, supportUser.sessionId, true);
+    registerSingleActiveSession(carrierUser.id, carrierUser.sessionId, true);
     registerSingleActiveSession(supplierHost.id, supplierHost.sessionId, true);
     registerSingleActiveSession(joinedClient.id, joinedClient.sessionId, true);
     registerSingleActiveSession(unjoinedClient.id, unjoinedClient.sessionId, true);
@@ -745,7 +798,7 @@ async function runLot9SecurityRegressionTests() {
       method: 'POST',
       path: '/api/v1/rooms',
       user: supplierHost,
-      body: { title: 'Public Room IT2', isPrivate: false, isImmediate: true },
+      body: { title: 'Public Room IT2', isPrivate: false, isImmediate: true, allowedUserIds: [joinedClient.id] },
     });
     assert.strictEqual(createPubRoom.statusCode, 201);
     const pubRoomId = (createPubRoom.body.data as any).id;
@@ -949,12 +1002,70 @@ async function runLot9SecurityRegressionTests() {
   // 9. M3 Remediation Regression Tests (Prod Multi-Webhook & Stripe 503 vs 400/401 & Bundle Leak Check)
   // --------------------------------------------------------------------------
   {
-    const prevNodeEnv = process.env.NODE_ENV;
-    const prevKonnect = process.env.KONNECT_WEBHOOK_SECRET;
-    const prevStripe = process.env.STRIPE_WEBHOOK_SECRET;
+    const strongProdHex = 'a9f4e2c1b8d76543210fedcba9876543210fedcba9876543210fedcba9876543';
+    const m3EnvKeys = [
+      'NODE_ENV',
+      'JWT_SECRET',
+      'DATABASE_URL',
+      'REDIS_URL',
+      'S3_SECRET_KEY',
+      'KMS_VAULT_TOKEN',
+      'ATTACHMENT_SECRET',
+      'KYC_SIGNING_SECRET',
+      'OCR_HMAC_SECRET',
+      'ROOM_ACCESS_TOKEN_SECRET',
+      'STRIPE_WEBHOOK_SECRET',
+      'DOCUMENT_DOWNLOAD_SECRET',
+      'STRIPE_SECRET_KEY',
+      'METRICS_SCRAPE_TOKEN',
+      'KONNECT_WEBHOOK_SECRET',
+    ] as const;
+    const prevEnv: Record<string, string | undefined> = {};
+    for (const k of m3EnvKeys) prevEnv[k] = process.env[k];
+
     process.env.NODE_ENV = 'production';
     delete process.env.KONNECT_WEBHOOK_SECRET;
     delete process.env.STRIPE_WEBHOOK_SECRET;
+
+    // 9A-pre. Direct controller verification when STRIPE_WEBHOOK_SECRET is unset in production -> 503
+    const directProdApp = new TradeLinkApiApplication(repo);
+    const stripePayloadProdObj = {
+      id: 'evt_stripe_unset_prod',
+      type: 'checkout.session.completed',
+      data: { object: { id: 'cs_unset_prod', metadata: {} } },
+    };
+    const stripePayloadProd = JSON.stringify(stripePayloadProdObj);
+    const unsetStripeDirect = directProdApp.handleRequest({
+      method: 'POST',
+      path: '/api/v1/payments/stripe/webhook',
+      headers: {},
+      query: {},
+      params: {},
+      body: stripePayloadProdObj,
+      rawBody: stripePayloadProd,
+      correlationId: 'corr-stripe-unset-prod',
+      ipAddress: '127.0.0.1',
+    });
+    assert.strictEqual(
+      unsetStripeDirect.statusCode,
+      503,
+      `Stripe webhook dédié sans secret en production doit retourner 503 (reçu ${unsetStripeDirect.statusCode})`
+    );
+    assert.strictEqual(unsetStripeDirect.body.error?.code, 'WEBHOOK_PROVIDER_NOT_CONFIGURED');
+
+    process.env.JWT_SECRET = strongProdHex;
+    process.env.DATABASE_URL = `postgresql://tradelink_prod:${strongProdHex}@db.internal:5432/tradelink`;
+    process.env.REDIS_URL = `redis://:${strongProdHex}@redis.internal:6379/0`;
+    process.env.S3_SECRET_KEY = strongProdHex;
+    process.env.KMS_VAULT_TOKEN = strongProdHex;
+    process.env.ATTACHMENT_SECRET = strongProdHex;
+    process.env.KYC_SIGNING_SECRET = strongProdHex;
+    process.env.OCR_HMAC_SECRET = strongProdHex;
+    process.env.ROOM_ACCESS_TOKEN_SECRET = strongProdHex;
+    process.env.STRIPE_WEBHOOK_SECRET = strongProdHex;
+    process.env.DOCUMENT_DOWNLOAD_SECRET = strongProdHex;
+    process.env.STRIPE_SECRET_KEY = `sk_live_${strongProdHex.slice(0, 32)}`;
+    process.env.METRICS_SCRAPE_TOKEN = strongProdHex;
 
     const prodAppM3 = createApp({ repositoryStore: repo });
     const srvM3 = http.createServer(prodAppM3);
@@ -978,27 +1089,6 @@ async function runLot9SecurityRegressionTests() {
         `Konnect webhook sans secret en production doit retourner 503 (reçu ${unsetRes.statusCode})`
       );
       assert.strictEqual(unsetRes.body.error?.code, 'WEBHOOK_PROVIDER_NOT_CONFIGURED');
-
-      const stripePayloadProd = JSON.stringify({
-        id: 'evt_stripe_unset_prod',
-        type: 'checkout.session.completed',
-        data: { object: { id: 'cs_unset_prod', metadata: {} } },
-      });
-      const unsetStripeRes = await httpRequestJson(
-        {
-          hostname: '127.0.0.1',
-          port: m3Port,
-          path: '/api/v1/payments/stripe/webhook',
-          method: 'POST',
-        },
-        stripePayloadProd
-      );
-      assert.strictEqual(
-        unsetStripeRes.statusCode,
-        503,
-        `Stripe webhook dédié sans secret en production doit retourner 503 (reçu ${unsetStripeRes.statusCode})`
-      );
-      assert.strictEqual(unsetStripeRes.body.error?.code, 'WEBHOOK_PROVIDER_NOT_CONFIGURED');
 
       // 9B. Production webhooks with configured secret & invalid/unsigned payload -> 400/401
       process.env.KONNECT_WEBHOOK_SECRET =
@@ -1054,12 +1144,10 @@ async function runLot9SecurityRegressionTests() {
       );
       assert.strictEqual(forgedStripeProdRes.body.error?.code, 'STRIPE_WEBHOOK_SIGNATURE_INVALID');
     } finally {
-      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
-      else process.env.NODE_ENV = prevNodeEnv;
-      if (prevKonnect === undefined) delete process.env.KONNECT_WEBHOOK_SECRET;
-      else process.env.KONNECT_WEBHOOK_SECRET = prevKonnect;
-      if (prevStripe === undefined) delete process.env.STRIPE_WEBHOOK_SECRET;
-      else process.env.STRIPE_WEBHOOK_SECRET = prevStripe;
+      for (const k of m3EnvKeys) {
+        if (prevEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = prevEnv[k];
+      }
       await new Promise<void>((r) => srvM3.close(() => r()));
     }
 
@@ -1272,8 +1360,90 @@ async function runLot9SecurityRegressionTests() {
     assert.strictEqual(req({ method: 'POST', path: `/api/v1/rooms/${meetRoomId}/moderate`, user: clientUser, body: { participantId: 'p-1', action: 'MUTE_MIC' } }).statusCode, 403);
     assert.strictEqual(req({ method: 'POST', path: `/api/v1/rooms/${meetRoomId}/recording/start`, user: clientUser }).statusCode, 403);
 
-    // Host allowed on OAuth URL, Patch, ConferenceRecords
-    assert.strictEqual(req({ method: 'GET', path: '/api/v1/rooms/google-meet/oauth-url', user: supplierUser }).statusCode, 200);
+    // Host fails closed (503) when GOOGLE_MEET_CLIENT_ID is absent, and returns 200 when configured
+    const prevMeetClientId = process.env.GOOGLE_MEET_CLIENT_ID;
+    const prevGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    delete process.env.GOOGLE_MEET_CLIENT_ID;
+    delete process.env.GOOGLE_CLIENT_ID;
+    try {
+      const unconfiguredOAuth = req({ method: 'GET', path: '/api/v1/rooms/google-meet/oauth-url', user: supplierUser });
+      assert.strictEqual(unconfiguredOAuth.statusCode, 503, 'OAuth URL sans GOOGLE_MEET_CLIENT_ID doit échouer fermé (503)');
+      assert.strictEqual(unconfiguredOAuth.body.error?.code, 'GOOGLE_MEET_OAUTH_NOT_CONFIGURED');
+
+      process.env.GOOGLE_MEET_CLIENT_ID = '1234567890-lot9test.apps.googleusercontent.com';
+      const configuredOAuth = req({ method: 'GET', path: '/api/v1/rooms/google-meet/oauth-url', user: supplierUser });
+      assert.strictEqual(configuredOAuth.statusCode, 200);
+      assert.ok(
+        String((configuredOAuth.body.data as any).authorizationUrl).includes('1234567890-lot9test.apps.googleusercontent.com')
+      );
+    } finally {
+      if (prevMeetClientId === undefined) delete process.env.GOOGLE_MEET_CLIENT_ID;
+      else process.env.GOOGLE_MEET_CLIENT_ID = prevMeetClientId;
+      if (prevGoogleClientId === undefined) delete process.env.GOOGLE_CLIENT_ID;
+      else process.env.GOOGLE_CLIENT_ID = prevGoogleClientId;
+    }
+
+    // Fail-closed production checks for getJwtSecret(), KMS_MASTER_KEY, and validateProductionSecurityEnv()
+    {
+      const savedNodeEnv = process.env.NODE_ENV;
+      const savedJwt = process.env.JWT_SECRET;
+      const savedKms = process.env.KMS_MASTER_KEY;
+      try {
+        process.env.NODE_ENV = 'production';
+        delete process.env.JWT_SECRET;
+        delete process.env.KMS_MASTER_KEY;
+
+        assert.throws(
+          () =>
+            signJwtAccessToken({
+              sub: 'usr-prod-test',
+              email: 'prod@test.com',
+              role: 'CLIENT',
+              sessionId: 'sess-prod-test',
+              mfaVerified: true,
+            }),
+          (err: any) => String(err.message).includes('FATAL_SECURITY_CONFIG_ERROR'),
+          'getJwtSecret() / signJwtAccessToken() en production sans JWT_SECRET doit lever FATAL_SECURITY_CONFIG_ERROR'
+        );
+
+        assert.throws(
+          () => GoogleMeetService.encryptOAuthTokenAtRest('ya29.prod-token'),
+          (err: any) => String(err.message).includes('FATAL_SECURITY_CONFIG_ERROR'),
+          'encryptOAuthTokenAtRest() en production sans KMS_MASTER_KEY doit lever FATAL_SECURITY_CONFIG_ERROR'
+        );
+
+        const strongHex = 'a9f4e2c1b8d76543210fedcba9876543210fedcba9876543210fedcba9876543';
+        assert.throws(
+          () =>
+            validateProductionSecurityEnv({
+              NODE_ENV: 'production',
+              JWT_SECRET: strongHex,
+              DATABASE_URL: `postgresql://tradelink_prod:${strongHex}@db.internal:5432/tradelink`,
+              REDIS_URL: `redis://:${strongHex}@redis.internal:6379/0`,
+              S3_SECRET_KEY: strongHex,
+              KMS_VAULT_TOKEN: strongHex,
+              ATTACHMENT_SECRET: strongHex,
+              KYC_SIGNING_SECRET: strongHex,
+              OCR_HMAC_SECRET: strongHex,
+              ROOM_ACCESS_TOKEN_SECRET: strongHex,
+              STRIPE_WEBHOOK_SECRET: strongHex,
+              DOCUMENT_DOWNLOAD_SECRET: strongHex,
+              STRIPE_SECRET_KEY: `sk_live_${strongHex.slice(0, 32)}`,
+              METRICS_SCRAPE_TOKEN: strongHex,
+              KMS_MASTER_KEY: 'tradelink-oauth-token-encryption-key-v6',
+            }),
+          (err: any) => String(err.message).includes('KMS_MASTER_KEY_WEAK_OR_EXPOSED'),
+          'validateProductionSecurityEnv() doit rejeter KMS_MASTER_KEY faible ou exposée'
+        );
+      } finally {
+        if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = savedNodeEnv;
+        if (savedJwt === undefined) delete process.env.JWT_SECRET;
+        else process.env.JWT_SECRET = savedJwt;
+        if (savedKms === undefined) delete process.env.KMS_MASTER_KEY;
+        else process.env.KMS_MASTER_KEY = savedKms;
+      }
+    }
     const patchRes = req({ method: 'PATCH', path: `/api/v1/rooms/${meetRoomId}/google-meet`, user: supplierUser, body: { accessType: 'RESTRICTED' } });
     assert.strictEqual(patchRes.statusCode, 200);
     const confRecRes = req({ method: 'GET', path: `/api/v1/rooms/${meetRoomId}/google-meet/conference-records`, user: supplierUser });
@@ -1310,7 +1480,100 @@ async function runLot9SecurityRegressionTests() {
     console.log('✓ [LOT9-10] Exploitation documentaire universelle (17 formats), OCR TIFF/BMP, Google Meet v2 OAuth/Patch/Records, Restriction Client 403 & Traduction ES validés.');
   }
 
-  console.log('\n🎉 TOUS LES TESTS DE NON-RÉGRESSION SÉCURITÉ LOT 9 ONT RÉUSSI (10/10) !');
+  // --------------------------------------------------------------------------
+  // 11. M2 Strict CSRF on authenticated /api/v1/auth/* mutations
+  // --------------------------------------------------------------------------
+  {
+    const csrfApp = createApp({ repositoryStore: repo });
+    const csrfSrv = http.createServer(csrfApp);
+    await new Promise<void>((resolve) => csrfSrv.listen(0, '127.0.0.1', () => resolve()));
+    const { port: csrfPort } = csrfSrv.address() as { port: number };
+    try {
+      const loginRes = await httpRequestJson(
+        { hostname: '127.0.0.1', port: csrfPort, path: '/api/v1/auth/login', method: 'POST' },
+        JSON.stringify({ email: 's.mansouri@atlas-import.ma', password: 'ClientAtlas!2026' })
+      );
+      assert.strictEqual(loginRes.statusCode, 200);
+      const token = loginRes.body.data.accessToken as string;
+      const sessionId = loginRes.body.data.sessionId as string;
+
+      const csrfRes = await httpRequestJson({
+        hostname: '127.0.0.1',
+        port: csrfPort,
+        path: '/api/v1/auth/csrf-token',
+        method: 'GET',
+      });
+      const csrfToken = csrfRes.body.data.csrfToken as string;
+      const cookieOnly = `tradelink_session=${token}; tradelink_csrf=${csrfToken}`;
+
+      // Missing X-CSRF-Token on authenticated /auth/* mutations -> 403 CSRF_TOKEN_INVALID
+      for (const [m, p, b] of [
+        ['POST', '/api/v1/auth/mfa/setup', '{}'],
+        ['POST', '/api/v1/auth/mfa/verify', '{"code":"000000"}'],
+        ['POST', '/api/v1/auth/logout', '{}'],
+        ['POST', '/api/v1/auth/logout/', '{}'],
+        ['DELETE', `/api/v1/auth/sessions/${sessionId}`, undefined],
+        ['DELETE', '/api/v1/auth/devices/dev-nonexistent', undefined],
+      ] as const) {
+        const noCsrf = await httpRequestJson(
+          {
+            hostname: '127.0.0.1',
+            port: csrfPort,
+            path: p,
+            method: m,
+            headers: { Cookie: cookieOnly },
+          },
+          b
+        );
+        assert.strictEqual(noCsrf.statusCode, 403, `${m} ${p} sans X-CSRF-Token doit retourner 403 (reçu ${noCsrf.statusCode})`);
+        assert.strictEqual(noCsrf.body.error?.code, 'CSRF_TOKEN_INVALID');
+      }
+
+      // With valid matching X-CSRF-Token -> 200
+      const setupOk = await httpRequestJson(
+        {
+          hostname: '127.0.0.1',
+          port: csrfPort,
+          path: '/api/v1/auth/mfa/setup',
+          method: 'POST',
+          headers: { Cookie: cookieOnly, 'X-CSRF-Token': csrfToken },
+        },
+        '{}'
+      );
+      assert.strictEqual(setupOk.statusCode, 200);
+
+      const totpCode = computeCurrentTotpCode(setupOk.body.data.secretBase32);
+      const verifyOk = await httpRequestJson(
+        {
+          hostname: '127.0.0.1',
+          port: csrfPort,
+          path: '/api/v1/auth/mfa/verify',
+          method: 'POST',
+          headers: { Cookie: cookieOnly, 'X-CSRF-Token': csrfToken },
+        },
+        JSON.stringify({ code: totpCode })
+      );
+      assert.strictEqual(verifyOk.statusCode, 200);
+
+      const upgradedCookie = `tradelink_session=${verifyOk.body.data.accessToken}; tradelink_csrf=${csrfToken}`;
+      const logoutOk = await httpRequestJson(
+        {
+          hostname: '127.0.0.1',
+          port: csrfPort,
+          path: '/api/v1/auth/logout',
+          method: 'POST',
+          headers: { Cookie: upgradedCookie, 'X-CSRF-Token': csrfToken },
+        },
+        '{}'
+      );
+      assert.strictEqual(logoutOk.statusCode, 200);
+      console.log('✓ [LOT9-11] CSRF strict double-submit validé sur /auth/mfa/*, /auth/sessions/:id et /auth/logout.');
+    } finally {
+      await new Promise<void>((r) => csrfSrv.close(() => r()));
+    }
+  }
+
+  console.log('\n🎉 TOUS LES TESTS DE NON-RÉGRESSION SÉCURITÉ LOT 9 ONT RÉUSSI (11/11) !');
 }
 
 runLot9SecurityRegressionTests().catch((err) => {

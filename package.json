@@ -24,6 +24,7 @@
     "test:lot7-translation": "node scripts/run-test.cjs src/server/tests/lot7.translation.multilingual.rtl.test.ts",
     "test:lot8-performance": "node scripts/run-test.cjs src/server/tests/lot8.performance.resilience.observability.test.ts",
     "test:lot9-security": "node scripts/run-test.cjs src/server/tests/lot9.security.regression.test.ts",
+    "test:lot12-multitenant": "node scripts/run-test.cjs src/server/tests/lot12.multitenant.organization.isolation.test.ts",
     "test:express": "node scripts/run-test.cjs src/server/tests/express.server.test.ts",
     "test:backend": "node scripts/run-test.cjs src/server/tests/backend.integration.test.ts",
     "test:security": "node scripts/run-test.cjs src/server/tests/security.auth.test.ts",
@@ -57,7 +58,7 @@
     "test:search-analytics": "node scripts/run-test.cjs src/server/tests/search.analytics.test.ts",
     "test:global-validation": "node scripts/run-test.cjs src/server/tests/global.integration.validation.test.ts",
     "test:load": "k6 run scripts/load-test.k6.js",
-    "test:all": "pnpm run test:backend && pnpm run test:security && pnpm run test:kyc && pnpm run test:commercial && pnpm run test:logistics && pnpm run test:logistics-advanced && pnpm run test:accounting && pnpm run test:financial-engine && pnpm run test:ai && pnpm run test:copilot && pnpm run test:voice && pnpm run test:ocr && pnpm run test:admin && pnpm run test:admin-security && pnpm run test:support && pnpm run test:search-analytics && pnpm run test:i18n && pnpm run test:translation && pnpm run test:room-live && pnpm run test:notifications && pnpm run test:catalog && pnpm run test:stock && pnpm run test:commercial-cycle && pnpm run test:billing-documents && pnpm run test:auth-lifecycle && pnpm run test:e2e && pnpm run test:security-audit && pnpm run test:performance && pnpm run test:harmonisation && pnpm run test:global-validation"
+    "test:all": "pnpm run test:express && pnpm run test:lot1-audit && pnpm run test:lot2-persistence && pnpm run test:multi-tenant-persistence && pnpm run test:lot3-actors && pnpm run test:lot4-commercial && pnpm run test:lot5-roomlive && pnpm run test:lot6-ai-gemini && pnpm run test:lot7-translation && pnpm run test:lot8-performance && pnpm run test:lot9-security && pnpm run test:lot12-multitenant && pnpm run test:backend && pnpm run test:security && pnpm run test:kyc && pnpm run test:commercial && pnpm run test:logistics && pnpm run test:logistics-advanced && pnpm run test:accounting && pnpm run test:financial-engine && pnpm run test:ai && pnpm run test:copilot && pnpm run test:voice && pnpm run test:ocr && pnpm run test:admin && pnpm run test:admin-security && pnpm run test:support && pnpm run test:search-analytics && pnpm run test:i18n && pnpm run test:translation && pnpm run test:room-live && pnpm run test:notifications && pnpm run test:catalog && pnpm run test:stock && pnpm run test:commercial-cycle && pnpm run test:billing-documents && pnpm run test:auth-lifecycle && pnpm run test:e2e && pnpm run test:security-audit && pnpm run test:performance && pnpm run test:harmonisation && pnpm run test:global-validation"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0",

@@ -30,6 +30,29 @@ import {
 
 Decimal.set({ precision: 34, rounding: Decimal.ROUND_HALF_UP });
 
+export type ScopedCommercialDocumentRecord = CommercialDocumentRecord & {
+  organizationId?: string;
+  supplierOrganizationId?: string;
+  carrierOrganizationId?: string;
+  issuerOrganizationId?: string;
+  recipientOrganizationId?: string;
+  clientId?: string;
+  supplierId?: string;
+  carrierId?: string;
+};
+
+export class BillingDocumentError extends Error {
+  public readonly statusCode: number;
+  public readonly errorCode: string;
+
+  constructor(statusCode: number, errorCode: string, message: string) {
+    super(message);
+    this.name = 'BillingDocumentError';
+    this.statusCode = statusCode;
+    this.errorCode = errorCode;
+  }
+}
+
 // ============================================================================
 // 1. RÉFÉRENTIEL DES JURIDICTIONS FISCALES ET MENTIONS OBLIGATOIRES
 // ============================================================================
@@ -286,8 +309,56 @@ export const TAX_JURISDICTIONS: Record<TaxJurisdictionCode, TaxJurisdictionConfi
 // 2. MOTEUR ARITHMÉTIQUE DÉTERMINISTE (DECIMAL.JS) & MONTANTS EN TOUTES LETTRES
 // ============================================================================
 
+const VALID_COMMERCIAL_DOCUMENT_TYPES: CommercialDocumentType[] = [
+  'QUOTE',
+  'PURCHASE_ORDER',
+  'ORDER_CONFIRMATION',
+  'COMMERCIAL_INVOICE',
+  'CREDIT_NOTE',
+  'PAYMENT_RECEIPT',
+  'DELIVERY_NOTE',
+  'TRANSPORT_DOCUMENT',
+];
+
 export class BillingDocumentEngine {
   private static sequenceCounters: Map<string, number> = new Map();
+
+  private static parseValidDecimal(
+    value: unknown,
+    fieldName: string,
+    opts?: { allowNegative?: boolean; requirePositive?: boolean }
+  ): Decimal {
+    if (value === undefined || value === null || value === '' || typeof value === 'boolean' || typeof value === 'object') {
+      throw new BillingDocumentError(
+        400,
+        'INVALID_DOCUMENT_PAYLOAD',
+        `Champ numérique manquant ou invalide : ${fieldName}.`
+      );
+    }
+    try {
+      const normalized = typeof value === 'string' ? value.trim() : value;
+      if (normalized === '') {
+        throw new Error('Empty');
+      }
+      const dec = new Decimal(normalized as Decimal.Value);
+      if (dec.isNaN() || !dec.isFinite()) {
+        throw new Error('Non-finite');
+      }
+      if (!opts?.allowNegative && dec.isNegative()) {
+        throw new Error('Negative');
+      }
+      if (opts?.requirePositive && dec.lte(0)) {
+        throw new Error('Not positive');
+      }
+      return dec;
+    } catch {
+      throw new BillingDocumentError(
+        400,
+        'INVALID_DOCUMENT_PAYLOAD',
+        `Valeur numérique invalide pour "${fieldName}".`
+      );
+    }
+  }
 
   /**
    * Génération d'un numéro de document unique, séquentiel et inviolable
@@ -337,6 +408,14 @@ export class BillingDocumentEngine {
     totalTtc: string;
     amountInWords: Record<Locale, string>;
   } {
+    if (!Array.isArray(lines) || lines.length === 0) {
+      throw new BillingDocumentError(
+        400,
+        'INVALID_DOCUMENT_PAYLOAD',
+        'Au moins une ligne de document valide est requise.'
+      );
+    }
+
     const config = TAX_JURISDICTIONS[jurisdiction] || TAX_JURISDICTIONS.FR_UE;
     const defaultTaxRate = config.defaultTaxRate;
 
@@ -347,10 +426,23 @@ export class BillingDocumentEngine {
     const taxBasesMap = new Map<string, Decimal>();
 
     const calculatedLines: DocumentLineItem[] = lines.map((l, idx) => {
-      const qtyDec = new Decimal(l.quantity);
-      const unitPriceDec = new Decimal(l.unitPrice);
-      const discountPctDec = new Decimal(l.discountPct || '0.00');
-      const taxRateDec = new Decimal(l.taxRatePct !== undefined ? l.taxRatePct : defaultTaxRate);
+      if (!l || typeof l !== 'object') {
+        throw new BillingDocumentError(
+          400,
+          'INVALID_DOCUMENT_PAYLOAD',
+          `Ligne documentaire #${idx + 1} invalide.`
+        );
+      }
+      const qtyDec = this.parseValidDecimal(l.quantity, `lines[${idx}].quantity`, { requirePositive: true });
+      const unitPriceDec = this.parseValidDecimal(l.unitPrice, `lines[${idx}].unitPrice`);
+      const discountPctDec =
+        l.discountPct !== undefined && l.discountPct !== ''
+          ? this.parseValidDecimal(l.discountPct, `lines[${idx}].discountPct`)
+          : new Decimal('0.00');
+      const taxRateDec =
+        l.taxRatePct !== undefined && l.taxRatePct !== ''
+          ? this.parseValidDecimal(l.taxRatePct, `lines[${idx}].taxRatePct`)
+          : this.parseValidDecimal(defaultTaxRate, `lines[${idx}].taxRatePct`);
 
       const grossLineHt = qtyDec.times(unitPriceDec);
       const discountLine = grossLineHt.times(discountPctDec).dividedBy(100);
@@ -367,12 +459,21 @@ export class BillingDocumentEngine {
       const existingBase = taxBasesMap.get(rateKey) || new Decimal(0);
       taxBasesMap.set(rateKey, existingBase.plus(netLineHt));
 
+      const descRecord: Record<Locale, string> =
+        typeof (l as any).description === 'string'
+          ? { fr: (l as any).description, en: (l as any).description, ar: (l as any).description }
+          : {
+              fr: l.description?.fr || l.description?.en || l.sku || '',
+              en: l.description?.en || l.description?.fr || l.sku || '',
+              ar: l.description?.ar || l.description?.fr || l.sku || '',
+            };
+
       return {
         id: `line-${idx + 1}-${Date.now()}`,
-        sku: l.sku,
-        description: l.description,
-        quantity: l.quantity,
-        unit: l.unit,
+        sku: String(l.sku || `SKU-${idx + 1}`),
+        description: descRecord,
+        quantity: qtyDec.toNumber(),
+        unit: String(l.unit || 'UNIT'),
         unitPrice: unitPriceDec.toFixed(2),
         discountPct: discountPctDec.toFixed(2),
         taxRatePct: taxRateDec.toFixed(2),
@@ -383,7 +484,7 @@ export class BillingDocumentEngine {
       };
     });
 
-    const shippingDec = new Decimal(shippingAmountStr || '0.00');
+    const shippingDec = this.parseValidDecimal(shippingAmountStr || '0.00', 'shippingAmount');
 
     // Ventilation fiscale déterministe
     const taxBreakdown: { ratePct: string; taxableBase: string; taxAmount: string }[] = [];
@@ -625,7 +726,31 @@ export class BillingDocumentEngine {
     createdByUserId: string;
     createdByUserName: string;
     status?: DocumentLifecycleStatus;
-  }): CommercialDocumentRecord {
+    organizationId?: string;
+    supplierOrganizationId?: string;
+    carrierOrganizationId?: string;
+    issuerOrganizationId?: string;
+    recipientOrganizationId?: string;
+    clientId?: string;
+    supplierId?: string;
+    carrierId?: string;
+  }): ScopedCommercialDocumentRecord {
+    if (!input || typeof input !== 'object') {
+      throw new BillingDocumentError(400, 'INVALID_DOCUMENT_PAYLOAD', 'Payload de document commercial invalide.');
+    }
+    if (!input.documentType || !VALID_COMMERCIAL_DOCUMENT_TYPES.includes(input.documentType)) {
+      throw new BillingDocumentError(400, 'INVALID_DOCUMENT_PAYLOAD', 'Type de document commercial invalide ou manquant.');
+    }
+    if (!input.issuer || typeof input.issuer !== 'object' || !String(input.issuer.companyName || '').trim()) {
+      throw new BillingDocumentError(400, 'INVALID_DOCUMENT_PAYLOAD', 'Informations émetteur (issuer.companyName) obligatoires.');
+    }
+    if (!input.recipient || typeof input.recipient !== 'object' || !String(input.recipient.companyName || '').trim()) {
+      throw new BillingDocumentError(400, 'INVALID_DOCUMENT_PAYLOAD', 'Informations destinataire (recipient.companyName) obligatoires.');
+    }
+    if (!Array.isArray(input.lines) || input.lines.length === 0) {
+      throw new BillingDocumentError(400, 'INVALID_DOCUMENT_PAYLOAD', 'Au moins une ligne de produit est requise.');
+    }
+
     const config = TAX_JURISDICTIONS[input.jurisdiction] || TAX_JURISDICTIONS.FR_UE;
     const currency = input.currency || config.currency;
     const documentNumber = this.generateDocumentNumber(input.documentType, input.jurisdiction);
@@ -693,7 +818,7 @@ export class BillingDocumentEngine {
       currency,
       amountInWords: totals.amountInWords,
       incoterm: input.incoterm || 'DAP',
-      incotermLocation: input.incotermLocation || input.recipient.city,
+      incotermLocation: input.incotermLocation || input.recipient.city || input.recipient.address || '',
       paymentTerms: {
         fr: 'Règlement à 30 jours par virement bancaire ou carte corporate',
         en: 'Settlement within 30 days via bank wire or corporate card',
@@ -728,10 +853,21 @@ export class BillingDocumentEngine {
 
     const digitalSealSha256 = this.computeDigitalSealSha256(docDraft);
 
-    return {
+    const createdDoc: ScopedCommercialDocumentRecord = {
       ...docDraft,
       digitalSealSha256,
     };
+
+    if (input.organizationId) createdDoc.organizationId = input.organizationId;
+    if (input.supplierOrganizationId) createdDoc.supplierOrganizationId = input.supplierOrganizationId;
+    if (input.carrierOrganizationId) createdDoc.carrierOrganizationId = input.carrierOrganizationId;
+    if (input.issuerOrganizationId) createdDoc.issuerOrganizationId = input.issuerOrganizationId;
+    if (input.recipientOrganizationId) createdDoc.recipientOrganizationId = input.recipientOrganizationId;
+    if (input.clientId) createdDoc.clientId = input.clientId;
+    if (input.supplierId) createdDoc.supplierId = input.supplierId;
+    if (input.carrierId) createdDoc.carrierId = input.carrierId;
+
+    return createdDoc;
   }
 
   /**
@@ -739,19 +875,31 @@ export class BillingDocumentEngine {
    * Règle d'inviolabilité : Une facture émise ne peut être modifiée ni supprimée
    */
   public static createCreditNoteFromInvoice(
-    originalInvoice: CommercialDocumentRecord,
+    originalInvoice: ScopedCommercialDocumentRecord,
     reason: string,
     actor: { id: string; name: string; role: UserRoleCode },
     partialLines?: { sku: string; quantity: number }[]
-  ): { creditNote: CommercialDocumentRecord; updatedOriginalInvoice: CommercialDocumentRecord } {
+  ): { creditNote: ScopedCommercialDocumentRecord; updatedOriginalInvoice: ScopedCommercialDocumentRecord } {
     if (originalInvoice.documentType !== 'COMMERCIAL_INVOICE') {
-      throw new Error(`Seule une facture (COMMERCIAL_INVOICE) peut faire l’objet d’un avoir (statut actuel: ${originalInvoice.documentType}).`);
+      throw new BillingDocumentError(
+        400,
+        'CREDIT_NOTE_INVALID_SOURCE_TYPE',
+        `Seule une facture (COMMERCIAL_INVOICE) peut faire l’objet d’un avoir (statut actuel: ${originalInvoice.documentType}).`
+      );
     }
     if (originalInvoice.status === 'CANCELLED') {
-      throw new Error(`La facture ${originalInvoice.documentNumber} est déjà annulée par un avoir précédent.`);
+      throw new BillingDocumentError(
+        409,
+        'INVOICE_ALREADY_CANCELLED',
+        `La facture ${originalInvoice.documentNumber} est déjà annulée par un avoir précédent.`
+      );
     }
     if (!reason || reason.trim().length < 8) {
-      throw new Error('Un motif détaillé d’au moins 8 caractères est requis pour émettre un avoir légal.');
+      throw new BillingDocumentError(
+        400,
+        'CREDIT_NOTE_REASON_TOO_SHORT',
+        'Un motif détaillé d’au moins 8 caractères est requis pour émettre un avoir légal.'
+      );
     }
 
     const linesToCredit = partialLines
@@ -791,6 +939,14 @@ export class BillingDocumentEngine {
       createdByUserId: actor.id,
       createdByUserName: actor.name,
       status: 'ISSUED',
+      organizationId: originalInvoice.organizationId,
+      supplierOrganizationId: originalInvoice.supplierOrganizationId,
+      carrierOrganizationId: originalInvoice.carrierOrganizationId,
+      issuerOrganizationId: originalInvoice.issuerOrganizationId,
+      recipientOrganizationId: originalInvoice.recipientOrganizationId,
+      clientId: originalInvoice.clientId,
+      supplierId: originalInvoice.supplierId,
+      carrierId: originalInvoice.carrierId,
     });
 
     const updatedOriginalInvoice: CommercialDocumentRecord = {
@@ -886,11 +1042,11 @@ export class BillingDocumentEngine {
     contentLines.push(`(EMETTEUR: ${this.escapePdfString(doc.issuer.companyName)}) Tj`);
     contentLines.push('/F1 8 Tf');
     contentLines.push('0 -12 Td');
-    contentLines.push(`(Adresse: ${this.escapePdfString(doc.issuer.address)}, ${this.escapePdfString(doc.issuer.city)} (${doc.issuer.country})) Tj`);
+    contentLines.push(`(Adresse: ${this.escapePdfString(doc.issuer.address || '')}, ${this.escapePdfString(doc.issuer.city || '')} (${doc.issuer.country || ''})) Tj`);
     contentLines.push('0 -12 Td');
     contentLines.push(`(ID Fiscal: ${this.escapePdfString(doc.issuer.taxId || 'N/A')}  |  Reg: ${this.escapePdfString(doc.issuer.registrationNumber || 'N/A')}) Tj`);
     contentLines.push('0 -12 Td');
-    contentLines.push(`(Email: ${this.escapePdfString(doc.issuer.email)}) Tj`);
+    contentLines.push(`(Email: ${this.escapePdfString(doc.issuer.email || 'N/A')}) Tj`);
     contentLines.push('ET');
 
     // Destinataire texte
@@ -900,9 +1056,9 @@ export class BillingDocumentEngine {
     contentLines.push(`(DESTINATAIRE: ${this.escapePdfString(doc.recipient.companyName)}) Tj`);
     contentLines.push('/F1 8 Tf');
     contentLines.push('0 -12 Td');
-    contentLines.push(`(Adresse: ${this.escapePdfString(doc.recipient.address)}, ${this.escapePdfString(doc.recipient.city)} (${doc.recipient.country})) Tj`);
+    contentLines.push(`(Adresse: ${this.escapePdfString(doc.recipient.address || '')}, ${this.escapePdfString(doc.recipient.city || '')} (${doc.recipient.country || ''})) Tj`);
     contentLines.push('0 -12 Td');
-    contentLines.push(`(ID Fiscal: ${this.escapePdfString(doc.recipient.taxId || 'N/A')}  |  Email: ${this.escapePdfString(doc.recipient.email)}) Tj`);
+    contentLines.push(`(ID Fiscal: ${this.escapePdfString(doc.recipient.taxId || 'N/A')}  |  Email: ${this.escapePdfString(doc.recipient.email || 'N/A')}) Tj`);
     contentLines.push('ET');
 
     // Tableau Lignes Produits (Header)
@@ -942,7 +1098,7 @@ export class BillingDocumentEngine {
       contentLines.push(`40 ${curY} Td`);
       contentLines.push(`(${this.escapePdfString(l.sku)}) Tj`);
       contentLines.push('80 0 Td');
-      const desc = l.description[targetLocale] || l.description.fr || l.sku;
+      const desc = l.description?.[targetLocale] || l.description?.fr || l.description?.en || l.sku;
       contentLines.push(`(${this.escapePdfString(desc.slice(0, 32))}) Tj`);
       contentLines.push('190 0 Td');
       contentLines.push(`(${l.quantity} ${l.unit}) Tj`);
@@ -1059,8 +1215,8 @@ export class BillingDocumentEngine {
     return Buffer.from(fullPdf, 'utf8');
   }
 
-  private static escapePdfString(str: string): string {
-    return str
+  private static escapePdfString(str?: string | null): string {
+    return String(str ?? '')
       .replace(/\\/g, '\\\\')
       .replace(/\(/g, '\\(')
       .replace(/\)/g, '\\)')
@@ -1135,58 +1291,143 @@ export class BillingDocumentEngine {
    * Vérifie formellement si l'utilisateur est autorisé à consulter/télécharger le document
    */
   public static enforceDocumentAccess(
-    actor: { id: string; email: string; role: UserRoleCode },
-    document: CommercialDocumentRecord,
+    actor: {
+      id: string;
+      email: string;
+      role: UserRoleCode;
+      organizationId?: string;
+      companyId?: string;
+    },
+    document: ScopedCommercialDocumentRecord,
     action: 'VIEW' | 'DOWNLOAD' | 'CREATE_CREDIT_NOTE' | 'ARCHIVE'
   ): void {
+    const actorId = typeof actor?.id === 'string' && actor.id.trim().length > 0 ? actor.id : '';
+    const actorEmail = typeof actor?.email === 'string' && actor.email.trim().length > 0 ? actor.email : '';
+    const rawOrgId = actor?.organizationId ?? actor?.companyId;
+    const actorOrgId = typeof rawOrgId === 'string' && rawOrgId.trim().length > 0 ? rawOrgId : undefined;
+
     // 1. Administrateur a un droit de supervision global
-    if (actor.role === 'ADMIN') {
+    if (actor?.role === 'ADMIN') {
       return;
     }
 
     // 2. Règle Stage 3 Comptable : Lecture seule stricte sur les documents fiscaux
-    if (actor.role === 'COMPTABLE') {
+    if (actor?.role === 'COMPTABLE') {
       if (action === 'CREATE_CREDIT_NOTE' || action === 'ARCHIVE') {
-        throw new Error(
+        throw new BillingDocumentError(
+          403,
+          'DOCUMENT_ACCESS_FORBIDDEN',
           'ACCÈS REFUSÉ (Stage 3 Cahier des Charges) : Le profil COMPTABLE dispose uniquement d’un droit de consultation/lecture seule. La création d’avoirs et l’archivage sont réservés au Fournisseur émetteur et à l’Administrateur.'
         );
       }
       return; // Autorisé en VIEW / DOWNLOAD
     }
 
-    // 3. Client : cloisonnement strict à ses documents
-    if (actor.role === 'CLIENT') {
+    // 3. Client : cloisonnement strict à ses documents / son organisation
+    if (actor?.role === 'CLIENT') {
       if (action === 'CREATE_CREDIT_NOTE' || action === 'ARCHIVE') {
-        throw new Error('ACCÈS REFUSÉ : Le Client ne peut ni émettre d’avoir ni archiver un document commercial.');
+        throw new BillingDocumentError(
+          403,
+          'DOCUMENT_ACCESS_FORBIDDEN',
+          'ACCÈS REFUSÉ : Le Client ne peut ni émettre d’avoir ni archiver un document commercial.'
+        );
       }
-      const isRecipient = document.recipient.email === actor.email || document.createdByUserId === actor.id;
-      if (!isRecipient) {
-        throw new Error('ACCÈS REFUSÉ (Anti-IDOR) : Vous ne pouvez accéder qu’aux documents commerciaux émis à votre intention.');
+      const sameEmail =
+        Boolean(actorEmail) &&
+        (document.recipient?.email === actorEmail || document.issuer?.email === actorEmail);
+      const sameUser =
+        Boolean(actorId) &&
+        (document.createdByUserId === actorId || document.clientId === actorId);
+      const sameOrg =
+        Boolean(actorOrgId) &&
+        (document.organizationId === actorOrgId || document.recipientOrganizationId === actorOrgId);
+
+      if (!sameEmail && !sameUser && !sameOrg) {
+        throw new BillingDocumentError(
+          403,
+          'DOCUMENT_ACCESS_FORBIDDEN',
+          'ACCÈS REFUSÉ (Anti-IDOR) : Vous ne pouvez accéder qu’aux documents commerciaux émis à votre intention.'
+        );
       }
       return;
     }
 
-    // 4. Fournisseur : accès aux documents où il est émetteur ou destinataire
-    if (actor.role === 'FOURNISSEUR') {
-      const isParty =
-        document.issuer.email === actor.email ||
-        document.recipient.email === actor.email ||
-        document.createdByUserId === actor.id;
-      if (!isParty) {
-        throw new Error('ACCÈS REFUSÉ (Anti-IDOR) : Ce document n’appartient pas à votre organisation fournisseur.');
+    // 4. Fournisseur : accès aux documents où il est émetteur, destinataire, ou membre de l'organisation fournisseur
+    if (actor?.role === 'FOURNISSEUR') {
+      const sameEmail =
+        Boolean(actorEmail) &&
+        (document.issuer?.email === actorEmail || document.recipient?.email === actorEmail);
+      const sameUser =
+        Boolean(actorId) &&
+        (document.createdByUserId === actorId || document.supplierId === actorId);
+      const sameOrg =
+        Boolean(actorOrgId) &&
+        (document.supplierOrganizationId === actorOrgId ||
+          document.issuerOrganizationId === actorOrgId ||
+          document.recipientOrganizationId === actorOrgId);
+
+      if (!sameEmail && !sameUser && !sameOrg) {
+        throw new BillingDocumentError(
+          403,
+          'DOCUMENT_ACCESS_FORBIDDEN',
+          'ACCÈS REFUSÉ (Anti-IDOR) : Ce document n’appartient pas à votre organisation fournisseur.'
+        );
       }
       return;
     }
 
-    // 5. Transporteur : accès restreint aux documents de transport et bons de livraison
-    if (actor.role === 'TRANSPORTEUR') {
+    // 5. Transporteur : accès restreint aux documents de transport et bons de livraison assignés ou de son organisation
+    if (actor?.role === 'TRANSPORTEUR') {
+      if (action === 'CREATE_CREDIT_NOTE' || action === 'ARCHIVE') {
+        throw new BillingDocumentError(
+          403,
+          'DOCUMENT_ACCESS_FORBIDDEN',
+          'ACCÈS REFUSÉ : Le Transporteur ne peut ni émettre d’avoir ni archiver un document commercial.'
+        );
+      }
       if (document.documentType !== 'TRANSPORT_DOCUMENT' && document.documentType !== 'DELIVERY_NOTE') {
-        throw new Error('ACCÈS REFUSÉ : Le Transporteur est uniquement habilité à consulter les lettres de voiture e-CMR et les bons de livraison.');
+        throw new BillingDocumentError(
+          403,
+          'DOCUMENT_ACCESS_FORBIDDEN',
+          'ACCÈS REFUSÉ : Le Transporteur est uniquement habilité à consulter les lettres de voiture e-CMR et les bons de livraison.'
+        );
+      }
+      const hasCarrierBinding = Boolean(
+        document.carrierId || document.carrierOrganizationId || document.carrier?.email
+      );
+      if (hasCarrierBinding) {
+        const isAssignedCarrier =
+          (Boolean(actorEmail) && document.carrier?.email === actorEmail) ||
+          (Boolean(actorId) && (document.carrierId === actorId || document.createdByUserId === actorId)) ||
+          (Boolean(actorOrgId) && document.carrierOrganizationId === actorOrgId);
+        if (!isAssignedCarrier) {
+          throw new BillingDocumentError(
+            403,
+            'DOCUMENT_ACCESS_FORBIDDEN',
+            'ACCÈS REFUSÉ (Anti-IDOR) : Ce document de transport n’est pas assigné à votre organisation transporteur.'
+          );
+        }
+      } else {
+        const isCreatorOrOwningOrg =
+          (Boolean(actorId) && document.createdByUserId === actorId) ||
+          (Boolean(actorOrgId) &&
+            (document.organizationId === actorOrgId || document.supplierOrganizationId === actorOrgId));
+        if (!isCreatorOrOwningOrg) {
+          throw new BillingDocumentError(
+            403,
+            'DOCUMENT_ACCESS_FORBIDDEN',
+            'ACCÈS REFUSÉ (Anti-IDOR) : Ce document de transport n’est pas assigné à votre organisation transporteur.'
+          );
+        }
       }
       return;
     }
 
-    throw new Error('ACCÈS REFUSÉ : Rôle non autorisé à effectuer cette opération documentaire.');
+    throw new BillingDocumentError(
+      403,
+      'DOCUMENT_ACCESS_FORBIDDEN',
+      'ACCÈS REFUSÉ : Rôle non autorisé à effectuer cette opération documentaire.'
+    );
   }
 
   // ============================================================================

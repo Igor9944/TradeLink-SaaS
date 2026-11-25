@@ -406,7 +406,7 @@ export async function runTranslationTestSuite() {
       sessionId: 'sess-client-1234',
       companyName: 'Maghreb Import SA',
       role: 'CLIENT',
-      mfaVerified: false,
+      mfaVerified: true,
     };
 
     const adminUser: ServerRequestContext['user'] = {
@@ -587,7 +587,7 @@ export async function runTranslationTestSuite() {
       sessionId: 'sess-buyer-fr-01',
       companyName: 'Client France SAS',
       role: 'CLIENT',
-      mfaVerified: false,
+      mfaVerified: true,
     };
     registerSingleActiveSession(senderUser.id, senderUser.sessionId, true);
 

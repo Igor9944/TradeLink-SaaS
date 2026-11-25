@@ -16,6 +16,7 @@ import {
   registerSingleActiveSession,
 } from '../middlewares/errorAndSecurity.middleware';
 import { OrderRecord, UserRoleCode } from '../../types';
+import { loginWithMfa } from './helpers/authTestHelper';
 
 function assert(condition: boolean, message: string) {
   if (!condition) {
@@ -114,35 +115,15 @@ export function runLogisticsWorkflowTests(): { passed: number; results: string[]
     mfaVerified: true,
   };
 
-  const supplierLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: { email: 'h.weber@eurotech-supply.de', password: 'SupplierEuro!2026' },
-  });
-  const supplierData = supplierLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const supplierUser = {
-    id: supplierData.userId,
-    email: supplierData.email,
-    role: 'FOURNISSEUR' as UserRoleCode,
-    sessionId: supplierData.sessionId,
-    companyName: supplierData.companyName,
-    mfaVerified: true,
-  };
+  const supplierUser = loginWithMfa(app, {
+    email: 'h.weber@eurotech-supply.de',
+    password: 'SupplierEuro!2026',
+  }).user;
 
-  const clientLogin = makeReq({
-    method: 'POST',
-    path: '/api/v1/auth/login',
-    body: { email: 's.mansouri@atlas-import.ma', password: 'ClientAtlas!2026' },
-  });
-  const clientData = clientLogin.body.data as { userId: string; sessionId: string; email: string; companyName: string };
-  const clientUser = {
-    id: clientData.userId,
-    email: clientData.email,
-    role: 'CLIENT' as UserRoleCode,
-    sessionId: clientData.sessionId,
-    companyName: clientData.companyName,
-    mfaVerified: true,
-  };
+  const clientUser = loginWithMfa(app, {
+    email: 's.mansouri@atlas-import.ma',
+    password: 'ClientAtlas!2026',
+  }).user;
 
   // ==========================================================================
   // [LOG-01] Gestion de flotte & Véhicules habilités (Agrément ATP & ADR)
