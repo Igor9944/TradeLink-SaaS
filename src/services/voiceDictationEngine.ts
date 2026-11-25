@@ -118,7 +118,7 @@ export function formatDictatedSpeech(
       if (matches) {
         punctuationCount += matches.length;
         text = text.replace(regex, (_m, prefix) => {
-          let rep = cmd.replacement;
+          const rep = cmd.replacement;
           if (rep === '\n' || rep === '\n\n') {
             return rep;
           }
@@ -411,7 +411,7 @@ export class VoiceDictationClient {
 
         this.recognitionInstance = recognition;
         recognition.start();
-      } catch (err: any) {
+      } catch {
         // Fallback transparent
         this.startFallbackRecording();
       }

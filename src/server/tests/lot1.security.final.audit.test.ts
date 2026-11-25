@@ -266,7 +266,7 @@ async function runLot1FinalSecurityAudit() {
 
     // 3.3 Vérification TOTP RFC 6238 : rejet strict des codes fixes/backdoor et validation du vrai code
     const totpSecret = generateTotpSecretBase32();
-    assert.strictEqual(verifyTotpCode(totpSecret, '839204'), false || computeCurrentTotpCode(totpSecret) === '839204');
+    assert.strictEqual(verifyTotpCode(totpSecret, '839204'), computeCurrentTotpCode(totpSecret) === '839204');
     const realTotp = computeCurrentTotpCode(totpSecret);
     assert.strictEqual(verifyTotpCode(totpSecret, realTotp), true);
 

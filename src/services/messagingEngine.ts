@@ -958,7 +958,7 @@ export class B2BMessagingEngine {
         });
         translatedText = transResult.translatedText;
         isTranslated = true;
-      } catch (err) {
+      } catch {
         // En cas de fallback d'erreur, on garde l'original sans bloquer
         translatedText = text;
         isTranslated = false;

@@ -6,6 +6,7 @@
 // Preuve de Livraison (POD) scellée SHA-256, Documents e-CMR/BL/EUR.1/ATP & Incidents
 // ============================================================================
 
+import * as nodeCryptoModule from 'crypto';
 import {
   IncidentCategory,
   IncidentRecord,
@@ -183,9 +184,14 @@ export const SHIPMENT_STATUS_METADATA: Record<
 export function computeSha256Digest(content: string): string {
   try {
     if (typeof process !== 'undefined' && process.versions && process.versions.node) {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const nodeCrypto = require('crypto');
-      return nodeCrypto.createHash('sha256').update(content, 'utf8').digest('hex');
+      const nodeCrypto = nodeCryptoModule as unknown as {
+        createHash?: (alg: string) => {
+          update: (data: string, enc: string) => { digest: (enc: string) => string };
+        };
+      };
+      if (typeof nodeCrypto?.createHash === 'function') {
+        return nodeCrypto.createHash('sha256').update(content, 'utf8').digest('hex');
+      }
     }
   } catch {
     // Fallback silencieux vers l'implémentation pure JavaScript
@@ -427,7 +433,7 @@ export class LogisticsEngine {
     const transitSpeedKmh = params.speedKmh && params.speedKmh > 10 ? params.speedKmh : defaultSpeed;
 
     // Temps de conduite net
-    let drivingHours = remainingDistanceKm / transitSpeedKmh;
+    const drivingHours = remainingDistanceKm / transitSpeedKmh;
 
     // Temps de pause réglementaire chauffeur RSE (45 min toutes les 4h30, 11h de repos par tranche de 9h de conduite)
     let restHours = 0;

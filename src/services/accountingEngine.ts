@@ -1209,7 +1209,7 @@ export class AccountingEngine {
     let receivablesDec = new Decimal(0);
     let payablesDec = new Decimal(0);
     let equityDec = new Decimal('100000.00'); // Capital de départ
-    let fixedAssetsDec = new Decimal('45000.00'); // Matériel et immo
+    const fixedAssetsDec = new Decimal('45000.00'); // Matériel et immo
 
     for (const row of trialBalance) {
       const soldeDeb = new Decimal(row.soldeDebiteur);

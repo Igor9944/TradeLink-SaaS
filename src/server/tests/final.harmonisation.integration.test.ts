@@ -605,7 +605,7 @@ export function runFinalHarmonisationTests(): { passed: number; results: string[
   let supportBlockedKyc = false;
   try {
     SupportEngine.enforceSupportSecurityBoundary('OVERRIDE_KYC_STATUS');
-  } catch (err: any) {
+  } catch {
     supportBlockedKyc = true;
   }
   assert(supportBlockedKyc, 'L’agent Support est strictement interdit de valider un statut KYC sans passer par l’Admin');

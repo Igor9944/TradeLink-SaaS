@@ -253,6 +253,9 @@ export interface UserProfile {
   kycStatus: KYCStatus;
   kycDaysRemaining: number;
   jurisdiction: string;
+  locale: Locale;
+  themePreference: ThemeMode;
+  phoneVerifiedAt?: string;
   avatarInitials: string;
   delegatedRoomIds?: string[]; // Ponctuel uniquement pour un Client hôte délégué
 }

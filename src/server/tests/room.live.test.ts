@@ -412,7 +412,7 @@ export async function runRoomLiveTestSuite() {
 
     // Deuxième participant lève la main -> ordre #2
     session = RoomLiveSfuEngine.toggleRaiseHand(session, p2, true);
-    let part2 = session.participants.find((p) => p.id === p2);
+    const part2 = session.participants.find((p) => p.id === p2);
     assert(part2?.raisedHand === true, 'Participant 2 a la main levée');
     assert(part2?.raisedHandOrder === 2, 'Participant 2 a le numéro d ordre #2');
 
@@ -429,7 +429,7 @@ export async function runRoomLiveTestSuite() {
   // --------------------------------------------------------------------------
   console.log('🔹 [TEST-ROOM-07] Réactions interactives & Partage de documents certifiés...');
   {
-    let session = initializeRoomLiveSession('RM-TEST-REAC-01');
+    const session = initializeRoomLiveSession('RM-TEST-REAC-01');
 
     // Diffusion de réactions éphémères
     const { session: s1, reaction } = RoomLiveSfuEngine.broadcastReaction(session, session.participants[0].id, '👏');
@@ -456,7 +456,7 @@ export async function runRoomLiveTestSuite() {
   // --------------------------------------------------------------------------
   console.log('🔹 [TEST-ROOM-08] Enregistrement chiffré KMS AES-256, Consentement RGPD & Rétention 90j...');
   {
-    let session = initializeRoomLiveSession('RM-TEST-REC-01');
+    const session = initializeRoomLiveSession('RM-TEST-REC-01');
 
     // 1. Tentative sans consentement préalable
     session.recordingConsent = false;

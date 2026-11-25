@@ -50,6 +50,9 @@ const SupportWorkspacePage = lazy(() =>
     default: m.SupportWorkspacePage,
   }))
 );
+const SettingsWorkspacePage = lazy(() =>
+  import('./pages/SettingsWorkspacePages').then((m) => ({ default: m.SettingsWorkspacePage }))
+);
 const RoomLiveSessionPage = lazy(() =>
   import('./pages/CarrierAccountingSupportAndTransversalPages').then((m) => ({
     default: m.RoomLiveSessionPage,
@@ -195,6 +198,8 @@ export const App: React.FC = () => {
                       <Route path="/support/ia" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="assistant-ia" /></RoleGuard>} />
                       <Route path="/support/room-live" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="room-live" /></RoleGuard>} />
                       <Route path="/support/parametres" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="parametres" /></RoleGuard>} />
+
+                      <Route path="/settings" element={<RoleGuard allowedRoles={['ADMIN', 'CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']} workspaceLabel="Espace Paramètres"><SettingsWorkspacePage /></RoleGuard>} />
 
                       {/* TRANSVERSAL & ERREURS (Pages 74 à 79) */}
                       <Route path="/room/:id" element={<RoomLiveSessionPage />} />

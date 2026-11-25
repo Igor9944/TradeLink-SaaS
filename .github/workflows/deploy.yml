@@ -38,7 +38,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: '12.21.0'
           run_install: false
 
       - name: Setup Node.js 20 with pnpm Cache
@@ -50,11 +50,12 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile --prod=false
 
-      - name: Validate Prisma, Typecheck & Build
+      - name: Validate Prisma, Typecheck, Lint & Build
         run: |
           pnpm exec prisma validate
           pnpm exec prisma generate
           pnpm run typecheck
+          pnpm run lint
           pnpm run build
           pnpm run build:backend
 
@@ -91,7 +92,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: '12.21.0'
           run_install: false
 
       - name: Setup Node.js 20 with pnpm Cache
@@ -103,14 +104,15 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile --prod=false
 
-      - name: Validate Prisma, Typecheck, Audit & Build Artifacts
+      - name: Validate Prisma, Typecheck, Lint, Audit & Build Artifacts
         env:
           NODE_ENV: test
         run: |
           pnpm exec prisma validate
           pnpm exec prisma generate
           pnpm run typecheck
-          pnpm audit --prod --audit-level=high
+          pnpm run lint
+          pnpm run audit
           pnpm run build
           pnpm run build:backend
 
@@ -224,7 +226,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: '12.21.0'
           run_install: false
 
       - name: Setup Node.js 20 with pnpm Cache
@@ -233,7 +235,7 @@ jobs:
           node-version: 20
           cache: 'pnpm'
 
-      - name: Validate Prisma, Typecheck, Security Audit & Build Artifacts
+      - name: Validate Prisma, Typecheck, Lint, Security Audit & Build Artifacts
         env:
           NODE_ENV: test
         run: |
@@ -241,7 +243,8 @@ jobs:
           pnpm exec prisma validate
           pnpm exec prisma generate
           pnpm run typecheck
-          pnpm audit --prod --audit-level=high
+          pnpm run lint
+          pnpm run audit
           pnpm run test:security
           pnpm run test:security-audit
           pnpm run build

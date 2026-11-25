@@ -39,6 +39,7 @@ import {
   hashPasswordArgon2id,
   verifyTotpCode,
 } from '../services/securityCrypto';
+import { imgWebp } from '../utils/imgWebp';
 import { formatCurrency } from '../i18n/translations';
 import { ProductItem } from '../types';
 
@@ -289,7 +290,7 @@ export const LandingPage: React.FC = () => {
               </div>
               <div className="rounded-2xl overflow-hidden flex items-center justify-center bg-slate-50 dark:bg-[#092B2F] p-3 border border-slate-100 dark:border-teal-800">
                 <img
-                  src={resolvedDark ? '/logos/logo-dark.png' : '/logos/logo-light.png'}
+                  src={resolvedDark ? imgWebp('/logos/logo-dark.png') : imgWebp('/logos/logo-light.png')}
                   alt="Logo TradeLink 3D Officiel"
                   className="max-h-64 w-auto object-contain rounded-xl"
                 />
@@ -299,7 +300,7 @@ export const LandingPage: React.FC = () => {
             <div className="grid grid-cols-2 gap-4">
               <div className="relative rounded-2xl overflow-hidden h-44 shadow-lg group border border-slate-200 dark:border-teal-800">
                 <img
-                  src="/images/air-cargo-sunset.jpg"
+                  src={imgWebp('/images/air-cargo-sunset.jpg')}
                   alt="Fret Aérien & Manutention"
                   className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                 />
@@ -310,7 +311,7 @@ export const LandingPage: React.FC = () => {
               </div>
               <div className="relative rounded-2xl overflow-hidden h-44 shadow-lg group border border-slate-200 dark:border-teal-800">
                 <img
-                  src="/images/container-terminal.jpg"
+                  src={imgWebp('/images/container-terminal.jpg')}
                   alt="Terminal Conteneurs Maritime"
                   className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                 />

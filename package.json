@@ -12,6 +12,8 @@
     "start:backend": "node dist/server.cjs",
     "preview": "vite preview --port 5173",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
+    "audit": "pnpm audit --prod --audit-level=high",
     "test:lot1-audit": "node scripts/run-test.cjs src/server/tests/lot1.security.final.audit.test.ts",
     "test:lot2-persistence": "node scripts/run-test.cjs src/server/tests/lot2.postgres.redis.persistence.test.ts",
     "test:multi-tenant-persistence": "node scripts/run-test.cjs src/server/tests/persistence.multi-tenant.test.ts",
@@ -21,6 +23,7 @@
     "test:lot6-ai-gemini": "node scripts/run-test.cjs src/server/tests/lot6.ai.gemini.exclusivity.test.ts",
     "test:lot7-translation": "node scripts/run-test.cjs src/server/tests/lot7.translation.multilingual.rtl.test.ts",
     "test:lot8-performance": "node scripts/run-test.cjs src/server/tests/lot8.performance.resilience.observability.test.ts",
+    "test:lot9-security": "node scripts/run-test.cjs src/server/tests/lot9.security.regression.test.ts",
     "test:express": "node scripts/run-test.cjs src/server/tests/express.server.test.ts",
     "test:backend": "node scripts/run-test.cjs src/server/tests/backend.integration.test.ts",
     "test:security": "node scripts/run-test.cjs src/server/tests/security.auth.test.ts",
@@ -32,6 +35,7 @@
     "test:admin": "node scripts/run-test.cjs src/server/tests/admin.advanced.test.ts",
     "test:i18n": "node scripts/run-test.cjs src/server/tests/i18n.rtl.test.ts",
     "test:e2e": "node scripts/run-test.cjs src/server/tests/e2e.playwright.test.ts",
+    "test:e2e:browser": "playwright test",
     "test:security-audit": "node scripts/run-test.cjs src/server/tests/security.audit.sast.dast.test.ts",
     "test:performance": "node scripts/run-test.cjs src/server/tests/performance.bench.test.ts",
     "test:harmonisation": "node scripts/run-test.cjs src/server/tests/final.harmonisation.integration.test.ts",
@@ -53,7 +57,7 @@
     "test:search-analytics": "node scripts/run-test.cjs src/server/tests/search.analytics.test.ts",
     "test:global-validation": "node scripts/run-test.cjs src/server/tests/global.integration.validation.test.ts",
     "test:load": "k6 run scripts/load-test.k6.js",
-    "test:all": "npm run test:backend && npm run test:security && npm run test:kyc && npm run test:commercial && npm run test:logistics && npm run test:logistics-advanced && npm run test:accounting && npm run test:financial-engine && npm run test:ai && npm run test:copilot && npm run test:voice && npm run test:ocr && npm run test:admin && npm run test:admin-security && npm run test:support && npm run test:search-analytics && npm run test:i18n && npm run test:translation && npm run test:room-live && npm run test:notifications && npm run test:catalog && npm run test:stock && npm run test:commercial-cycle && npm run test:billing-documents && npm run test:auth-lifecycle && npm run test:e2e && npm run test:security-audit && npm run test:performance && npm run test:harmonisation && npm run test:global-validation"
+    "test:all": "pnpm run test:backend && pnpm run test:security && pnpm run test:kyc && pnpm run test:commercial && pnpm run test:logistics && pnpm run test:logistics-advanced && pnpm run test:accounting && pnpm run test:financial-engine && pnpm run test:ai && pnpm run test:copilot && pnpm run test:voice && pnpm run test:ocr && pnpm run test:admin && pnpm run test:admin-security && pnpm run test:support && pnpm run test:search-analytics && pnpm run test:i18n && pnpm run test:translation && pnpm run test:room-live && pnpm run test:notifications && pnpm run test:catalog && pnpm run test:stock && pnpm run test:commercial-cycle && pnpm run test:billing-documents && pnpm run test:auth-lifecycle && pnpm run test:e2e && pnpm run test:security-audit && pnpm run test:performance && pnpm run test:harmonisation && pnpm run test:global-validation"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0",
@@ -77,6 +81,8 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.17",
+    "@eslint/js": "^9.39.5",
+    "@playwright/test": "^1.65.1",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/jsonwebtoken": "^9.0.10",
@@ -86,11 +92,16 @@
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
     "esbuild": "^0.28.2",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.8",
+    "globals": "^17.14.0",
     "postcss": "^8.4.49",
     "prisma": "6.4.1",
     "tailwindcss": "^3.4.17",
     "tsx": "^4.23.15",
     "typescript": "^5.7.2",
+    "typescript-eslint": "^8.74.0",
     "vite": "^6.0.5"
   }
 }

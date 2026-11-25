@@ -17,7 +17,7 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./
 
 RUN corepack enable && \
-    corepack prepare pnpm@9.15.4 --activate && \
+    corepack prepare pnpm@12.21.0 --activate && \
     pnpm install --frozen-lockfile
 
 COPY . .

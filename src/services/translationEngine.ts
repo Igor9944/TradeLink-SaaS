@@ -260,7 +260,7 @@ export class CentralTranslationService {
     );
 
     // 2C. Exécution de la traduction neuronale contextualisée
-    let rawTranslatedText = this.executeNeuralCoreTranslation(
+    const rawTranslatedText = this.executeNeuralCoreTranslation(
       protectedText,
       sourceLang,
       targetLang,

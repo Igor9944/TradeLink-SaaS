@@ -182,7 +182,7 @@ export function exportDatasetToFormat(params: {
   const keys = Object.keys(records[0]);
   let outputContent = '';
   let mimeType = 'text/plain';
-  let ext = format.toLowerCase();
+  const ext = format.toLowerCase();
 
   switch (format) {
     case 'CSV': {

@@ -259,8 +259,8 @@ export class NotificationTemplateEngine {
     const linkSuffix = notification.actionUrl ? ` trd.lk/a` : '';
     const maxAvailable = 160 - prefix.length - linkSuffix.length;
 
-    let cleanTitle = notification.title.trim();
-    let cleanBody = notification.body.trim();
+    const cleanTitle = notification.title.trim();
+    const cleanBody = notification.body.trim();
     let combined = `${cleanTitle}: ${cleanBody}`;
 
     let isTruncated = false;
@@ -503,7 +503,7 @@ export class CentralNotificationDispatcher {
           }
           break;
 
-        case 'WEB_PUSH':
+        case 'WEB_PUSH': {
           const pushPayload = NotificationTemplateEngine.renderWebPush(notification);
           this.jobQueue.enqueue(notification.id, 'WEB_PUSH', pushPayload);
           dispatchedChannels.push({
@@ -513,8 +513,9 @@ export class CentralNotificationDispatcher {
             gatewayPayload: pushPayload,
           });
           break;
+        }
 
-        case 'SMS':
+        case 'SMS': {
           const phone = recipientPhone || preferences?.smsPhoneNumber;
           if (phone) {
             const smsPayload = NotificationTemplateEngine.renderSms(notification, phone);
@@ -533,6 +534,7 @@ export class CentralNotificationDispatcher {
             });
           }
           break;
+        }
       }
     }
 

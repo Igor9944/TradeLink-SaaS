@@ -53,14 +53,9 @@ export const BrandLogo: React.FC<{ variant?: 'horizontal' | 'full'; className?: 
   className = 'h-10',
 }) => {
   const { resolvedDark } = useApp();
-  const src =
-    variant === 'full'
-      ? resolvedDark
-        ? '/logos/logo-dark.png'
-        : '/logos/logo-light.png'
-      : resolvedDark
-      ? '/logos/logo-dark-horizontal.png'
-      : '/logos/logo-light-horizontal.png';
+  const getLogo = (dark: boolean) => (variant === 'full' ? `/logos/${dark ? 'logo-dark' : 'logo-light'}.webp` : `/logos/${dark ? 'logo-dark-horizontal' : 'logo-light-horizontal'}.webp`);
+
+  const src = getLogo(resolvedDark);
 
   return (
     <div className="inline-flex items-center gap-2.5 ltr-preserve select-none">

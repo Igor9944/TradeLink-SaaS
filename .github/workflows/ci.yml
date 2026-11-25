@@ -1,11 +1,11 @@
 # ============================================================================
-# TRADELINK V6.1 — PIPELINE D'INTÉGRATION CONTINUE (CI) GITHUB ACTIONS
+# TRADELINK V6.2 — PIPELINE D'INTÉGRATION CONTINUE (CI) GITHUB ACTIONS
 # Ordre strict : Checkout -> pnpm/action-setup -> actions/setup-node (cache pnpm)
-# -> pnpm install --frozen-lockfile -> Prisma Validate -> Typecheck -> Audit
-# -> 14 Suites R1 + Suites Domaines -> Build -> Docker & Compose Validation
+# -> pnpm install --frozen-lockfile -> Prisma Validate/Generate -> Typecheck
+# -> Lint -> Audit -> Build (Frontend + Backend) -> 41 Suites de Tests -> Docker
 # ============================================================================
 
-name: TRADELINK V6.1 — CI Quality & Security Pipeline
+name: TRADELINK V6.2 — CI Quality & Security Pipeline
 
 on:
   push:
@@ -15,10 +15,10 @@ on:
 
 jobs:
   # --------------------------------------------------------------------------
-  # 1. VALIDATION TYPESCRIPT, SCHÉMA PRISMA & AUDIT DÉPENDANCES
+  # 1. PRISMA, TYPECHECK, LINT, AUDIT & BUILD PRODUCTION
   # --------------------------------------------------------------------------
   typecheck:
-    name: TypeScript, Prisma & Audit Check
+    name: Validate, Lint, Audit & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -27,7 +27,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: '12.21.0'
           run_install: false
 
       - name: Setup Node.js 20 with pnpm Cache
@@ -47,14 +47,35 @@ jobs:
       - name: Run TypeScript Strict Check
         run: pnpm run typecheck
 
+      - name: Run ESLint Check
+        run: pnpm run lint
+
       - name: Run Production Dependency Security Audit
-        run: pnpm audit --prod --audit-level=high
+        run: pnpm run audit
+
+      - name: Build Production Frontend & Backend Bundles
+        run: |
+          pnpm run build
+          pnpm run build:backend
+
+      - name: Verify Bundle Size & Output
+        run: |
+          test -d dist
+          test -f dist/server.cjs
+          ls -lh dist
+
+      - name: Upload Build Artifacts for Security & Regression Tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-build
+          path: dist/
+          retention-days: 1
 
   # --------------------------------------------------------------------------
-  # 2. SUITES DE TESTS COMPLÈTES (14 SUITES R1 + SUITES DOMAINES)
+  # 2. SUITES DE TESTS COMPLÈTES (41 SUITES NODE/ESBUILD)
   # --------------------------------------------------------------------------
   test-matrix:
-    name: Complete Test Suites Execution
+    name: Complete Test Suites Execution (41 Suites)
     runs-on: ubuntu-latest
     needs: [typecheck]
     steps:
@@ -64,7 +85,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: '12.21.0'
           run_install: false
 
       - name: Setup Node.js 20 with pnpm Cache
@@ -78,6 +99,12 @@ jobs:
 
       - name: Generate Prisma Client
         run: pnpm exec prisma generate
+
+      - name: Download Production Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-build
+          path: dist/
 
       - name: 1. Express HTTP Server Tests (R1)
         run: pnpm run test:express
@@ -109,6 +136,9 @@ jobs:
       - name: 9. Lot 8 Performance, Observability & Resilience (R1)
         run: pnpm run test:lot8-performance
 
+      - name: 9.5. Lot 9 Security Regression & Prod Bundle Guard (R1)
+        run: pnpm run test:lot9-security
+
       - name: 10. Authentication, RBAC & Security Tests (R1)
         run: pnpm run test:security
 
@@ -133,75 +163,60 @@ jobs:
       - name: Domain — KYC Complete Module Tests
         run: pnpm run test:kyc
 
-      - name: Domain — Commercial Ecosystem Tests
-        run: pnpm run test:commercial
+      - name: Domain — Commercial Ecosystem & Cycle Tests
+        run: |
+          pnpm run test:commercial
+          pnpm run test:commercial-cycle
 
-      - name: Domain — Logistics & Fleet Tests
-        run: pnpm run test:logistics
+      - name: Domain — Catalog, Stock & Billing Documents Tests
+        run: |
+          pnpm run test:catalog
+          pnpm run test:stock
+          pnpm run test:billing-documents
+
+      - name: Domain — Logistics, Fleet & Advanced Logistics Tests
+        run: |
+          pnpm run test:logistics
+          pnpm run test:logistics-advanced
 
       - name: Domain — Accounting & Financial Engine Tests
-        run: pnpm run test:accounting
+        run: |
+          pnpm run test:accounting
+          pnpm run test:financial-engine
 
-      - name: Domain — AI, OCR & Room Live Tests
-        run: pnpm run test:ai
+      - name: Domain — AI, Copilot, Voice, OCR & Room Live Tests
+        run: |
+          pnpm run test:ai
+          pnpm run test:copilot
+          pnpm run test:voice
+          pnpm run test:ocr
+          pnpm run test:room-live
 
       - name: Domain — Notifications, Messaging & File Quarantine Tests
         run: pnpm run test:notifications
 
-      - name: Domain — Admin Advanced & Isolated Sandbox Tests
-        run: pnpm run test:admin
+      - name: Domain — Admin Advanced, Security Audit, Support & Search Tests
+        run: |
+          pnpm run test:admin
+          pnpm run test:admin-security
+          pnpm run test:support
+          pnpm run test:search-analytics
 
-      - name: Domain — Multilingual & RTL Coverage Tests
-        run: pnpm run test:i18n
+      - name: Domain — Multilingual, Translation & RTL Coverage Tests
+        run: |
+          pnpm run test:i18n
+          pnpm run test:translation
 
       - name: Domain — Performance & Latency Benchmarks
         run: pnpm run test:performance
 
   # --------------------------------------------------------------------------
-  # 3. COMPILATION FRONTEND & BACKEND DE PRODUCTION
-  # --------------------------------------------------------------------------
-  build-artifacts:
-    name: Production Frontend & Backend Build
-    runs-on: ubuntu-latest
-    needs: [test-matrix]
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9
-          run_install: false
-
-      - name: Setup Node.js 20 with pnpm Cache
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: 'pnpm'
-
-      - name: Install Dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Generate Prisma Client & Build Production Bundles
-        run: |
-          pnpm exec prisma generate
-          pnpm run build
-          pnpm run build:backend
-
-      - name: Verify Bundle Size & Output
-        run: |
-          test -d dist
-          test -f dist/server.cjs
-          ls -lh dist
-
-  # --------------------------------------------------------------------------
-  # 4. VALIDATION COMPOSE & CONSTRUCTION DES CONTENEURS DOCKER
+  # 3. VALIDATION COMPOSE & CONSTRUCTION DES CONTENEURS DOCKER
   # --------------------------------------------------------------------------
   docker-build:
     name: Docker Compose Config & Images Build
     runs-on: ubuntu-latest
-    needs: [build-artifacts]
+    needs: [test-matrix]
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -211,7 +226,7 @@ jobs:
           POSTGRES_PASSWORD: ci-placeholder-postgres-password-0001
           REDIS_PASSWORD: ci-placeholder-redis-password-0001
           JWT_SECRET: ci-placeholder-jwt-secret-min-32-chars-0001
-          ATTACHMENT_SECRET: ci-placeholder-attachment-secret-min-32-0001
+          ATTACHMENT_SECRET: ci-placeholder-attachment-secret-min-32-chars-0001
           DOCUMENT_DOWNLOAD_SECRET: ci-placeholder-doc-download-secret-32-0001
           METRICS_SCRAPE_TOKEN: ci-placeholder-metrics-scrape-token-32-0001
           KYC_SIGNING_SECRET: ci-placeholder-kyc-signing-secret-32-0001

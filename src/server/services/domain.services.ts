@@ -709,7 +709,7 @@ export class TradeLinkDomainServices {
 
     let phoneOtpCode: string | undefined;
     if (params.phone) {
-      const normalizedPhone = params.phone.replace(/[\s\-\(\)]/g, '');
+      const normalizedPhone = params.phone.replace(/[\s\-()]/g, '');
       phoneOtpCode = String(crypto.randomInt(100000, 1000000));
       this.phoneOtpChallenges.set(normalizedPhone, {
         phone: normalizedPhone,
@@ -845,7 +845,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }) {
-    const normalizedPhone = params.phone.replace(/[\s\-\(\)]/g, '');
+    const normalizedPhone = params.phone.replace(/[\s\-()]/g, '');
     const challenge = this.phoneOtpChallenges.get(normalizedPhone);
     if (!challenge || challenge.consumed) {
       throw new AppError(400, 'PHONE_OTP_NOT_FOUND', 'Aucun code SMS OTP actif pour ce numéro de téléphone.');
@@ -876,7 +876,7 @@ export class TradeLinkDomainServices {
     const nowIso = new Date().toISOString();
     let updatedUserId: string | null = null;
     for (const acc of this.accountsByEmail.values()) {
-      if (acc.phone && acc.phone.replace(/[\s\-\(\)]/g, '') === normalizedPhone) {
+      if (acc.phone && acc.phone.replace(/[\s\-()]/g, '') === normalizedPhone) {
         acc.phoneVerified = true;
         acc.phoneVerifiedAt = nowIso;
         updatedUserId = acc.userId;
@@ -3204,7 +3204,7 @@ export class TradeLinkDomainServices {
     }
     return this.repo.executeTransaction((tx) => {
       const code = params.countryCode.toUpperCase();
-      let jur = (tx.kycJurisdictions ?? []).find((j) => j.countryCode.toUpperCase() === code);
+      const jur = (tx.kycJurisdictions ?? []).find((j) => j.countryCode.toUpperCase() === code);
       if (!jur) {
         throw new AppError(404, 'KYC_JURISDICTION_NOT_FOUND', `Juridiction ${code} introuvable.`);
       }

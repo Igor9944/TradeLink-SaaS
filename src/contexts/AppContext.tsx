@@ -168,6 +168,8 @@ export const GUEST_UNAUTHENTICATED_USER: UserProfile = {
   kycDaysRemaining: 7,
   jurisdiction: 'INTL',
   avatarInitials: 'VT',
+  locale: 'fr',
+  themePreference: 'light',
 };
 
 export type UXPreviewState = 'normal' | 'loading' | 'empty' | 'error';
@@ -214,6 +216,8 @@ export const DEMO_USERS: Partial<Record<DemoUserKey, UserProfile>> = import.meta
     kycDaysRemaining: 7,
     jurisdiction: 'FR / MA / AE',
     avatarInitials: 'KM',
+    locale: 'fr',
+    themePreference: 'light',
   },
   ADMIN_2: {
     id: 'usr-admin-02',
@@ -231,6 +235,8 @@ export const DEMO_USERS: Partial<Record<DemoUserKey, UserProfile>> = import.meta
     kycDaysRemaining: 7,
     jurisdiction: 'FR / EU',
     avatarInitials: 'SL',
+    locale: 'fr',
+    themePreference: 'light',
   },
   CLIENT: {
     id: 'usr-client-01',
@@ -258,6 +264,8 @@ export const DEMO_USERS: Partial<Record<DemoUserKey, UserProfile>> = import.meta
     jurisdiction: 'MA',
     avatarInitials: 'YB',
     delegatedRoomIds: ['room-02'],
+    locale: 'fr',
+    themePreference: 'light',
   },
   FOURNISSEUR: {
     id: 'usr-supp-01',
@@ -281,6 +289,8 @@ export const DEMO_USERS: Partial<Record<DemoUserKey, UserProfile>> = import.meta
     kycDaysRemaining: 7,
     jurisdiction: 'EU',
     avatarInitials: 'MV',
+    locale: 'fr',
+    themePreference: 'light',
   },
   TRANSPORTEUR: {
     id: 'usr-trans-01',
@@ -304,6 +314,8 @@ export const DEMO_USERS: Partial<Record<DemoUserKey, UserProfile>> = import.meta
     kycDaysRemaining: 7,
     jurisdiction: 'INTL',
     avatarInitials: 'NE',
+    locale: 'fr',
+    themePreference: 'light',
   },
   COMPTABLE: {
     id: 'usr-compta-01',
@@ -328,6 +340,8 @@ export const DEMO_USERS: Partial<Record<DemoUserKey, UserProfile>> = import.meta
     kycDaysRemaining: 7,
     jurisdiction: 'FR / OHADA / IFRS',
     avatarInitials: 'CD',
+    locale: 'fr',
+    themePreference: 'light',
   },
   SUPPORT: {
     id: 'usr-supp-agent-01',
@@ -345,6 +359,8 @@ export const DEMO_USERS: Partial<Record<DemoUserKey, UserProfile>> = import.meta
     kycDaysRemaining: 7,
     jurisdiction: 'GLOBAL',
     avatarInitials: 'AK',
+    locale: 'fr',
+    themePreference: 'light',
   },
 };
 
