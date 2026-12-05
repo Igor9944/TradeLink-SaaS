@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import path from 'path';
+import type { RequestHandler } from 'express';
 import type { Server } from 'http';
 import { createApp } from './app';
 import { validateProductionSecurityEnv } from '../services/securityCrypto';
@@ -54,12 +55,32 @@ async function bootstrap(): Promise<void> {
       : undefined
   );
 
-  const app = createApp({ repositoryStore });
+  let frontendMiddleware: RequestHandler | undefined;
+  let serveStaticDist = false;
+
+  if (process.env.NODE_ENV !== 'production') {
+    try {
+      const vitePkg = 'vite';
+      const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
+      const vite = await createViteServer({
+        server: { middlewareMode: true, hmr: false, allowedHosts: true },
+        appType: 'spa',
+      });
+      frontendMiddleware = vite.middlewares;
+    } catch (err) {
+      console.warn('[TradeLink] Vite middleware indisponible, bascule sur dist/ statique:', err);
+      serveStaticDist = true;
+    }
+  } else {
+    serveStaticDist = true;
+  }
+
+  const app = createApp({ repositoryStore, frontendMiddleware, serveStaticDist });
 
   activeServer = app.listen(PORT, HOST, () => {
     console.log(`============================================================================`);
-    console.log(`🚀 TRADELINK V6.1 Backend Express Server démarré avec succès !`);
-    console.log(`📡 URL API : http://${HOST}:${PORT}`);
+    console.log(`🚀 TRADELINK V6.1 Full-Stack Server démarré avec succès !`);
+    console.log(`📡 URL App & API : http://${HOST}:${PORT}`);
     console.log(`🗄️  PostgreSQL Mode : ${dbMode} | Redis External : ${redisConnected ? 'UP (ioredis)' : 'SANDBOX_CLUSTER'}`);
     console.log(`🏥 Healthcheck : http://${HOST}:${PORT}/api/v1/health`);
     console.log(`📊 Prometheus Metrics : http://${HOST}:${PORT}/metrics`);

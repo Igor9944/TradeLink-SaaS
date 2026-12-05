@@ -5,6 +5,8 @@
 // ============================================================================
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express, { Request, Response, NextFunction, Application } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -35,6 +37,8 @@ import { GeminiAiService } from '../services/geminiAiService';
 export interface AppOptions {
   repositoryStore?: TradeLinkRepositoryStore;
   allowedOrigins?: string[];
+  frontendMiddleware?: express.RequestHandler;
+  serveStaticDist?: boolean;
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -110,6 +114,15 @@ export function createApp(options: AppOptions = {}): Application {
     })
   );
 
+  if (options.frontendMiddleware || options.serveStaticDist) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (!req.path.startsWith('/api') && !req.path.startsWith('/health') && !req.path.startsWith('/metrics')) {
+        res.removeHeader('X-Frame-Options');
+      }
+      next();
+    });
+  }
+
   // Redirection / Obligation HTTPS en production
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (isProd && req.headers['x-forwarded-proto'] === 'http') {
@@ -147,6 +160,10 @@ export function createApp(options: AppOptions = {}): Application {
   const windowDurationMs = 60 * 1000;
 
   app.use((req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api') && !req.path.startsWith('/health') && !req.path.startsWith('/metrics')) {
+      next();
+      return;
+    }
     const clientIp = req.ip || req.socket.remoteAddress || '127.0.0.1';
     const isAuthRoute = req.path.startsWith('/api/v1/auth');
     const isAiRoute = req.path.startsWith('/api/v1/ai') || req.path.startsWith('/api/v1/copilot');
@@ -651,7 +668,35 @@ export function createApp(options: AppOptions = {}): Application {
     }
   });
 
-  // 6. Gestionnaire 404 global
+  // 6. Frontend SPA (Vite middleware en dev ou build statique dist/)
+  if (options.frontendMiddleware || options.serveStaticDist) {
+    app.use('/api', (_req: Request, res: Response) => {
+      res.status(404).json({
+        success: false,
+        error: {
+          code: 'ROUTE_NOT_FOUND',
+          message: 'Endpoint introuvable sur le serveur TRADELINK V6.0.',
+        },
+      });
+    });
+
+    if (options.frontendMiddleware) {
+      app.use(options.frontendMiddleware);
+    } else if (options.serveStaticDist) {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      const indexHtmlPath = path.join(distDir, 'index.html');
+      app.use(express.static(distDir, { index: false }));
+      app.use((req: Request, res: Response, next: NextFunction) => {
+        if ((req.method === 'GET' || req.method === 'HEAD') && fs.existsSync(indexHtmlPath)) {
+          res.sendFile(indexHtmlPath);
+          return;
+        }
+        next();
+      });
+    }
+  }
+
+  // 7. Gestionnaire 404 global
   app.use((_req: Request, res: Response) => {
     res.status(404).json({
       success: false,

@@ -5,16 +5,18 @@
   "description": "TRADELINK V6.0 — Plateforme SaaS B2B de commerce, import-export, gestion, logistique, comptabilité et collaboration",
   "type": "module",
   "scripts": {
-    "dev": "vite --port 5173",
+    "dev": "tsx src/server/server.ts",
+    "dev:frontend": "vite --host 0.0.0.0 --port 3000",
     "dev:backend": "tsx src/server/server.ts",
     "build": "vite build",
-    "build:backend": "node -e \"require('esbuild').buildSync({ entryPoints: ['src/server/server.ts'], bundle: true, platform: 'node', target: 'node20', external: ['@node-rs/argon2', '@electric-sql/pglite', '@electric-sql/pglite/contrib/pgcrypto', '@prisma/client'], outfile: 'dist/server.cjs' })\"",
+    "build:backend": "node -e \"require('esbuild').buildSync({ entryPoints: ['src/server/server.ts'], bundle: true, platform: 'node', target: 'node20', external: ['@node-rs/argon2', '@electric-sql/pglite', '@electric-sql/pglite/contrib/pgcrypto', '@prisma/client', 'vite'], outfile: 'dist/server.cjs' })\"",
+    "start": "node dist/server.cjs",
     "start:backend": "node dist/server.cjs",
-    "preview": "vite preview --port 5173",
+    "preview": "vite preview --host 0.0.0.0 --port 3000",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
     "check:i18n": "node scripts/check-i18n.cjs",
-    "audit": "pnpm audit --prod --audit-level=high",
+    "audit": "npm audit --omit=dev --audit-level=high",
     "test:lot1-audit": "node scripts/run-test.cjs src/server/tests/lot1.security.final.audit.test.ts",
     "test:lot2-persistence": "node scripts/run-test.cjs src/server/tests/lot2.postgres.redis.persistence.test.ts",
     "test:multi-tenant-persistence": "node scripts/run-test.cjs src/server/tests/persistence.multi-tenant.test.ts",
@@ -61,7 +63,7 @@
     "test:search-analytics": "node scripts/run-test.cjs src/server/tests/search.analytics.test.ts",
     "test:global-validation": "node scripts/run-test.cjs src/server/tests/global.integration.validation.test.ts",
     "test:load": "k6 run scripts/load-test.k6.js",
-    "test:all": "pnpm run test:express && pnpm run test:lot1-audit && pnpm run test:lot2-persistence && pnpm run test:multi-tenant-persistence && pnpm run test:lot3-actors && pnpm run test:lot4-commercial && pnpm run test:lot5-roomlive && pnpm run test:lot6-ai-gemini && pnpm run test:lot7-translation && pnpm run test:lot8-performance && pnpm run test:lot9-security && pnpm run test:lot12-multitenant && pnpm run test:backend && pnpm run test:security && pnpm run test:kyc && pnpm run test:commercial && pnpm run test:logistics && pnpm run test:logistics-advanced && pnpm run test:accounting && pnpm run test:financial-engine && pnpm run test:ai && pnpm run test:copilot && pnpm run test:voice && pnpm run test:ocr && pnpm run test:admin && pnpm run test:admin-security && pnpm run test:support && pnpm run test:search-analytics && pnpm run test:i18n && pnpm run test:translation && pnpm run test:room-live && pnpm run test:notifications && pnpm run test:catalog && pnpm run test:stock && pnpm run test:commercial-cycle && pnpm run test:billing-documents && pnpm run test:auth-lifecycle && pnpm run test:e2e && pnpm run test:security-audit && pnpm run test:performance && pnpm run test:harmonisation && pnpm run test:global-validation"
+    "test:all": "npm run test:express && npm run test:lot1-audit && npm run test:lot2-persistence && npm run test:multi-tenant-persistence && npm run test:lot3-actors && npm run test:lot4-commercial && npm run test:lot5-roomlive && npm run test:lot6-ai-gemini && npm run test:lot7-translation && npm run test:lot8-performance && npm run test:lot9-security && npm run test:lot12-multitenant && npm run test:backend && npm run test:security && npm run test:kyc && npm run test:commercial && npm run test:logistics && npm run test:logistics-advanced && npm run test:accounting && npm run test:financial-engine && npm run test:ai && npm run test:copilot && npm run test:voice && npm run test:ocr && npm run test:admin && npm run test:admin-security && npm run test:support && npm run test:search-analytics && npm run test:i18n && npm run test:translation && npm run test:room-live && npm run test:notifications && npm run test:catalog && npm run test:stock && npm run test:commercial-cycle && npm run test:billing-documents && npm run test:auth-lifecycle && npm run test:e2e && npm run test:security-audit && npm run test:performance && npm run test:harmonisation && npm run test:global-validation"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1184.0",
