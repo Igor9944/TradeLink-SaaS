@@ -63,6 +63,10 @@ export const AccountingWorkspacePage: React.FC<{
     | 'etats-financiers'
     | 'calcul'
     | 'assistant-ia'
+    | 'messagerie'
+    | 'entreprise'
+    | 'notifications'
+    | 'support'
     | 'parametres';
 }> = ({ section }) => {
   const {
@@ -342,6 +346,10 @@ export const AccountingWorkspacePage: React.FC<{
             { to: '/comptable/grand-livre', label: 'Grand Livre' },
             { to: '/comptable/etats-financiers', label: 'Bilan & P&L' },
             { to: '/comptable/ia', label: '5. Assistant IA' },
+            { to: '/comptable/messagerie', label: '💬 Messagerie' },
+            { to: '/comptable/entreprise', label: '👤 Mon Profil' },
+            { to: '/comptable/notifications', label: '🔔 Notifications' },
+            { to: '/comptable/support', label: '🎫 Support' },
             { to: '/comptable/parametres', label: '6. Paramètres' },
           ].map((item) => (
             <Link
@@ -1500,6 +1508,84 @@ export const AccountingWorkspacePage: React.FC<{
         document={activeDocumentPreview}
         onClose={() => setActiveDocumentPreview(null)}
       />
+
+      {/* =============================================================== */}
+      {/* MESSAGERIE COMPTABLE — LOT 10                                     */}
+      {/* =============================================================== */}
+      {section === 'messagerie' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Messagerie Comptable</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Échanges autorisés dans le périmètre comptable (lecture seule sur données source).
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 text-center space-y-3">
+            <div className="text-4xl">💬</div>
+            <p className="text-slate-600 dark:text-slate-300 text-sm">
+              Service messagerie : <code>/api/v1/messaging/conversations</code>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* ENTREPRISE COMPTABLE — LOT 7                                      */}
+      {/* =============================================================== */}
+      {section === 'entreprise' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Mon Profil Comptable</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Informations de votre compte — accès lecture seule sur les données comptables.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 rounded-xl bg-teal-100 dark:bg-teal-900/50 flex items-center justify-center text-2xl">📊</div>
+              <div>
+                <p className="font-bold text-slate-900 dark:text-white">{currentUser.companyName || 'Cabinet Comptable'}</p>
+                <p className="text-xs text-slate-400">Comptable TradeLink — Stage 3 (lecture seule)</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* NOTIFICATIONS COMPTABLE — LOT 10                                  */}
+      {/* =============================================================== */}
+      {section === 'notifications' && (
+        <div className="space-y-4">
+          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Notifications</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Alertes financières et comptables — vue complète via l'icône 🔔.
+          </p>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* SUPPORT COMPTABLE — LOT 9                                         */}
+      {/* =============================================================== */}
+      {section === 'support' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Centre d'assistance</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Tickets de support pour questions comptables et techniques.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 text-center space-y-3">
+            <div className="text-4xl">🎫</div>
+            <button
+              className="px-4 py-2 rounded-xl bg-[#E85D22] text-white text-sm font-semibold hover:bg-[#c94e1a] transition-colors"
+              onClick={() => notifyToast('Création de ticket : disponible via /api/v1/support/tickets', 'info')}
+            >
+              Nouveau ticket
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

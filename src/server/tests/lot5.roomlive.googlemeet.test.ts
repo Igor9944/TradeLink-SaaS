@@ -34,6 +34,10 @@ export function createLot5TestInitialDatabase(): DatabaseStateSnapshot {
 }
 
 export async function runLot5RoomLiveGoogleMeetTestSuite() {
+  // Fixture de test : active la simulation dev explicite de Google Meet
+  // (identifiants OAuth2 réels non disponibles en environnement de test isolé)
+  process.env.GOOGLE_MEET_SIMULATE_IN_DEV = 'true';
+
   console.log('\n================================================================');
   console.log('🎥 TRADELINK V6.1 — SUITE OFFICIELLE LOT 5 : ROOM LIVE & GOOGLE MEET');
   console.log('Gouvernance des 7 Acteurs, API Google Meet v2 & Calendar v3, Fallback SFU');

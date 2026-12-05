@@ -1,5 +1,5 @@
-// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
-import React, { createContext, useContext, useState, useEffect } from 'react';
+﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import Decimal from 'decimal.js';
 import {
   AuditLogRecord,
@@ -35,6 +35,7 @@ import {
   NotificationCategory,
   NotificationPriority,
   NotificationChannel,
+  NotificationRecord,
   NotificationPreferencesRecord,
   ConversationRecord,
   ConversationMessageRecord,
@@ -71,7 +72,9 @@ import {
   CommercialEngine,
   GenericPaymentSession,
 } from '../services/commercialEngine';
-import { INITIAL_CATALOG_CATEGORIES } from '../services/catalogEngine';
+import { catalogApi, CatalogApiError, requestData, stockApi } from '../services/catalogApi';
+import { clientWorkspaceApi } from '../services/clientWorkspaceApi';
+import { logisticsApi } from '../services/logisticsApi';
 import i18n from '../i18n/config';
 import { translations } from '../i18n/translations';
 import {
@@ -79,9 +82,6 @@ import {
   validateDualAdminApproval,
 } from '../services/backendServices';
 import {
-  checkMandatoryKycCompletion,
-  encryptAndStoreKycDocument,
-  executeKycCronBatch,
   KycCronExecutionReport,
 } from '../services/kycEngine';
 import {
@@ -127,12 +127,7 @@ import {
   RoomLiveAiSummary,
 } from '../types';
 import {
-  defaultB2BMessagingEngine,
-  SecureAttachmentManager,
-} from '../services/messagingEngine';
-import {
   analyzeFileInIsolatedSandbox,
-  buildAuditChainFromLogs,
   EnvelopeCipherResult,
   exportDatasetToFormat,
   ImportExportFormat,
@@ -141,7 +136,6 @@ import {
   SandboxAnalysisReport,
   simulateEnvelopeEncryption,
   validateDualAdminOperation,
-  verifyAuditLogChainIntegrity,
   verifyBackupCryptographicIntegrity,
 } from '../services/adminAdvancedEngine';
 import {
@@ -151,6 +145,8 @@ import {
 } from '../services/securityCrypto';
 
 export const IS_PROD_BUILD = import.meta.env.PROD;
+
+const localDemoFixtures = <T,>(fixtures: T[]): T[] => (IS_PROD_BUILD ? [] : fixtures);
 
 export const GUEST_UNAUTHENTICATED_USER: UserProfile = {
   id: 'guest-unauthenticated',
@@ -188,364 +184,11 @@ export interface NotificationItem {
   createdAt?: string;
 }
 
-export type DemoUserKey =
-  | 'ADMIN_1'
-  | 'ADMIN_2'
-  | 'CLIENT'
-  | 'FOURNISSEUR'
-  | 'TRANSPORTEUR'
-  | 'COMPTABLE'
-  | 'SUPPORT';
-
-export const DEMO_USERS: Partial<Record<DemoUserKey, UserProfile>> = import.meta.env.PROD
-  ? {}
-  : {
-  ADMIN_1: {
-    id: 'usr-admin-01',
-    email: 'direction.sec@tradelink-saas.com',
-    phone: '+33 1 88 40 10 01',
-    firstName: 'Karim',
-    lastName: 'Mansouri',
-    companyName: 'TRADELINK GLOBAL HQ',
-    role: 'ADMIN',
-    permissions: ['*'],
-    mfaEnabled: true,
-    mfaVerified: true,
-    activeSessionId: 'sess-redis-9941a',
-    kycStatus: 'VALIDATED',
-    kycDaysRemaining: 7,
-    jurisdiction: 'FR / MA / AE',
-    avatarInitials: 'KM',
-    locale: 'fr',
-    themePreference: 'light',
-  },
-  ADMIN_2: {
-    id: 'usr-admin-02',
-    email: 'ciso.approver@tradelink-saas.com',
-    phone: '+33 1 88 40 10 02',
-    firstName: 'Sophie',
-    lastName: 'Laurent (Admin #2 CISO)',
-    companyName: 'TRADELINK SECURITY OPS',
-    role: 'ADMIN',
-    permissions: ['*'],
-    mfaEnabled: true,
-    mfaVerified: true,
-    activeSessionId: 'sess-redis-8820b',
-    kycStatus: 'VALIDATED',
-    kycDaysRemaining: 7,
-    jurisdiction: 'FR / EU',
-    avatarInitials: 'SL',
-    locale: 'fr',
-    themePreference: 'light',
-  },
-  CLIENT: {
-    id: 'usr-client-01',
-    email: 'achats@atlas-import-retail.ma',
-    phone: '+212 5 22 90 14 55',
-    firstName: 'Youssef',
-    lastName: 'Berrada',
-    companyName: 'Atlas Import & Distribution S.A.',
-    role: 'CLIENT',
-    permissions: [
-      'catalog:read',
-      'orders:read:own',
-      'orders:create',
-      'quotes:read:own',
-      'quotes:create',
-      'invoices:read:own',
-      'payments:create:own',
-      'room:join:invited',
-    ],
-    mfaEnabled: false,
-    mfaVerified: true,
-    activeSessionId: 'sess-redis-4412c',
-    kycStatus: 'SUBMITTED_IN_TIME_PENDING_REVIEW',
-    kycDaysRemaining: 3,
-    jurisdiction: 'MA',
-    avatarInitials: 'YB',
-    delegatedRoomIds: ['room-02'],
-    locale: 'fr',
-    themePreference: 'light',
-  },
-  FOURNISSEUR: {
-    id: 'usr-supp-01',
-    email: 'export@eurotech-industrial.de',
-    phone: '+49 40 8821 900',
-    firstName: 'Marc',
-    lastName: 'Vandenberg',
-    companyName: 'EuroTech Industrial & ColdChain GmbH',
-    role: 'FOURNISSEUR',
-    permissions: [
-      'products:crud:own',
-      'stocks:manage:own',
-      'orders:process:assigned',
-      'quotes:respond:assigned',
-      'room:create',
-    ],
-    mfaEnabled: true,
-    mfaVerified: true,
-    activeSessionId: 'sess-redis-5519s',
-    kycStatus: 'VALIDATED',
-    kycDaysRemaining: 7,
-    jurisdiction: 'EU',
-    avatarInitials: 'MV',
-    locale: 'fr',
-    themePreference: 'light',
-  },
-  TRANSPORTEUR: {
-    id: 'usr-trans-01',
-    email: 'dispatch@medfreight-logistics.com',
-    phone: '+34 956 77 12 00',
-    firstName: 'Nadia',
-    lastName: 'El Amrani',
-    companyName: 'MedFreight Multimodal Carriers',
-    role: 'TRANSPORTEUR',
-    permissions: [
-      'missions:read:assigned',
-      'missions:update:status',
-      'shipments:pod:upload',
-      'incidents:report',
-      'room:create',
-    ],
-    mfaEnabled: false,
-    mfaVerified: true,
-    activeSessionId: 'sess-redis-6630t',
-    kycStatus: 'VALIDATED',
-    kycDaysRemaining: 7,
-    jurisdiction: 'INTL',
-    avatarInitials: 'NE',
-    locale: 'fr',
-    themePreference: 'light',
-  },
-  COMPTABLE: {
-    id: 'usr-compta-01',
-    email: 'audit.finance@fiduciaire-b2b.fr',
-    phone: '+33 1 42 68 55 00',
-    firstName: 'Claire',
-    lastName: 'Dubois',
-    companyName: 'Cabinet FinAudit & Expertise',
-    role: 'COMPTABLE',
-    permissions: [
-      'compta:read:source_readonly',
-      'compta:journals:read',
-      'compta:ledger:read',
-      'compta:statements:generate',
-      'calc:execute',
-      'room:create',
-    ],
-    mfaEnabled: true,
-    mfaVerified: true,
-    activeSessionId: 'sess-redis-7710f',
-    kycStatus: 'VALIDATED',
-    kycDaysRemaining: 7,
-    jurisdiction: 'FR / OHADA / IFRS',
-    avatarInitials: 'CD',
-    locale: 'fr',
-    themePreference: 'light',
-  },
-  SUPPORT: {
-    id: 'usr-supp-agent-01',
-    email: 'assistance@tradelink-support.io',
-    phone: '+33 1 88 40 19 99',
-    firstName: 'Amine',
-    lastName: 'Khelifi',
-    companyName: 'TradeLink Customer Care Center',
-    role: 'SUPPORT',
-    permissions: ['tickets:read:assigned', 'tickets:reply', 'room:create:support'],
-    mfaEnabled: true,
-    mfaVerified: true,
-    activeSessionId: 'sess-redis-1190h',
-    kycStatus: 'VALIDATED',
-    kycDaysRemaining: 7,
-    jurisdiction: 'GLOBAL',
-    avatarInitials: 'AK',
-    locale: 'fr',
-    themePreference: 'light',
-  },
-};
-
-const INITIAL_PRODUCTS: ProductItem[] = [
-  {
-    id: 'prod-01',
-    sku: 'TL-COLD-400X',
-    supplierId: 'usr-supp-01',
-    supplierName: 'EuroTech Industrial & ColdChain GmbH',
-    category: 'Chaîne du Froid & Pharma',
-    name: {
-      fr: 'Conteneur Isotherme Actif Pharma -25°C à +8°C (IoT)',
-      en: 'Active Pharma Cold-Chain Container -25°C to +8°C (IoT)',
-      ar: 'حاوية تبريد دوائية ذكية نشطة (-25 إلى +8 درجة مئوية)',
-    },
-    description: {
-      fr: 'Palette conteneurisée certifiée GDP avec télémétrie GPS/Température temps réel, autonomie 120h pour fret aérien et maritime.',
-      en: 'GDP-certified pallet container with real-time GPS/Temperature telemetry, 120h autonomy for air and sea freight.',
-      ar: 'حاوية معتمدة لشحن الأدوية مع تتبع مباشر للحرارة والموقع الجغرافي لمدة 120 ساعة.',
-    },
-    unitPrice: '4850.00',
-    currency: 'EUR',
-    taxRate: '20.00',
-    unit: 'UNITÉ',
-    stockAvailable: 42,
-    stockReserved: 6,
-    minStockAlert: 10,
-    icon3d: 'cold-chain',
-    originCountry: 'Allemagne (DE)',
-    incoterm: 'CIP Casablanca / Roissy',
-    leadTimeDays: 4,
-    isPublished: true,
-  },
-  {
-    id: 'prod-02',
-    sku: 'TL-AGV-900R',
-    supplierId: 'usr-supp-01',
-    supplierName: 'EuroTech Industrial & ColdChain GmbH',
-    category: 'Robotique & Automatisation Entrepôt',
-    name: {
-      fr: 'Robot Autonome AGV de Manutention Palette 1.5T',
-      en: 'Autonomous Warehouse AGV Pallet Robot 1.5T',
-      ar: 'روبوت مستودعات ذاتي القيادة لنقل الطبليات 1.5 طن',
-    },
-    description: {
-      fr: 'Navigation LiDAR 360°, intégration native WMS TradeLink, recharge rapide induction 45 min, sécurité ISO 3691-4.',
-      en: '360° LiDAR navigation, native TradeLink WMS integration, 45-min fast inductive charging, ISO 3691-4 safety.',
-      ar: 'ملاحة ليدار 360 درجة، تكامل مباشر مع نظام المستودعات وشحن سريع خلال 45 دقيقة.',
-    },
-    unitPrice: '14200.00',
-    currency: 'EUR',
-    taxRate: '20.00',
-    unit: 'UNITÉ',
-    stockAvailable: 14,
-    stockReserved: 2,
-    minStockAlert: 5,
-    icon3d: 'warehouse-robot',
-    originCountry: 'Allemagne (DE)',
-    incoterm: 'DAP Entrepôt Client',
-    leadTimeDays: 10,
-    isPublished: true,
-  },
-  {
-    id: 'prod-03',
-    sku: 'TL-CONT-40HC',
-    supplierId: 'usr-supp-01',
-    supplierName: 'EuroTech Industrial & ColdChain GmbH',
-    category: 'Conteneurs & Équipements Maritimes',
-    name: {
-      fr: 'Conteneur Maritime 40 Pieds High Cube Certifié CSC',
-      en: '40ft High Cube ISO Shipping Container (CSC Certified)',
-      ar: 'حاوية شحن بحري 40 قدم عالية السعة معتمدة دولياً',
-    },
-    description: {
-      fr: 'Acier Corten anticorrosion, plancher bambou marin haute densité, scellé électronique RFID TradeLink inclus.',
-      en: 'Anti-corrosion Corten steel, high-density marine bamboo floor, TradeLink RFID electronic seal included.',
-      ar: 'فولاذ مقاوم للصدأ مع قفل إلكتروني ذكي لتتبع الشحنات عبر الموانئ.',
-    },
-    unitPrice: '3690.00',
-    currency: 'EUR',
-    taxRate: '20.00',
-    unit: 'CONTENEUR',
-    stockAvailable: 85,
-    stockReserved: 12,
-    minStockAlert: 15,
-    icon3d: 'container',
-    originCountry: 'Pays-Bas (NL)',
-    incoterm: 'FOB Rotterdam / Tanger Med',
-    leadTimeDays: 5,
-    isPublished: true,
-  },
-  {
-    id: 'prod-04',
-    sku: 'TL-CONV-MOD8',
-    supplierId: 'usr-supp-01',
-    supplierName: 'EuroTech Industrial & ColdChain GmbH',
-    category: 'Infrastructure & Tri Logistique',
-    name: {
-      fr: 'Ligne de Convoyage Modulaire à Rouleaux Motorisés (8m)',
-      en: 'Modular Motorized Roller Conveyor Line (8m)',
-      ar: 'خط حزام ناقل أوتوماتيكي للمستودعات بطول 8 أمتار',
-    },
-    description: {
-      fr: 'Module de tri haute cadence 2 400 colis/heure avec lecteur code-barres et pesée dynamique intégrée.',
-      en: 'High-speed sorting module (2,400 parcels/hour) with integrated barcode scanner and dynamic weight check.',
-      ar: 'وحدة فرز عالية السرعة 2400 طرد/ساعة مع ماسح ضوئي وميزان رقمي مدمج.',
-    },
-    unitPrice: '6400.00',
-    currency: 'EUR',
-    taxRate: '20.00',
-    unit: 'LOT 8M',
-    stockAvailable: 7,
-    stockReserved: 3,
-    minStockAlert: 8,
-    icon3d: 'conveyor',
-    originCountry: 'France (FR)',
-    incoterm: 'EXW Lyon',
-    leadTimeDays: 7,
-    isPublished: true,
-  },
-  {
-    id: 'prod-05',
-    sku: 'TL-SCAN-PRO5G',
-    supplierId: 'usr-supp-01',
-    supplierName: 'EuroTech Industrial & ColdChain GmbH',
-    category: 'Terminaux & Traçabilité',
-    name: {
-      fr: 'Pack 10 Terminaux Lasers Durcis 5G / Wi-Fi 6E + OCR',
-      en: 'Pack of 10 Rugged 5G / Wi-Fi 6E Barcode & OCR Terminals',
-      ar: 'حزمة 10 أجهزة مسح ضوئي صناعية الجيل الخامس مع قارئ OCR',
-    },
-    description: {
-      fr: 'Lecture longue portée 15m, reconnaissance OCR instantanée des lettres de voiture CMR et étiquettes GS1-128.',
-      en: '15m long-range scanning, instant OCR recognition for CMR waybills and GS1-128 shipping labels.',
-      ar: 'قراءة عن بعد 15 متراً مع استخراج فوري لبيانات بوليصة الشحن والملصقات.',
-    },
-    unitPrice: '5250.00',
-    currency: 'EUR',
-    taxRate: '20.00',
-    unit: 'PACK x10',
-    stockAvailable: 31,
-    stockReserved: 4,
-    minStockAlert: 6,
-    icon3d: 'scanner',
-    originCountry: 'France (FR)',
-    incoterm: 'DDP Client',
-    leadTimeDays: 3,
-    isPublished: true,
-  },
-  {
-    id: 'prod-06',
-    sku: 'TL-FORK-LI35',
-    supplierId: 'usr-supp-01',
-    supplierName: 'EuroTech Industrial & ColdChain GmbH',
-    category: 'Manutention Lourde',
-    name: {
-      fr: 'Chariot Élévateur Électrique Lithium-Ion 3.5 Tonnes',
-      en: '3.5-Ton Lithium-Ion Electric Warehouse Forklift',
-      ar: 'رافعة شوكية كهربائية ببطارية ليثيوم حمولة 3.5 طن',
-    },
-    description: {
-      fr: 'Mât triplex 4.80m, zéro émission pour entrepôt fermé, télémétrie flotte et clés RFID conducteur incluses.',
-      en: '4.80m triplex mast, zero emissions for indoor warehouses, fleet telemetry and driver RFID keys included.',
-      ar: 'صفر انبعاثات للمستودعات المغلقة، ارتفاع 4.8 متر مع مفاتيح أمان ذكية للسائقين.',
-    },
-    unitPrice: '28900.00',
-    currency: 'EUR',
-    taxRate: '20.00',
-    unit: 'UNITÉ',
-    stockAvailable: 9,
-    stockReserved: 1,
-    minStockAlert: 3,
-    icon3d: 'forklift',
-    originCountry: 'Allemagne (DE)',
-    incoterm: 'CIF Casablanca / Marseille',
-    leadTimeDays: 12,
-    isPublished: true,
-  },
-];
-
 const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
   {
     id: 'kyc-dos-01',
     userId: 'usr-client-01',
-    userName: 'Youssef Berrada',
+    userName: 'Demandeur TradeLink',
     companyName: 'Atlas Import & Distribution S.A.',
     actorType: 'CLIENT',
     jurisdiction: 'MA (Maroc)',
@@ -609,8 +252,8 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
     adminComments: [
       {
         id: 'kcom-01',
-        authorEmail: 'direction.sec@tradelink-saas.com',
-        authorName: 'Karim Mansouri (Admin Conformité)',
+        authorEmail: 'support@tradelink.ma',
+        authorName: 'Administrateur TradeLink (Admin Conformité)',
         createdAt: '2026-11-16 15:10',
         comment: 'Les 3 pièces obligatoires Client (CIN, RNE, Patente ICE) ont été soumises à J+2 avant l’échéance J+7. Compte protégé contre toute suspension automatique en attendant la revue finale.',
         visibility: 'SHARED_WITH_APPLICANT',
@@ -636,7 +279,7 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
       {
         id: 'khist-03',
         timestamp: '2026-11-16 14:22',
-        actorName: 'Youssef Berrada',
+        actorName: 'Demandeur TradeLink',
         actorRole: 'CLIENT',
         action: 'ALL_MANDATORY_SUBMITTED_IN_TIME',
         summary: 'Dépôt complet des 3 justificatifs obligatoires chiffrés AES-256-GCM dans les délais (J+2). Protection anti-suspension J+7 activée.',
@@ -646,7 +289,7 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
   {
     id: 'kyc-dos-02',
     userId: 'usr-trans-01',
-    userName: 'Nadia El Amrani',
+    userName: 'Transporteur TradeLink',
     companyName: 'MedFreight Multimodal Carriers',
     actorType: 'TRANSPORTEUR',
     jurisdiction: 'MA / ES (International)',
@@ -677,8 +320,8 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
     adminComments: [
       {
         id: 'kcom-02',
-        authorEmail: 'direction.sec@tradelink-saas.com',
-        authorName: 'Karim Mansouri (Admin Conformité)',
+        authorEmail: 'support@tradelink.ma',
+        authorName: 'Administrateur TradeLink (Admin Conformité)',
         createdAt: '2026-11-18 08:30',
         comment: 'Rappel J+6 envoyé : merci de téléverser la Licence de Transport International (TIR) et l’Attestation d’Assurance CMR avant demain 10h00.',
         visibility: 'SHARED_WITH_APPLICANT',
@@ -720,8 +363,8 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
     adminComments: [
       {
         id: 'kcom-03',
-        authorEmail: 'direction.sec@tradelink-saas.com',
-        authorName: 'Karim Mansouri (Admin Conformité)',
+        authorEmail: 'support@tradelink.ma',
+        authorName: 'Administrateur TradeLink (Admin Conformité)',
         createdAt: '2026-11-15 08:05',
         comment: 'Suspension automatique J+7 appliquée par KYCCronService : aucune pièce obligatoire n’a été déposée dans le délai de 7 jours.',
         visibility: 'SHARED_WITH_APPLICANT',
@@ -741,7 +384,7 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
   {
     id: 'kyc-dos-04',
     userId: 'usr-supp-01',
-    userName: 'Marc Vandenberg',
+    userName: 'Fournisseur TradeLink',
     companyName: 'EuroTech Industrial & ColdChain GmbH',
     actorType: 'FOURNISSEUR',
     jurisdiction: 'DE (Allemagne / UE)',
@@ -752,7 +395,7 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
     daysRemaining: 4,
     submittedAt: '2026-11-03 11:00',
     reviewedAt: '2026-11-04 10:15',
-    reviewedBy: 'Karim Mansouri (Admin Conformité)',
+    reviewedBy: 'Administrateur TradeLink (Admin Conformité)',
     remindersSent: ['J+1'],
     documents: [
       {
@@ -801,8 +444,8 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
     adminComments: [
       {
         id: 'kcom-04',
-        authorEmail: 'direction.sec@tradelink-saas.com',
-        authorName: 'Karim Mansouri (Admin Conformité)',
+        authorEmail: 'support@tradelink.ma',
+        authorName: 'Administrateur TradeLink (Admin Conformité)',
         createdAt: '2026-11-04 10:15',
         comment: 'Dossier Fournisseur Industriel EuroTech GmbH conforme et validé (Handelsregister, EORI/TVA et certification GDP vérifiés).',
         visibility: 'SHARED_WITH_APPLICANT',
@@ -812,7 +455,7 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
       {
         id: 'khist-07',
         timestamp: '2026-11-04 10:15',
-        actorName: 'Karim Mansouri (Admin)',
+        actorName: 'Administrateur TradeLink (Admin)',
         actorRole: 'ADMIN',
         action: 'ADMIN_VALIDATED',
         summary: 'Validation définitive du dossier KYC Fournisseur EuroTech GmbH.',
@@ -821,7 +464,7 @@ const INITIAL_KYC_DOSSIERS: KYCDossier[] = import.meta.env.PROD ? [] : [
   },
 ];
 
-const INITIAL_ORDERS: OrderRecord[] = [
+const INITIAL_ORDERS: OrderRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'ord-2026-8841',
     orderNumber: 'CMD-2026-8841',
@@ -904,72 +547,7 @@ const INITIAL_ORDERS: OrderRecord[] = [
   },
 ];
 
-const INITIAL_STOCK_MOVEMENTS: StockMovementRecord[] = [
-  {
-    id: 'stkm-init-01',
-    movementNumber: 'MOV-2026-001091',
-    productId: 'prod-01',
-    sku: 'TL-COLD-400X',
-    movementType: 'INBOUND_RECEIPT',
-    quantityChange: 50,
-    resultingAvailable: 42,
-    resultingReserved: 6,
-    resultingOrdered: 9,
-    resultingShipped: 3,
-    reason: 'Réception usine Francfort BL-2026-9812',
-    referenceDocument: 'BL-2026-9812',
-    batchNumber: 'LOT-COLD-2026-01',
-    performedByUserId: 'usr-supp-01',
-    performedByUserName: 'EuroTech Industrial & ColdChain GmbH',
-    performedByUserRole: 'FOURNISSEUR',
-    timestamp: '2026-11-14T09:00:00Z',
-    minStockAlertTriggered: false,
-  },
-  {
-    id: 'stkm-init-02',
-    movementNumber: 'MOV-2026-001092',
-    productId: 'prod-01',
-    sku: 'TL-COLD-400X',
-    movementType: 'ORDER_RESERVATION',
-    quantityChange: -6,
-    resultingAvailable: 42,
-    resultingReserved: 6,
-    resultingOrdered: 9,
-    resultingShipped: 3,
-    reason: 'Réservation commande CMD-2026-8842',
-    referenceDocument: 'CMD-2026-8842',
-    orderId: 'ord-2026-8842',
-    orderNumber: 'CMD-2026-8842',
-    performedByUserId: 'usr-client-01',
-    performedByUserName: 'Atlas Import & Distribution S.A.',
-    performedByUserRole: 'CLIENT',
-    timestamp: '2026-11-15T10:30:00Z',
-    minStockAlertTriggered: false,
-  },
-  {
-    id: 'stkm-init-03',
-    movementNumber: 'MOV-2026-001093',
-    productId: 'prod-01',
-    sku: 'TL-COLD-400X',
-    movementType: 'OUTBOUND_SHIPMENT',
-    quantityChange: -3,
-    resultingAvailable: 42,
-    resultingReserved: 6,
-    resultingOrdered: 9,
-    resultingShipped: 3,
-    reason: 'Expédition prise en charge par transporteur MedFreight',
-    referenceDocument: 'CMD-2026-8841',
-    orderId: 'ord-2026-8841',
-    orderNumber: 'CMD-2026-8841',
-    performedByUserId: 'usr-supp-01',
-    performedByUserName: 'EuroTech Industrial & ColdChain GmbH',
-    performedByUserRole: 'FOURNISSEUR',
-    timestamp: '2026-11-16T14:15:00Z',
-    minStockAlertTriggered: false,
-  },
-];
-
-const INITIAL_STOCK_RESERVATIONS: StockReservationRecord[] = [
+const INITIAL_STOCK_RESERVATIONS: StockReservationRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'res-init-01',
     reservationNumber: 'RES-2026-009101',
@@ -986,7 +564,7 @@ const INITIAL_STOCK_RESERVATIONS: StockReservationRecord[] = [
   },
 ];
 
-const INITIAL_INVENTORY_SESSIONS: PhysicalInventorySession[] = [
+const INITIAL_INVENTORY_SESSIONS: PhysicalInventorySession[] = import.meta.env.PROD ? [] : [
   {
     id: 'inv-sess-init-01',
     sessionNumber: 'INV-2026-1042',
@@ -1019,7 +597,7 @@ const INITIAL_INVENTORY_SESSIONS: PhysicalInventorySession[] = [
   },
 ];
 
-const INITIAL_QUOTES: QuoteRecord[] = [
+const INITIAL_QUOTES: QuoteRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'quo-2026-301',
     quoteNumber: 'DEV-2026-301',
@@ -1047,7 +625,7 @@ const INITIAL_QUOTES: QuoteRecord[] = [
   },
 ];
 
-const INITIAL_INVOICES: InvoiceRecord[] = [
+const INITIAL_INVOICES: InvoiceRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'inv-2026-9901',
     invoiceNumber: 'FAC-2026-9901',
@@ -1087,7 +665,7 @@ const INITIAL_INVOICES: InvoiceRecord[] = [
   },
 ];
 
-const INITIAL_PAYMENTS: PaymentRecord[] = [
+const INITIAL_PAYMENTS: PaymentRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'pay-01',
     paymentReference: 'PAY-STRP-2026-7719A',
@@ -1190,6 +768,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Groupe Frigorifique Industriel Conteneur 40ft',
           en: 'Industrial Refrigeration Unit 40ft Container',
           ar: 'وحدة تبريد صناعية لحاوية 40 قدماً',
+          es: 'Grupo Frigorífico Industrial Contenedor 40ft',
         },
         quantity: 2,
         unit: 'unité',
@@ -1219,6 +798,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Groupe Frigorifique Industriel Conteneur 40ft',
           en: 'Industrial Refrigeration Unit 40ft Container',
           ar: 'وحدة تبريد صناعية لحاوية 40 قدماً',
+          es: 'Grupo Frigorífico Industrial Contenedor 40ft',
         },
         quantity: 2,
         unit: 'unité',
@@ -1231,6 +811,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Sonde de Télémétrie Température Cryogénique IoT',
           en: 'Cryogenic IoT Temperature Telemetry Probe',
           ar: 'مجس قياس الحرارة عن بعد بتقنية إنترنت الأشياء',
+          es: 'Sonda de Telemetría Temperatura Criogénica IoT',
         },
         quantity: 5,
         unit: 'pack',
@@ -1283,6 +864,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Groupe Frigorifique Industriel Conteneur 40ft',
           en: 'Industrial Refrigeration Unit 40ft Container',
           ar: 'وحدة تبريد صناعية لحاوية 40 قدماً',
+          es: 'Grupo Frigorífico Industrial Contenedor 40ft',
         },
         quantity: 2,
         unit: 'unité',
@@ -1296,6 +878,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Sonde de Télémétrie Température Cryogénique IoT',
           en: 'Cryogenic IoT Temperature Telemetry Probe',
           ar: 'مجس قياس الحرارة عن بعد بتقنية إنترنت الأشياء',
+          es: 'Sonda de Telemetría Temperatura Criogénica IoT',
         },
         quantity: 5,
         unit: 'pack',
@@ -1341,6 +924,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Règlement global commande CMD-2026-8841 via Stripe B2B',
           en: 'Global settlement for order CMD-2026-8841 via Stripe B2B',
           ar: 'تسوية أمر الشراء CMD-2026-8841 عبر منصة سترايب',
+          es: 'Liquidación global pedido CMD-2026-8841 vía Stripe B2B',
         },
         quantity: 1,
         unit: 'forfait',
@@ -1371,6 +955,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Groupe Frigorifique Industriel Conteneur 40ft',
           en: 'Industrial Refrigeration Unit 40ft Container',
           ar: 'وحدة تبريد صناعية لحاوية 40 قدماً',
+          es: 'Grupo Frigorífico Industrial Contenedor 40ft',
         },
         quantity: 2,
         unit: 'unité',
@@ -1401,6 +986,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Groupe Frigorifique Industriel Conteneur 40ft (Colis scellé ATP)',
           en: 'Industrial Refrigeration Unit 40ft Container (Sealed ATP)',
           ar: 'وحدة تبريد صناعية مشمعة وفق اتفاقية نقل المواد القابلة للتلف',
+          es: 'Grupo Frigorífico Industrial Contenedor 40ft (Bulto Precintado ATP)',
         },
         quantity: 2,
         unit: 'colis',
@@ -1443,6 +1029,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Électrovannes Industrielles Haute Pression 16 Bar',
           en: 'High Pressure 16 Bar Industrial Solenoid Valves',
           ar: 'صمامات كهرومغناطيسية صناعية ذات ضغط عالي 16 بار',
+          es: 'Electroválvulas Industriales Alta Presión 16 Bar',
         },
         quantity: 10,
         unit: 'pièce',
@@ -1471,6 +1058,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
           fr: 'Système Chiller Inverter 50kW Climatisation Sévère',
           en: 'Inverter Chiller System 50kW Extreme Climate',
           ar: 'نظام مبرد عاكس 50 كيلوواط للمناخ الصحراوي القاسي',
+          es: 'Sistema Chiller Inverter 50kW Climatización Extrema',
         },
         quantity: 1,
         unit: 'unité',
@@ -1493,7 +1081,7 @@ function buildInitialCommercialDocuments(): CommercialDocumentRecord[] {
 
 const INITIAL_COMMERCIAL_DOCUMENTS: CommercialDocumentRecord[] = buildInitialCommercialDocuments();
 
-const INITIAL_DISPUTES: CommercialDisputeRecord[] = [
+const INITIAL_DISPUTES: CommercialDisputeRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'disp-01',
     disputeNumber: 'LIT-2026-8812',
@@ -1509,7 +1097,7 @@ const INITIAL_DISPUTES: CommercialDisputeRecord[] = [
   },
 ];
 
-const INITIAL_RECEIPTS: PaymentReceiptRecord[] = [
+const INITIAL_RECEIPTS: PaymentReceiptRecord[] = import.meta.env.PROD ? [] : [
   {
     receiptNumber: 'REC-2026-771901',
     paymentId: 'pay-01',
@@ -1530,7 +1118,7 @@ const INITIAL_RECEIPTS: PaymentReceiptRecord[] = [
   },
 ];
 
-const INITIAL_ANOMALIES: FinancialAnomalyRecord[] = [
+const INITIAL_ANOMALIES: FinancialAnomalyRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'anom-01',
     anomalyType: 'DOUBLE_PAYMENT_BLOCKED',
@@ -1543,7 +1131,7 @@ const INITIAL_ANOMALIES: FinancialAnomalyRecord[] = [
   },
 ];
 
-const INITIAL_MISSIONS: LogisticsMissionRecord[] = [
+const INITIAL_MISSIONS: LogisticsMissionRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'mis-2026-001',
     orderId: 'ord-2026-8841',
@@ -1585,7 +1173,7 @@ const INITIAL_MISSIONS: LogisticsMissionRecord[] = [
   },
 ];
 
-const INITIAL_SHIPMENTS: ShipmentRecord[] = [
+const INITIAL_SHIPMENTS: ShipmentRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'shp-01',
     trackingNumber: 'TRK-AIR-2026-9041',
@@ -1648,7 +1236,7 @@ const INITIAL_SHIPMENTS: ShipmentRecord[] = [
   },
 ];
 
-const INITIAL_INCIDENTS: IncidentRecord[] = [
+const INITIAL_INCIDENTS: IncidentRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'inc-01',
     shipmentId: 'shp-01',
@@ -1668,12 +1256,12 @@ const INITIAL_ROOMS: RoomLiveRecord[] = import.meta.env.PROD ? [] : [
     roomCode: 'RM-LIVE-8841',
     title: 'Coordination Douane & Livraison CMD-2026-8841 (Chaîne du Froid)',
     createdById: 'usr-supp-01',
-    creatorName: 'Marc Vandenberg (Fournisseur)',
+    creatorName: 'Fournisseur TradeLink (Fournisseur)',
     creatorRole: 'FOURNISSEUR',
     status: 'LIVE',
     scheduledAt: '2026-11-18 10:00',
     participantsCount: 4,
-    allowedUserIds: ['usr-admin-01', 'usr-client-01', 'usr-supp-01', 'usr-trans-01'],
+    allowedUserIds: ['usr-admin-active', 'usr-client-01', 'usr-supp-01', 'usr-trans-01'],
     recordingConsent: true,
     aiSummaryAvailable: true,
     aiSummary: {
@@ -1693,14 +1281,14 @@ const INITIAL_ROOMS: RoomLiveRecord[] = import.meta.env.PROD ? [] : [
     id: 'room-02',
     roomCode: 'RM-LIVE-8890',
     title: 'Revue Technique Chariot Lithium-Ion & Conditions Incoterm CIF',
-    createdById: 'usr-admin-01',
-    creatorName: 'Karim Mansouri (Admin)',
+    createdById: 'usr-admin-active',
+    creatorName: 'Administrateur TradeLink (Admin)',
     creatorRole: 'ADMIN',
     delegatedClientHostId: 'usr-client-01',
     status: 'SCHEDULED',
     scheduledAt: '2026-11-19 15:30',
     participantsCount: 3,
-    allowedUserIds: ['usr-admin-01', 'usr-client-01', 'usr-supp-01', 'usr-support-01'],
+    allowedUserIds: ['usr-admin-active', 'usr-client-01', 'usr-supp-01', 'usr-support-01'],
     recordingConsent: false,
     aiSummaryAvailable: false,
   },
@@ -1717,8 +1305,8 @@ const INITIAL_IMPORT_JOBS: ImportJobRecord[] = import.meta.env.PROD ? [] : [
     rowsDetected: 14820,
     tablesDetected: ['dbo.Clients', 'dbo.Articles', 'dbo.Factures_2026', 'dbo.EcrituresCompta'],
     compatibilityScore: 98.4,
-    initiatedBy: 'Karim Mansouri (usr-admin-01)',
-    firstAdminApprover: 'usr-admin-01',
+    initiatedBy: 'Administrateur TradeLink (usr-admin-active)',
+    firstAdminApprover: 'usr-admin-active',
     createdAt: '2026-11-17 18:12',
   },
   {
@@ -1731,9 +1319,9 @@ const INITIAL_IMPORT_JOBS: ImportJobRecord[] = import.meta.env.PROD ? [] : [
     rowsDetected: 3250,
     tablesDetected: ['SH_NOMENCLATURE_CDX'],
     compatibilityScore: 100,
-    initiatedBy: 'Karim Mansouri (usr-admin-01)',
-    firstAdminApprover: 'usr-admin-01',
-    secondAdminApprover: 'usr-admin-02 (Sophie Laurent)',
+    initiatedBy: 'Administrateur TradeLink (usr-admin-active)',
+    firstAdminApprover: 'usr-admin-active',
+    secondAdminApprover: 'usr-admin-02 (Approbateur TradeLink)',
     createdAt: '2026-11-16 09:40',
   },
 ];
@@ -1748,8 +1336,8 @@ const INITIAL_BACKUPS: BackupRecord[] = import.meta.env.PROD ? [] : [
     sha256: 'c0535e4be2b79ffd93291305436bf889314e4a3faec05ecffcbb7df31ad9e51a',
     status: 'VERIFIED',
     restoreStatus: 'PENDING_SECOND_APPROVAL',
-    restoreInitiatorId: 'usr-admin-01',
-    restoreInitiatorName: 'Karim Mansouri (Admin #1)',
+    restoreInitiatorId: 'usr-admin-active',
+    restoreInitiatorName: 'Administrateur TradeLink (Admin #1)',
     planHash: 'PLAN-IMMUTABLE-99281A',
     createdAt: '2026-11-18 02:00:00',
   },
@@ -1766,7 +1354,7 @@ const INITIAL_BACKUPS: BackupRecord[] = import.meta.env.PROD ? [] : [
   },
 ];
 
-const INITIAL_KMS_KEYS: KMSKeyRecord[] = [
+const INITIAL_KMS_KEYS: KMSKeyRecord[] = import.meta.env.PROD ? [] : [
   {
     id: 'kms-01',
     keyAlias: 'alias/tradelink-prod-kek-v4',
@@ -1793,66 +1381,13 @@ const INITIAL_KMS_KEYS: KMSKeyRecord[] = [
   },
 ];
 
-const INITIAL_AUDIT_LOGS: AuditLogRecord[] = import.meta.env.PROD ? [] : [
-  {
-    id: 'aud-101',
-    timestamp: '2026-11-18 08:15:22',
-    actorName: 'Karim Mansouri',
-    actorRole: 'ADMIN',
-    action: 'SESSION_SINGLE_ENFORCEMENT',
-    targetType: 'Session',
-    targetId: 'sess-redis-9941a',
-    result: 'SUCCESS',
-    correlationId: 'corr-99812-a1',
-    ipAddress: '195.154.122.10',
-    details: 'Nouvelle connexion Admin validée par MFA TOTP ; session précédente révoquée.',
-  },
-  {
-    id: 'aud-102',
-    timestamp: '2026-11-17 18:14:05',
-    actorName: 'Karim Mansouri',
-    actorRole: 'ADMIN',
-    action: 'SANDBOX_ISOLATED_BAK_ANALYSIS',
-    targetType: 'ImportJob',
-    targetId: 'imp-01',
-    result: 'SUCCESS',
-    correlationId: 'corr-99740-b8',
-    ipAddress: '195.154.122.10',
-    details: 'Analyse statique et restauration BAK en instance SQL Server éphémère sans réseau prod.',
-  },
-  {
-    id: 'aud-103',
-    timestamp: '2026-11-17 15:40:19',
-    actorName: 'Youssef Berrada',
-    actorRole: 'CLIENT',
-    action: 'ROOM_CREATE_ATTEMPT_BLOCKED',
-    targetType: 'Room',
-    targetId: 'N/A',
-    result: 'DENIED',
-    correlationId: 'corr-99611-c4',
-    ipAddress: '196.200.141.55',
-    details: 'Contrôle RBAC serveur : le rôle CLIENT ne dispose pas du droit général de création Room Live.',
-  },
-  {
-    id: 'aud-104',
-    timestamp: '2026-11-16 14:22:30',
-    actorName: 'Youssef Berrada',
-    actorRole: 'CLIENT',
-    action: 'KYC_SUBMITTED_ON_TIME',
-    targetType: 'KYC',
-    targetId: 'kyc-dos-01',
-    result: 'SUCCESS',
-    correlationId: 'corr-99402-d9',
-    ipAddress: '196.200.141.55',
-    details: '3 justificatifs chiffrés AES-256-GCM déposés à J+4. Protection contre suspension automatique J+7 activée.',
-  },
-];
+const INITIAL_AUDIT_LOGS: AuditLogRecord[] = [];
 
-const INITIAL_FLOATING_BUTTONS: FloatingButtonItem[] = [
+const INITIAL_FLOATING_BUTTONS: FloatingButtonItem[] = import.meta.env.PROD ? [] : [
   {
     id: 'fb-1',
     code: 'AI_ASSISTANT',
-    label: { fr: 'Assistant IA & RAG', en: 'AI & RAG Assistant', ar: 'المساعد الذكي IA' },
+    label: { fr: 'Assistant IA & RAG', en: 'AI & RAG Assistant', ar: 'المساعد الذكي IA', es: 'Asistente IA y RAG' },
     icon3d: 'warehouse-robot',
     position: 'BOTTOM_RIGHT',
     displayOrder: 1,
@@ -1862,7 +1397,7 @@ const INITIAL_FLOATING_BUTTONS: FloatingButtonItem[] = [
   {
     id: 'fb-2',
     code: 'VOICE_DICTATION',
-    label: { fr: 'Dictée Vocale STT', en: 'Voice Dictation STT', ar: 'الإملاء الصوتي' },
+    label: { fr: 'Dictée Vocale STT', en: 'Voice Dictation STT', ar: 'الإملاء الصوتي', es: 'Dictado por Voz STT' },
     icon3d: 'support',
     position: 'BOTTOM_RIGHT',
     displayOrder: 2,
@@ -1872,8 +1407,8 @@ const INITIAL_FLOATING_BUTTONS: FloatingButtonItem[] = [
   {
     id: 'fb-3',
     code: 'WHATSAPP',
-    label: { fr: 'WhatsApp B2B Direct', en: 'WhatsApp B2B Desk', ar: 'واتساب للأعمال' },
-    icon3d: 'live-tracking',
+    label: { fr: 'WhatsApp B2B Direct', en: 'WhatsApp B2B Desk', ar: 'واتساب للأعمال', es: 'WhatsApp B2B Directo' },
+    icon3d: 'semi-truck',
     position: 'BOTTOM_RIGHT',
     displayOrder: 3,
     isEnabled: true,
@@ -1881,7 +1416,7 @@ const INITIAL_FLOATING_BUTTONS: FloatingButtonItem[] = [
   },
 ];
 
-const INITIAL_NOTIFICATIONS: NotificationItem[] = [
+const INITIAL_NOTIFICATIONS: NotificationItem[] = import.meta.env.PROD ? [] : [
   {
     id: 'notif-1',
     cat: 'KYC',
@@ -1932,37 +1467,37 @@ interface AppContextValue {
   uxPreviewState: UXPreviewState;
   setUxPreviewState: (st: UXPreviewState) => void;
   currentUser: UserProfile;
-  switchUserAccount: (userKey: DemoUserKey) => void;
   products: ProductItem[];
   categories: ProductCategoryRecord[];
-  addCategory: (cat: { code: string; name: Record<Locale, string>; description: Record<Locale, string>; parentCategoryId?: string; icon3d?: Icon3DName; imageUrl?: string; displayOrder?: number }) => void;
-  updateCategory: (id: string, updates: Partial<ProductCategoryRecord>) => void;
-  deleteCategory: (id: string) => { ok: boolean; message: string };
+  addCategory: (cat: { code: string; name: Record<Locale, string>; description: Record<Locale, string>; parentCategoryId?: string; icon3d?: Icon3DName; imageUrl?: string; displayOrder?: number }) => Promise<void>;
+  updateCategory: (id: string, updates: Partial<ProductCategoryRecord>) => Promise<void>;
+  deleteCategory: (id: string) => Promise<{ ok: boolean; message: string }>;
   catalogFavorites: string[];
-  toggleCatalogFavorite: (productId: string) => void;
+  toggleCatalogFavorite: (productId: string) => Promise<void>;
   isCatalogFavorite: (productId: string) => boolean;
   comparisonProductIds: string[];
   toggleComparisonProduct: (productId: string) => void;
   clearComparison: () => void;
-  moderateProduct: (productId: string, action: 'APPROVE' | 'REJECT', reason?: string) => void;
-  reportProduct: (productId: string, reason: string) => void;
-  suspendProduct: (productId: string, reason: string) => void;
-  updateProductQuick: (productId: string, stock: number, price: string) => void;
-  addProduct: (p: Omit<ProductItem, 'id'>) => void;
-  updateProductDetails: (productId: string, sku: string, unitPrice: string, nameFr: string, nameAr: string) => void;
-  updateProductStock: (productId: string, delta: number, reason: string) => void;
+  moderateProduct: (productId: string, action: 'APPROVE' | 'REJECT', reason?: string) => Promise<void>;
+  submitCatalogProduct: (productId: string) => Promise<boolean>;
+  reportProduct: (productId: string, reason: string) => Promise<void>;
+  suspendProduct: (productId: string, reason: string) => Promise<void>;
+  updateProductQuick: (productId: string, stock: number, price: string) => Promise<void>;
+  addProduct: (p: Omit<ProductItem, 'id'>) => Promise<ProductItem | null>;
+  updateProductDetails: (productId: string, sku: string, unitPrice: string, nameFr: string, nameAr: string) => Promise<boolean>;
+  updateProductStock: (productId: string, delta: number, reason: string) => Promise<void>;
   stockMovements: StockMovementRecord[];
   stockReservations: StockReservationRecord[];
   inventorySessions: PhysicalInventorySession[];
   stockAlerts: StockAlertRecord[];
-  recordInboundStock: (productId: string, quantity: number, reason: string, referenceDocument?: string, batchNumber?: string) => void;
-  adjustStockManual: (productId: string, delta: number, reason: string, movementType?: StockMovementType) => void;
+  recordInboundStock: (productId: string, quantity: number, reason: string, referenceDocument?: string, batchNumber?: string) => Promise<boolean>;
+  adjustStockManual: (productId: string, delta: number, reason: string, movementType?: StockMovementType) => Promise<boolean>;
   createInventorySession: (title: string, notes?: string) => PhysicalInventorySession | null;
   updateInventoryCount: (sessionId: string, counts: { productId: string; physicalCounted: number; notes?: string }[]) => void;
   reconcileInventorySession: (sessionId: string, notes?: string) => void;
-  archiveProduct: (productId: string) => void;
-  deleteProduct: (productId: string) => { ok: boolean; message: string };
-  importProductsBulk: (items: Omit<ProductItem, 'id'>[]) => number;
+  archiveProduct: (productId: string) => Promise<void>;
+  deleteProduct: (productId: string) => Promise<{ ok: boolean; message: string }>;
+  importProductsBulk: (items: Partial<ProductItem>[]) => Promise<number>;
   cart: CartItem[];
   addToCart: (product: ProductItem, qty?: number) => void;
   updateCartQuantity: (productId: string, delta: number) => void;
@@ -2003,28 +1538,30 @@ interface AppContextValue {
   recordProofOfDelivery: (shipmentId: string, podData: ProofOfDeliveryData) => void;
   addVehicle: (v: Omit<VehicleRecord, 'id'>) => void;
   updateVehicleStatus: (vehicleId: string, status: VehicleRecord['status']) => void;
-  resolveIncident: (incidentId: string) => void;
+  resolveIncident: (incidentId: string, resolutionNotes: string) => void;
   kycDossiers: KYCDossier[];
-  submitClientKYCDocument: (docType: string, fileName: string) => void;
+  submitClientKYCDocument: (docType: string, file: File) => Promise<void>;
   uploadKycDocumentForDossier: (
     dossierId: string,
     docType: string,
-    fileName: string,
-    fileSizeBytes?: number
-  ) => void;
+    file: File
+  ) => Promise<void>;
+  submitKycDossier: (dossierId: string) => Promise<boolean>;
   reviewKYCDossier: (
     dossierId: string,
     decision: 'VALIDATED' | 'REJECTED' | 'COMPLEMENT_REQUESTED' | 'REACTIVATE',
-    reason?: string
-  ) => void;
+    reason?: string,
+    complementDocs?: string[]
+  ) => Promise<boolean>;
+  assignKycDossierToSelf: (dossierId: string) => Promise<boolean>;
   addAdminKycComment: (
     dossierId: string,
     comment: string,
     visibility?: 'INTERNAL_ADMIN_ONLY' | 'SHARED_WITH_APPLICANT',
     targetDocType?: string
-  ) => void;
-  triggerKycScheduledCron: (simulatedDayOverride?: number) => KycCronExecutionReport;
-  recordKycDocumentPreview: (dossierId: string, docId: string, fileName: string) => void;
+  ) => Promise<boolean>;
+  triggerKycScheduledCron: () => Promise<KycCronExecutionReport>;
+  recordKycDocumentPreview: (dossierId: string, docId: string) => Promise<string>;
   updateKycProfile: (
     dossierId: string,
     profile: {
@@ -2040,7 +1577,7 @@ interface AppContextValue {
       legalCapital?: number;
       incorporationDate?: string;
     }
-  ) => void;
+  ) => Promise<boolean>;
   calcHistory: CalculationResultRecord[];
   runFinancialCalculation: (
     principalStr: string,
@@ -2105,8 +1642,7 @@ interface AppContextValue {
   testBackupRestoreInSandbox: (backupId: string) => { ok: boolean; message: string; details?: any };
   kmsOperationsHistory: KmsOperationEntry[];
   simulateKmsEnvelopeCipher: (plainText: string, keyId: string) => EnvelopeCipherResult;
-  exportDatasetAction: (entity: 'PRODUCTS' | 'ORDERS' | 'ENTRIES' | 'AUDIT_LOGS', format: ImportExportFormat) => { fileName: string; content: string; mimeType: string; sha256: string };
-  verifyAuditChainAction: () => { isChainIntact: boolean; brokenIndex?: number; totalEntriesVerified: number; latestHash: string };
+  exportDatasetAction: (entity: 'PRODUCTS' | 'ORDERS' | 'ENTRIES', format: ImportExportFormat) => { fileName: string; content: string; mimeType: string; sha256: string };
   floatingButtons: FloatingButtonItem[];
   toggleFloatingButton: (id: string) => void;
   notificationsList: NotificationItem[];
@@ -2130,7 +1666,7 @@ interface AppContextValue {
   aiQuota: AiQuotaState;
 
   // Moteur OCR / IDP Studio
-  ocrDocument: OcrDocumentRecord;
+  ocrDocument: OcrDocumentRecord | null;
   uploadOcrFile: (fileName: string) => void;
   correctOcrField: (fieldKey: string, newValue: string) => void;
   reviewDynamicField: (fieldId: string, status: 'APPROVED' | 'REJECTED', comment?: string) => void;
@@ -2217,7 +1753,6 @@ interface AppContextValue {
     partialLines?: { sku: string; quantity: number }[]
   ) => { ok: boolean; creditNote?: CommercialDocumentRecord; error?: string };
   downloadCommercialDocumentPdfAction: (docId: string, targetLocale?: Locale) => { ok: boolean; fileName?: string; error?: string };
-  generateDocumentDownloadLinkAction: (docId: string) => { ok: boolean; url?: string; expiresAt?: string; error?: string };
   verifyDocumentSealAction: (docId: string) => { ok: boolean; isAuthentic: boolean; storedHash: string; computedHash: string };
 }
 
@@ -2237,98 +1772,137 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [theme, setThemeState] = useState<ThemeMode>(() => {
     try {
       const saved = localStorage.getItem('color-scheme');
-      if (saved === 'light' || saved === 'dark') return saved;
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
     } catch {}
-    return 'light';
+    return 'system';
   });
 
   const [currentUser, setCurrentUser] = useState<UserProfile>(
-    import.meta.env.PROD
-      ? GUEST_UNAUTHENTICATED_USER
-      : (DEMO_USERS.ADMIN_1 ?? GUEST_UNAUTHENTICATED_USER)
+    GUEST_UNAUTHENTICATED_USER
   );
-  const [products, setProducts] = useState<ProductItem[]>(INITIAL_PRODUCTS);
-  const [categories, setCategories] = useState<ProductCategoryRecord[]>(INITIAL_CATALOG_CATEGORIES);
-  const [catalogFavorites, setCatalogFavorites] = useState<string[]>(['prod-01']);
+  const activeSessionIdRef = useRef(currentUser.activeSessionId);
+  const kycRequestGeneration = useRef(0);
+  activeSessionIdRef.current = currentUser.activeSessionId;
+
+  useEffect(() => {
+    let cancelled = false;
+    const syncAuthenticatedSession = async () => {
+      try {
+        const response = await fetch('/api/v1/auth/session', { credentials: 'include' });
+        if (!response.ok) return;
+        const payload = await response.json();
+        const sessionUser = payload?.data?.user;
+        if (!cancelled && sessionUser?.id && sessionUser?.role) {
+          setCurrentUser((previous) => ({
+            ...previous,
+            id: sessionUser.id,
+            organizationId: sessionUser.organizationId,
+            email: sessionUser.email,
+            companyName: sessionUser.companyName,
+            role: sessionUser.role,
+            activeSessionId: sessionUser.sessionId,
+            mfaVerified: Boolean(sessionUser.mfaVerified),
+          }));
+        }
+      } catch {
+        // Sans session valide, conserver le profil visiteur non authentifié.
+      }
+    };
+    void syncAuthenticatedSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const [products, setProducts] = useState<ProductItem[]>([]);
+  const [categories, setCategories] = useState<ProductCategoryRecord[]>([]);
+  const [catalogFavorites, setCatalogFavorites] = useState<string[]>([]);
   const [comparisonProductIds, setComparisonProductIds] = useState<string[]>([]);
-  const [cart, setCart] = useState<CartItem[]>([
-    { product: INITIAL_PRODUCTS[0], quantity: 2 },
-  ]);
+  const [cart, setCart] = useState<CartItem[]>([]);
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
-  const [orders, setOrders] = useState<OrderRecord[]>(INITIAL_ORDERS);
-  const [stockMovements, setStockMovements] = useState<StockMovementRecord[]>(INITIAL_STOCK_MOVEMENTS);
-  const [stockReservations, setStockReservations] = useState<StockReservationRecord[]>(INITIAL_STOCK_RESERVATIONS);
-  const [inventorySessions, setInventorySessions] = useState<PhysicalInventorySession[]>(INITIAL_INVENTORY_SESSIONS);
+  const [orders, setOrders] = useState<OrderRecord[]>(() => localDemoFixtures(INITIAL_ORDERS));
+  const [stockMovements, setStockMovements] = useState<StockMovementRecord[]>([]);
+  const [stockReservations, setStockReservations] = useState<StockReservationRecord[]>(() => localDemoFixtures(INITIAL_STOCK_RESERVATIONS));
+  const [inventorySessions, setInventorySessions] = useState<PhysicalInventorySession[]>(() => localDemoFixtures(INITIAL_INVENTORY_SESSIONS));
   const [stockAlerts] = useState<StockAlertRecord[]>([]);
-  const [quotes, setQuotes] = useState<QuoteRecord[]>(INITIAL_QUOTES);
-  const [invoices, setInvoices] = useState<InvoiceRecord[]>(INITIAL_INVOICES);
-  const [payments, setPayments] = useState<PaymentRecord[]>(INITIAL_PAYMENTS);
-  const [disputes, setDisputes] = useState<CommercialDisputeRecord[]>(INITIAL_DISPUTES);
-  const [paymentReceipts, setPaymentReceipts] = useState<PaymentReceiptRecord[]>(INITIAL_RECEIPTS);
-  const [financialAnomalies] = useState<FinancialAnomalyRecord[]>(INITIAL_ANOMALIES);
-  const [shipments, setShipments] = useState<ShipmentRecord[]>(INITIAL_SHIPMENTS);
-  const [incidents, setIncidents] = useState<IncidentRecord[]>(INITIAL_INCIDENTS);
-  const [vehicles, setVehicles] = useState<VehicleRecord[]>(INITIAL_CARRIER_VEHICLES);
-  const [missions, setMissions] = useState<LogisticsMissionRecord[]>(INITIAL_MISSIONS);
-  const [waypoints, setWaypoints] = useState<Record<string, RouteWaypoint[]>>(INITIAL_SHIPMENT_WAYPOINTS);
+  const [quotes, setQuotes] = useState<QuoteRecord[]>(() => localDemoFixtures(INITIAL_QUOTES));
+  const [invoices, setInvoices] = useState<InvoiceRecord[]>(() => localDemoFixtures(INITIAL_INVOICES));
+  const [payments, setPayments] = useState<PaymentRecord[]>(() => localDemoFixtures(INITIAL_PAYMENTS));
+  const [disputes, setDisputes] = useState<CommercialDisputeRecord[]>(() => localDemoFixtures(INITIAL_DISPUTES));
+  const [paymentReceipts, setPaymentReceipts] = useState<PaymentReceiptRecord[]>(() => localDemoFixtures(INITIAL_RECEIPTS));
+  const [financialAnomalies] = useState<FinancialAnomalyRecord[]>(() => localDemoFixtures(INITIAL_ANOMALIES));
+  const [shipments, setShipments] = useState<ShipmentRecord[]>([]);
+  const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
+  const [vehicles, setVehicles] = useState<VehicleRecord[]>([]);
+  const [missions, setMissions] = useState<LogisticsMissionRecord[]>([]);
+  const [waypoints, setWaypoints] = useState<Record<string, RouteWaypoint[]>>({});
   const [kycDossiers, setKycDossiers] = useState<KYCDossier[]>(INITIAL_KYC_DOSSIERS);
-  const [calcHistory, setCalcHistory] = useState<CalculationResultRecord[]>(() => [
-    calculateFinancialInterest({
-      principalStr: '125000.00',
-      annualRatePctStr: '5.75',
-      startDateStr: '2026-01-01',
-      endDateStr: '2026-06-30',
-      basis: 'ACT/365',
-      executedBy: 'Claire Dubois (Comptable)',
-    }),
-    calculateFinancialInterest({
-      principalStr: '250000.00',
-      annualRatePctStr: '4.50',
-      startDateStr: '2024-01-01',
-      endDateStr: '2024-12-31',
-      basis: 'ACT/ACT',
-      executedBy: 'Claire Dubois (Année bissextile 2024 - 366j)',
-    }),
-  ]);
+  const [calcHistory, setCalcHistory] = useState<CalculationResultRecord[]>(() => {
+    if (IS_PROD_BUILD) return [];
+    return [
+      calculateFinancialInterest({
+        principalStr: '125000.00',
+        annualRatePctStr: '5.75',
+        startDateStr: '2026-01-01',
+        endDateStr: '2026-06-30',
+        basis: 'ACT/365',
+        executedBy: 'Claire Dubois (Comptable)',
+      }),
+      calculateFinancialInterest({
+        principalStr: '250000.00',
+        annualRatePctStr: '4.50',
+        startDateStr: '2024-01-01',
+        endDateStr: '2024-12-31',
+        basis: 'ACT/ACT',
+        executedBy: 'Claire Dubois (Année bissextile 2024 - 366j)',
+      }),
+    ];
+  });
   const [financialConfig, setFinancialConfig] = useState<FinancialEngineConfigRecord>(() => structuredClone(DEFAULT_FINANCIAL_CONFIG));
   const [financialConfigAudits, setFinancialConfigAudits] = useState<FinancialConfigAuditRecord[]>([]);
-  const [benchmarkRates, setBenchmarkRates] = useState<BenchmarkRateRecord[]>(() => structuredClone(INITIAL_BENCHMARK_RATES));
-  const [fiscalPeriods, setFiscalPeriods] = useState<FiscalPeriodRecord[]>([
-    { id: 'fp-2026-01', fiscalYear: 2026, periodCode: '2026-01', startDate: '2026-01-01', endDate: '2026-01-31', status: 'LOCKED', closedAt: '2026-02-05 18:00:00', closedBy: !import.meta.env.PROD ? 'admin@tradelink.com' : 'system-admin' },
-    { id: 'fp-2026-02', fiscalYear: 2026, periodCode: '2026-02', startDate: '2026-02-01', endDate: '2026-02-28', status: 'LOCKED', closedAt: '2026-03-05 18:00:00', closedBy: !import.meta.env.PROD ? 'admin@tradelink.com' : 'system-admin' },
-    { id: 'fp-2026-03', fiscalYear: 2026, periodCode: '2026-03', startDate: '2026-03-01', endDate: '2026-03-31', status: 'OPEN' },
-    { id: 'fp-2026-04', fiscalYear: 2026, periodCode: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', status: 'OPEN' },
-    { id: 'fp-2026-05', fiscalYear: 2026, periodCode: '2026-05', startDate: '2026-05-01', endDate: '2026-05-31', status: 'OPEN' },
-    { id: 'fp-2026-06', fiscalYear: 2026, periodCode: '2026-06', startDate: '2026-06-01', endDate: '2026-06-30', status: 'OPEN' },
-    { id: 'fp-2026-07', fiscalYear: 2026, periodCode: '2026-07', startDate: '2026-07-01', endDate: '2026-07-31', status: 'OPEN' },
-    { id: 'fp-2026-08', fiscalYear: 2026, periodCode: '2026-08', startDate: '2026-08-01', endDate: '2026-08-31', status: 'OPEN' },
-    { id: 'fp-2026-09', fiscalYear: 2026, periodCode: '2026-09', startDate: '2026-09-01', endDate: '2026-09-30', status: 'OPEN' },
-    { id: 'fp-2026-10', fiscalYear: 2026, periodCode: '2026-10', startDate: '2026-10-01', endDate: '2026-10-31', status: 'OPEN' },
-    { id: 'fp-2026-11', fiscalYear: 2026, periodCode: '2026-11', startDate: '2026-11-01', endDate: '2026-11-30', status: 'OPEN' },
-    { id: 'fp-2026-12', fiscalYear: 2026, periodCode: '2026-12', startDate: '2026-12-01', endDate: '2026-12-31', status: 'OPEN' },
-  ]);
+  const [benchmarkRates, setBenchmarkRates] = useState<BenchmarkRateRecord[]>(() =>
+    localDemoFixtures(structuredClone(INITIAL_BENCHMARK_RATES))
+  );
+  const [fiscalPeriods, setFiscalPeriods] = useState<FiscalPeriodRecord[]>(() =>
+    localDemoFixtures([
+      { id: 'fp-2026-01', fiscalYear: 2026, periodCode: '2026-01', startDate: '2026-01-01', endDate: '2026-01-31', status: 'LOCKED', closedAt: '2026-02-05 18:00:00', closedBy: 'admin@tradelink.com' },
+      { id: 'fp-2026-02', fiscalYear: 2026, periodCode: '2026-02', startDate: '2026-02-01', endDate: '2026-02-28', status: 'LOCKED', closedAt: '2026-03-05 18:00:00', closedBy: 'admin@tradelink.com' },
+      { id: 'fp-2026-03', fiscalYear: 2026, periodCode: '2026-03', startDate: '2026-03-01', endDate: '2026-03-31', status: 'OPEN' },
+      { id: 'fp-2026-04', fiscalYear: 2026, periodCode: '2026-04', startDate: '2026-04-01', endDate: '2026-04-30', status: 'OPEN' },
+      { id: 'fp-2026-05', fiscalYear: 2026, periodCode: '2026-05', startDate: '2026-05-01', endDate: '2026-05-31', status: 'OPEN' },
+      { id: 'fp-2026-06', fiscalYear: 2026, periodCode: '2026-06', startDate: '2026-06-01', endDate: '2026-06-30', status: 'OPEN' },
+      { id: 'fp-2026-07', fiscalYear: 2026, periodCode: '2026-07', startDate: '2026-07-01', endDate: '2026-07-31', status: 'OPEN' },
+      { id: 'fp-2026-08', fiscalYear: 2026, periodCode: '2026-08', startDate: '2026-08-01', endDate: '2026-08-31', status: 'OPEN' },
+      { id: 'fp-2026-09', fiscalYear: 2026, periodCode: '2026-09', startDate: '2026-09-01', endDate: '2026-09-30', status: 'OPEN' },
+      { id: 'fp-2026-10', fiscalYear: 2026, periodCode: '2026-10', startDate: '2026-10-01', endDate: '2026-10-31', status: 'OPEN' },
+      { id: 'fp-2026-11', fiscalYear: 2026, periodCode: '2026-11', startDate: '2026-11-01', endDate: '2026-11-30', status: 'OPEN' },
+      { id: 'fp-2026-12', fiscalYear: 2026, periodCode: '2026-12', startDate: '2026-12-01', endDate: '2026-12-31', status: 'OPEN' },
+    ])
+  );
   const [rooms, setRooms] = useState<RoomLiveRecord[]>(INITIAL_ROOMS);
   const [importJobs, setImportJobs] = useState<ImportJobRecord[]>(INITIAL_IMPORT_JOBS);
   const [backups, setBackups] = useState<BackupRecord[]>(INITIAL_BACKUPS);
-  const [kmsKeys, setKmsKeys] = useState<KMSKeyRecord[]>(INITIAL_KMS_KEYS);
+  const [kmsKeys, setKmsKeys] = useState<KMSKeyRecord[]>(() => localDemoFixtures(INITIAL_KMS_KEYS));
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>(INITIAL_AUDIT_LOGS);
 
   // PROMPT 12 : Documents commerciaux & Factures multi-juridictions
-  const [commercialDocuments, setCommercialDocuments] = useState<CommercialDocumentRecord[]>(INITIAL_COMMERCIAL_DOCUMENTS);
+  const [commercialDocuments, setCommercialDocuments] = useState<CommercialDocumentRecord[]>(() =>
+    localDemoFixtures(INITIAL_COMMERCIAL_DOCUMENTS)
+  );
   const [activeDocumentPreview, setActiveDocumentPreview] = useState<CommercialDocumentRecord | null>(null);
 
   // PROMPT 11 : État Sandbox, Rapports et KMS
   const [sandboxReports, setSandboxReports] = useState<Record<string, SandboxAnalysisReport>>(() => {
+    const reports: Record<string, SandboxAnalysisReport> = {};
+    if (IS_PROD_BUILD) return reports;
     const initialReport = analyzeFileInIsolatedSandbox({
       fileName: 'Archive_Catalogue_ERP_2026.bak',
       fileSize: 4850000,
       format: 'BAK',
-      initiatorId: !import.meta.env.PROD ? 'usr-admin-01' : undefined,
+      initiatorId: import.meta.env.DEV ? 'usr-admin-active' : undefined,
     });
-    return {
-      'imp-01': initialReport,
-      [initialReport.jobId]: initialReport,
-    };
+    reports['imp-01'] = initialReport;
+    reports[initialReport.jobId] = initialReport;
+    return reports;
   });
   const [activeSandboxReport, setActiveSandboxReport] = useState<SandboxAnalysisReport | null>(() => {
     return Object.values(sandboxReports)[0] || null;
@@ -2343,7 +1917,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             operation: 'ROTATE_KEK',
             keyAlias: 'alias/tradelink-prod-kek-v4',
             keyArnMasked: 'vault://kms/eu-west-1/key/••••••••-••••-49a1-b82c-99102f88e104',
-            performedBy: 'direction.sec@tradelink-saas.com',
+            performedBy: 'support@tradelink.ma',
             result: 'SUCCESS',
             details: 'Rotation annuelle programmée HSM. KEK v3 -> v4 avec ré-enveloppement transparent des DEKs.',
           },
@@ -2369,13 +1943,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           },
         ]
   );
-  const [floatingButtons, setFloatingButtons] = useState<FloatingButtonItem[]>(INITIAL_FLOATING_BUTTONS);
-  const [notificationsList, setNotificationsList] = useState<NotificationItem[]>(INITIAL_NOTIFICATIONS);
+  const [floatingButtons, setFloatingButtons] = useState<FloatingButtonItem[]>(() =>
+    localDemoFixtures(INITIAL_FLOATING_BUTTONS)
+  );
+  const [notificationsList, setNotificationsList] = useState<NotificationItem[]>(() =>
+    localDemoFixtures(INITIAL_NOTIFICATIONS)
+  );
   const [notificationPreferences, setNotificationPreferences] = useState<NotificationPreferencesRecord>({
     id: 'pref-default',
-    userId: import.meta.env.PROD
-      ? GUEST_UNAUTHENTICATED_USER.id
-      : (DEMO_USERS.ADMIN_1?.id ?? GUEST_UNAUTHENTICATED_USER.id),
+    userId: GUEST_UNAUTHENTICATED_USER.id,
     enabledChannels: {
       IN_APP: true,
       EMAIL: true,
@@ -2396,7 +1972,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     quietHoursStart: '22:00',
     quietHoursEnd: '08:00',
     digestFrequency: 'INSTANT',
-    smsPhoneNumber: '+33 6 12 34 56 78',
+    smsPhoneNumber: '',
     updatedAt: new Date().toISOString(),
   });
 
@@ -2406,7 +1982,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: 'conv-b2b-01',
       type: 'ORDER_THREAD',
       title: 'Commande #CMD-2026-001 — Coordination Expédition',
-      participantIds: ['usr-client-01', 'usr-admin-01'],
+      participantIds: ['usr-client-01', 'usr-admin-active'],
       participantDetails: [
         {
           id: 'usr-client-01',
@@ -2415,10 +1991,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           email: 'youssef.berrada@atlastrading.ma',
         },
         {
-          id: 'usr-admin-01',
-          name: 'Karim Mansouri (Admin TradeLink)',
+          id: 'usr-admin-active',
+          name: 'Administrateur TradeLink (Admin TradeLink)',
           role: 'ADMIN',
-          email: 'direction.sec@tradelink-saas.com',
+          email: 'support@tradelink.ma',
         },
       ],
       relatedEntityId: 'CMD-2026-001',
@@ -2427,7 +2003,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       lastMessageAt: new Date(Date.now() - 1800000).toISOString(),
       unreadCountByUser: {
         'usr-client-01': 0,
-        'usr-admin-01': 1,
+        'usr-admin-active': 1,
       },
       createdAt: new Date(Date.now() - 86400000).toISOString(),
       updatedAt: new Date(Date.now() - 1800000).toISOString(),
@@ -2436,7 +2012,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: 'conv-b2b-02',
       type: 'SHIPMENT_THREAD',
       title: 'Expédition #TRK-2026-901 — Télémétrie & CMR',
-      participantIds: ['usr-client-01', 'usr-admin-01'],
+      participantIds: ['usr-client-01', 'usr-admin-active'],
       participantDetails: [
         {
           id: 'usr-client-01',
@@ -2445,10 +2021,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           email: 'youssef.berrada@atlastrading.ma',
         },
         {
-          id: 'usr-admin-01',
-          name: 'Karim Mansouri',
+          id: 'usr-admin-active',
+          name: 'Administrateur TradeLink',
           role: 'ADMIN',
-          email: 'direction.sec@tradelink-saas.com',
+          email: 'support@tradelink.ma',
         },
       ],
       relatedEntityId: 'TRK-2026-901',
@@ -2457,7 +2033,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       lastMessageAt: new Date(Date.now() - 7200000).toISOString(),
       unreadCountByUser: {
         'usr-client-01': 0,
-        'usr-admin-01': 0,
+        'usr-admin-active': 0,
       },
       createdAt: new Date(Date.now() - 172800000).toISOString(),
       updatedAt: new Date(Date.now() - 7200000).toISOString(),
@@ -2465,6 +2041,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ]);
 
   const [activeConversationId, setActiveConversationId] = useState<string>(import.meta.env.PROD ? '' : 'conv-b2b-01');
+  const messagingListRequestGeneration = useRef(0);
+  const messagingDetailRequestGeneration = useRef(0);
+  const remoteMessagingUserId = useRef<string | null>(null);
 
   const [messagesByConversation, setMessagesByConversation] = useState<Record<string, ConversationMessageRecord[]>>(
     import.meta.env.PROD ? {} : {
@@ -2482,7 +2061,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         status: 'READ',
         readBy: [
           { userId: 'usr-client-01', readAt: new Date(Date.now() - 3600000).toISOString() },
-          { userId: 'usr-admin-01', readAt: new Date(Date.now() - 3500000).toISOString() },
+          { userId: 'usr-admin-active', readAt: new Date(Date.now() - 3500000).toISOString() },
         ],
         createdAt: new Date(Date.now() - 3600000).toISOString(),
       },
@@ -2507,8 +2086,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       {
         id: 'msg-03',
         conversationId: 'conv-b2b-02',
-        senderId: 'usr-admin-01',
-        senderName: 'Karim Mansouri',
+        senderId: 'usr-admin-active',
+        senderName: 'Administrateur TradeLink',
         senderRole: 'ADMIN',
         originalText: 'La lettre de voiture électronique (e-CMR) a été contresignée avec succès.',
         sourceLang: 'fr',
@@ -2528,7 +2107,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ],
         status: 'READ',
         readBy: [
-          { userId: 'usr-admin-01', readAt: new Date(Date.now() - 7200000).toISOString() },
+          { userId: 'usr-admin-active', readAt: new Date(Date.now() - 7200000).toISOString() },
           { userId: 'usr-client-01', readAt: new Date(Date.now() - 7000000).toISOString() },
         ],
         createdAt: new Date(Date.now() - 7200000).toISOString(),
@@ -2543,51 +2122,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   } | null>(null);
 
   // Intelligence Artificielle & RAG
-  const [aiThreads, setAiThreads] = useState<AiConversationThread[]>([
-    {
-      id: 'thread-default-01',
-      title: 'Assistant RAG & Règles TradeLink V6.0',
-      userId: import.meta.env.PROD
-        ? GUEST_UNAUTHENTICATED_USER.id
-        : (DEMO_USERS.ADMIN_1?.id ?? GUEST_UNAUTHENTICATED_USER.id),
-      role: import.meta.env.PROD
-        ? GUEST_UNAUTHENTICATED_USER.role
-        : (DEMO_USERS.ADMIN_1?.role ?? GUEST_UNAUTHENTICATED_USER.role),
-      modelId: 'gemini-1.5-pro',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      messages: [
-        {
-          id: 'msg-init-1',
-          threadId: 'thread-default-01',
-          sender: 'ASSISTANT',
-          text: "Bonjour ! Je suis votre Assistant IA TradeLink V6.0 connecté au moteur RAG avec filtrage strict par rôle. Comment puis-je vous assister aujourd'hui dans la gestion de vos opérations B2B ?",
-          timestamp: '10:00',
-          ragSources: [
-            {
-              domain: 'SYSTEM',
-              title: 'Base de Connaissances TradeLink V6.0',
-              referenceId: 'SYS-RAG-INDEX',
-              snippet: 'Index sémantique unifié des factures, commandes, logistique GDP, conformité KYC et douanes.',
-              confidence: 0.99,
-              accessRoles: ['ADMIN', 'CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'],
-            },
-          ],
-        },
-      ],
-      totalTokensConsumed: 120,
-    },
-  ]);
-  const [activeAiThreadId, setActiveAiThreadId] = useState<string>('thread-default-01');
+  const [aiThreads, setAiThreads] = useState<AiConversationThread[]>(() => {
+    if (IS_PROD_BUILD) return [];
+    return [
+      {
+        id: 'thread-default-01',
+        title: 'Assistant RAG & Règles TradeLink V6.0',
+        userId: GUEST_UNAUTHENTICATED_USER.id,
+        role: GUEST_UNAUTHENTICATED_USER.role,
+        modelId: 'gemini-1.5-pro',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        messages: [
+          {
+            id: 'msg-init-1',
+            threadId: 'thread-default-01',
+            sender: 'ASSISTANT',
+            text: "Bonjour ! Je suis votre Assistant IA TradeLink V6.0 connecté au moteur RAG avec filtrage strict par rôle. Comment puis-je vous assister aujourd'hui dans la gestion de vos opérations B2B ?",
+            timestamp: '10:00',
+            ragSources: [
+              {
+                domain: 'SYSTEM',
+                title: 'Base de Connaissances TradeLink V6.0',
+                referenceId: 'SYS-RAG-INDEX',
+                snippet: 'Index sémantique unifié des factures, commandes, logistique GDP, conformité KYC et douanes.',
+                confidence: 0.99,
+                accessRoles: ['ADMIN', 'CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'],
+              },
+            ],
+          },
+        ],
+        totalTokensConsumed: 120,
+      },
+    ];
+  });
+  const [activeAiThreadId, setActiveAiThreadId] = useState<string>(() =>
+    IS_PROD_BUILD ? '' : 'thread-default-01'
+  );
   const [selectedAiModelId, setSelectedAiModelId] = useState<string>('gemini-1.5-pro');
 
   // OCR / IDP Studio
-  const [ocrDocument, setOcrDocument] = useState<OcrDocumentRecord>(createMockOcrDocument);
+  const [ocrDocument, setOcrDocument] = useState<OcrDocumentRecord | null>(() =>
+    IS_PROD_BUILD ? null : createMockOcrDocument()
+  );
 
   // Dictée Vocale STT / TTS
   const [activeVoiceLang, setActiveVoiceLang] = useState<VoiceLanguage>('fr-FR');
-  const [voiceTranscript, setVoiceTranscript] = useState<string>(
-    'Vérification de la température de transport sous chaîne du froid GDP à l’arrivée de Casablanca.'
+  const [voiceTranscript, setVoiceTranscript] = useState<string>(() =>
+    IS_PROD_BUILD
+      ? ''
+      : 'Vérification de la température de transport sous chaîne du froid GDP à l’arrivée de Casablanca.'
   );
   const [isVoiceRecording, setIsVoiceRecording] = useState<boolean>(false);
 
@@ -2597,7 +2181,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
   const [roomViewMode, setRoomViewMode] = useState<RoomViewMode>('GRID');
 
-  const notifyToast = (
+  const notifyToast = useCallback((
     text: string,
     type: 'success' | 'error' | 'warning' | 'info' = 'info'
   ) => {
@@ -2605,13 +2189,289 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTimeout(() => {
       setToastMessage((prev) => (prev?.text === text ? null : prev));
     }, 4500);
-  };
+  }, []);
+
+  useEffect(() => {
+    const requestGeneration = ++messagingListRequestGeneration.current;
+    if (!currentUser.activeSessionId || currentUser.role === 'VISITEUR') {
+      if (IS_PROD_BUILD || remoteMessagingUserId.current) {
+        setConversationsList([]);
+        setMessagesByConversation({});
+        setActiveConversationId('');
+      }
+      remoteMessagingUserId.current = null;
+      return;
+    }
+
+    remoteMessagingUserId.current = currentUser.id;
+    setConversationsList([]);
+    setMessagesByConversation({});
+    setActiveConversationId('');
+
+    void clientWorkspaceApi.listConversations().then(({ conversations }) => {
+      if (requestGeneration !== messagingListRequestGeneration.current) return;
+      setConversationsList(conversations);
+      setActiveConversationId((previousId) =>
+        conversations.some((conversation) => conversation.id === previousId)
+          ? previousId
+          : conversations[0]?.id || ''
+      );
+    }).catch((error: unknown) => {
+      if (requestGeneration !== messagingListRequestGeneration.current) return;
+      notifyToast(
+        error instanceof Error ? error.message : 'Impossible de charger les conversations.',
+        'error'
+      );
+    });
+
+    return () => {
+      if (requestGeneration === messagingListRequestGeneration.current) {
+        messagingListRequestGeneration.current += 1;
+      }
+    };
+  }, [currentUser.activeSessionId, currentUser.id, currentUser.role, notifyToast]);
+
+  useEffect(() => {
+    const requestGeneration = ++messagingDetailRequestGeneration.current;
+    if (!currentUser.activeSessionId || !activeConversationId) return;
+
+    void clientWorkspaceApi.getConversation(activeConversationId).then(async (detail) => {
+      if (requestGeneration !== messagingDetailRequestGeneration.current) return;
+      setConversationsList((previous) => previous.map((conversation) =>
+        conversation.id === detail.conversation.id ? detail.conversation : conversation
+      ));
+      setMessagesByConversation((previous) => ({
+        ...previous,
+        [activeConversationId]: detail.messages,
+      }));
+
+      try {
+        await clientWorkspaceApi.markConversationRead(activeConversationId);
+        const refreshed = await clientWorkspaceApi.getConversation(activeConversationId);
+        if (requestGeneration === messagingDetailRequestGeneration.current) {
+          setConversationsList((previous) => previous.map((conversation) =>
+            conversation.id === refreshed.conversation.id ? refreshed.conversation : conversation
+          ));
+          setMessagesByConversation((previous) => ({
+            ...previous,
+            [activeConversationId]: refreshed.messages,
+          }));
+        }
+      } catch (error) {
+        if (requestGeneration === messagingDetailRequestGeneration.current) {
+          notifyToast(
+            error instanceof Error ? error.message : 'Impossible de marquer les messages comme lus.',
+            'error'
+          );
+        }
+      }
+    }).catch((error: unknown) => {
+      if (requestGeneration !== messagingDetailRequestGeneration.current) return;
+      notifyToast(
+        error instanceof Error ? error.message : 'Impossible de charger cette conversation.',
+        'error'
+      );
+    });
+
+    return () => {
+      if (requestGeneration === messagingDetailRequestGeneration.current) {
+        messagingDetailRequestGeneration.current += 1;
+      }
+    };
+  }, [activeConversationId, currentUser.activeSessionId, currentUser.id, notifyToast]);
+
+  const refreshKycDossiers = useCallback(async (): Promise<KYCDossier[]> => {
+    const requestGeneration = ++kycRequestGeneration.current;
+    const sessionId = currentUser.activeSessionId;
+    if (!sessionId) {
+      setKycDossiers([]);
+      return [];
+    }
+
+    const records = await requestData<{ dossier: KYCDossier }[]>('/api/v1/kyc/status');
+    const dossiers = records.map((record) => record.dossier);
+    if (
+      requestGeneration === kycRequestGeneration.current &&
+      activeSessionIdRef.current === sessionId
+    ) {
+      setKycDossiers(dossiers);
+    }
+    return dossiers;
+  }, [currentUser.activeSessionId]);
+
+  const refreshPersistedNotifications = useCallback(async (): Promise<void> => {
+    const sessionId = currentUser.activeSessionId;
+    if (!sessionId) {
+      setNotificationsList([]);
+      return;
+    }
+
+    const response = await requestData<{ notifications: NotificationRecord[] }>(
+      '/api/v1/notifications/persisted?limit=100'
+    );
+    if (activeSessionIdRef.current !== sessionId) return;
+    setNotificationsList(
+      response.notifications.map((notification) => ({
+        id: notification.id,
+        cat: notification.category,
+        priority: notification.priority,
+        title: notification.title,
+        msg: notification.body,
+        icon: 'customs-stamp',
+        isRead: notification.isRead,
+        timestamp: notification.createdAt,
+        createdAt: notification.createdAt,
+        actionUrl: notification.actionUrl,
+        channels: notification.channels,
+      }))
+    );
+  }, [currentUser.activeSessionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!currentUser.activeSessionId) {
+      kycRequestGeneration.current += 1;
+      setKycDossiers([]);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setKycDossiers([]);
+    refreshKycDossiers().catch((error: unknown) => {
+      if (cancelled) return;
+      setKycDossiers([]);
+      if (error instanceof CatalogApiError && error.status === 401) return;
+      notifyToast(error instanceof Error ? error.message : 'Impossible de charger les dossiers KYC.', 'error');
+    });
+
+    return () => {
+      cancelled = true;
+      kycRequestGeneration.current += 1;
+    };
+  }, [currentUser.id, currentUser.activeSessionId, notifyToast, refreshKycDossiers]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setNotificationsList([]);
+    if (!currentUser.activeSessionId) return;
+
+    refreshPersistedNotifications().catch((error: unknown) => {
+      if (cancelled) return;
+      if (error instanceof CatalogApiError && error.status === 401) return;
+      notifyToast(
+        error instanceof Error ? error.message : 'Impossible de charger les notifications.',
+        'error'
+      );
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser.id, currentUser.activeSessionId, notifyToast, refreshPersistedNotifications]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (currentUser.role === 'VISITEUR') {
+      setShipments([]);
+      setIncidents([]);
+      setVehicles([]);
+      setMissions([]);
+      setWaypoints({});
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const loadLogisticsWorkspace = async () => {
+      try {
+        const canReadMissions = ['FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'].includes(currentUser.role);
+        const canReadVehicles = ['TRANSPORTEUR', 'ADMIN'].includes(currentUser.role);
+        const [shipmentResult, incidentResult, missionResult, vehicleResult] = await Promise.all([
+          logisticsApi.listShipments(),
+          logisticsApi.listIncidents(),
+          canReadMissions ? logisticsApi.listMissions() : Promise.resolve([]),
+          canReadVehicles ? logisticsApi.listVehicles() : Promise.resolve([]),
+        ]);
+        if (cancelled) return;
+        setShipments(shipmentResult);
+        setIncidents(incidentResult);
+        setMissions(missionResult);
+        setVehicles(vehicleResult);
+        setWaypoints({});
+      } catch (error) {
+        if (!cancelled) {
+          notifyToast(
+            error instanceof Error ? error.message : 'Impossible de charger les données logistiques.',
+            'error'
+          );
+        }
+      }
+    };
+
+    void loadLogisticsWorkspace();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser.id, currentUser.role, notifyToast]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadCatalog = async () => {
+      try {
+        const [productResult, categoryResult] = await Promise.all([
+          catalogApi.listProducts({ page: 1, limit: 100 }),
+          catalogApi.listCategories(currentUser.role === 'ADMIN'),
+        ]);
+        if (cancelled) return;
+        setProducts(productResult.products);
+        setCategories(categoryResult);
+        if (currentUser.role !== 'VISITEUR') {
+          const favorites = await catalogApi.listFavorites();
+          if (!cancelled) setCatalogFavorites(favorites.map((product) => product.id));
+        } else {
+          setCatalogFavorites([]);
+        }
+        if (['FOURNISSEUR', 'ADMIN', 'COMPTABLE'].includes(currentUser.role)) {
+          try {
+            const movements = await stockApi.listMovements();
+            if (!cancelled) setStockMovements(movements);
+          } catch (error) {
+            if (cancelled) return;
+            setStockMovements([]);
+            setToastMessage({
+              text: error instanceof Error ? `Historique des stocks indisponible : ${error.message}` : 'Impossible de charger l’historique des stocks.',
+              type: 'error',
+            });
+          }
+        } else {
+          setStockMovements([]);
+        }
+      } catch (error) {
+        if (cancelled) return;
+        setProducts([]);
+        setCategories([]);
+        setCatalogFavorites([]);
+        setStockMovements([]);
+        setToastMessage({
+          text: error instanceof CatalogApiError
+            ? `Catalogue indisponible : ${error.message}`
+            : 'Impossible de charger le catalogue depuis le serveur.',
+          type: 'error',
+        });
+      }
+    };
+    void loadCatalog();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser.id, currentUser.role]);
 
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === 'color-scheme') {
         const val = e.newValue;
-        if (val === 'light' || val === 'dark') setThemeState(val);
+        if (val === 'light' || val === 'dark' || val === 'system') setThemeState(val);
       }
     };
     window.addEventListener('storage', onStorage);
@@ -2620,7 +2480,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  const resolvedDark = theme === 'dark';
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false
+  );
+
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    setSystemDark(media.matches);
+    media.addEventListener?.('change', onChange);
+    return () => media.removeEventListener?.('change', onChange);
+  }, []);
+
+  const resolvedDark = theme === 'system' ? systemDark : theme === 'dark';
 
   useEffect(() => {
     const meta = document.querySelector('meta[name="color-scheme"]');
@@ -2660,7 +2535,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       localStorage.setItem('color-scheme', mode);
     } catch {}
-    document.documentElement.classList.toggle('dark', mode === 'dark');
+    const shouldUseDark =
+      mode === 'dark' ||
+      (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.classList.toggle('dark', shouldUseDark);
   };
 
   const toggleQuickTheme = () => {
@@ -2669,6 +2547,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const t = (key: string): string => {
+    if (key.startsWith('role.')) {
+      const roleKey = key.slice(5);
+      const nested = i18n.t(`roles.${roleKey}`, { defaultValue: '' });
+      if (nested) return nested;
+      return translations[locale]?.[key] ?? translations.fr[key] ?? key;
+    }
+    if (key.startsWith('ux.state.')) {
+      const states: Record<string, Record<Locale, string>> = {
+        normal: { fr: 'État normal', en: 'Normal state', es: 'Estado normal', ar: 'الحالة العادية' },
+        loading: { fr: 'Chargement', en: 'Loading', es: 'Cargando', ar: 'جارٍ التحميل' },
+        empty: { fr: 'Aucune donnée', en: 'No data', es: 'Sin datos', ar: 'لا توجد بيانات' },
+        error: { fr: 'Erreur', en: 'Error', es: 'Error', ar: 'خطأ' },
+      };
+      const state = key.slice('ux.state.'.length);
+      return states[state]?.[locale] ?? key;
+    }
     try {
       const i18nVal = i18n.t(key);
       if (i18nVal && i18nVal !== key) {
@@ -2695,190 +2589,195 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       targetId,
       result,
       correlationId: `corr-${getSecureRandomAlphanumeric(6)}`,
-      ipAddress: '195.154.122.10',
+      ipAddress: 'NOT_COLLECTED',
       details,
     };
     setAuditLogs((prev) => [entry, ...prev]);
   };
 
-  const switchUserAccount = (userKey: DemoUserKey) => {
-    if (import.meta.env.PROD) {
-      addAuditLog(
-        'DEMO_IMPERSONATION_BLOCKED_IN_PRODUCTION',
-        'Session',
-        String(userKey),
-        'DENIED',
-        'Tentative de bascule simulateur bloquée en build de production.'
-      );
-      notifyToast('Bascule de profil simulé interdite en production.', 'error');
-      return;
-    }
-    const targetProfile = DEMO_USERS[userKey];
-    if (!targetProfile) {
-      notifyToast('Profil de démonstration indisponible.', 'error');
-      return;
-    }
-    const nextUser = {
-      ...targetProfile,
-      activeSessionId: `sess-redis-${getSecureRandomAlphanumeric(6)}`,
-      previousSessionRevoked: true,
-    };
-    setCurrentUser(nextUser);
-    addAuditLog(
-      'AUTH_LOGIN_SINGLE_SESSION_REVOKED_PREVIOUS',
-      'Session',
-      nextUser.activeSessionId,
-      'SUCCESS',
-      `Connexion ${nextUser.role} (${nextUser.email}) — Session précédente invalidée dans Redis.`
-    );
-    notifyToast(
-      `Connecté en tant que ${nextUser.firstName} ${nextUser.lastName} [${nextUser.role}] — Session unique active (${nextUser.activeSessionId})`,
-      'success'
-    );
-  };
-
-  const addProduct = (p: Omit<ProductItem, 'id'>) => {
+  const addProduct = async (p: Omit<ProductItem, 'id'>): Promise<ProductItem | null> => {
     if (currentUser.role === 'COMPTABLE') {
       notifyToast('Action refusée : Le rôle Comptable est en lecture seule sur le catalogue produit.', 'error');
-      return;
+      return null;
     }
-    const newProd: ProductItem = { ...p, id: `prod-${Date.now().toString().slice(-4)}` };
-    setProducts((prev) => [newProd, ...prev]);
-    addAuditLog('PRODUCT_CREATED', 'Product', newProd.sku, 'SUCCESS', `Produit ${newProd.sku} ajouté au catalogue.`);
-    notifyToast(`Produit ${newProd.sku} créé avec traductions FR/EN/AR.`, 'success');
+    try {
+      const newProd = await catalogApi.createProduct({
+        sku: p.sku,
+        productType: p.productType,
+        category: p.category,
+        categoryId: p.categoryId,
+        subcategory: p.subcategory,
+        subcategoryId: p.subcategoryId,
+        name: p.name,
+        shortDescription: p.shortDescription,
+        description: p.description,
+        brand: p.brand,
+        manufacturer: p.manufacturer,
+        tags: p.tags,
+        attributes: p.attributes,
+        visibility: p.visibility,
+        unitPrice: p.unitPrice,
+        currency: p.currency,
+        taxRate: p.taxRate,
+        unit: p.unit,
+        stockAvailable: p.stockAvailable,
+        minStockAlert: p.minStockAlert,
+        minOrderQuantity: p.minOrderQuantity,
+        icon3d: p.icon3d,
+        photos: p.photos,
+        gallery: p.gallery,
+        specifications: p.specifications,
+        variants: p.variants,
+        priceTiers: p.priceTiers,
+        technicalDocuments: p.technicalDocuments,
+        originCountry: p.originCountry,
+        incoterm: p.incoterm,
+        leadTimeDays: p.leadTimeDays,
+        originalLanguage: p.originalLanguage,
+        expiresAt: p.expiresAt,
+      });
+      setProducts((prev) => [newProd, ...prev.filter((product) => product.id !== newProd.id)]);
+      addAuditLog('CATALOG_PRODUCT_CREATED', 'CATALOG_PRODUCT', newProd.id, 'SUCCESS', `Produit ${newProd.sku} créé en brouillon serveur.`);
+      notifyToast(`Brouillon ${newProd.sku} enregistré. Soumettez-le à la modération après validation des champs.`, 'success');
+      return newProd;
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de création du produit.', 'error');
+      return null;
+    }
   };
 
-  const updateProductDetails = (
+  const updateProductDetails = async (
     productId: string,
     sku: string,
     unitPrice: string,
     nameFr: string,
     nameAr: string
-  ) => {
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId
-          ? { ...p, sku, unitPrice, name: { ...p.name, fr: nameFr, ar: nameAr } }
-          : p
-      )
-    );
-    addAuditLog('PRODUCT_UPDATED', 'Product', sku, 'SUCCESS', `Fiche produit ${sku} mise à jour.`);
-    notifyToast(`Fiche produit ${sku} enregistrée avec succès.`, 'success');
+  ): Promise<boolean> => {
+    const existing = products.find((product) => product.id === productId);
+    if (!existing) {
+      notifyToast('Produit introuvable dans le catalogue chargé.', 'error');
+      return false;
+    }
+    try {
+      const updated = await catalogApi.updateProduct(productId, {
+        sku,
+        unitPrice,
+        name: { ...existing.name, fr: nameFr, ar: nameAr },
+      });
+      setProducts((prev) => prev.map((product) => product.id === productId ? updated : product));
+      addAuditLog('CATALOG_PRODUCT_UPDATED', 'CATALOG_PRODUCT', productId, 'SUCCESS', `Fiche produit ${sku} mise à jour côté serveur.`);
+      notifyToast(`Fiche produit ${sku} enregistrée.`, 'success');
+      return true;
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de mise à jour du produit.', 'error');
+      return false;
+    }
   };
 
-  const updateProductStock = (productId: string, delta: number, reason: string) => {
+  const updateProductStock = async (productId: string, delta: number, reason: string) => {
     if (currentUser.role === 'COMPTABLE') {
       notifyToast('Action refusée : Le Comptable est en lecture seule (Stage 3) sur les stocks.', 'error');
       return;
     }
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId
-          ? { ...p, stockAvailable: Math.max(0, p.stockAvailable + delta) }
-          : p
-      )
-    );
-    addAuditLog('STOCK_MOVEMENT', 'Product', productId, 'SUCCESS', `Mouvement de stock (${delta > 0 ? '+' : ''}${delta}) : ${reason}`);
-    notifyToast(`Stock mis à jour (${delta > 0 ? '+' : ''}${delta}) — Motif : ${reason}`, 'success');
+    const target = products.find((product) => product.id === productId);
+    if (!target) {
+      notifyToast('Produit introuvable dans le catalogue chargé.', 'error');
+      return;
+    }
+    try {
+      const movement = await stockApi.adjust({
+        productId,
+        deltaAvailable: delta,
+        movementType: delta < 0 ? 'SCRAP_OR_LOSS' : 'INVENTORY_ADJUSTMENT',
+        reason,
+      });
+      setProducts((previous) => previous.map((product) => product.id === productId
+        ? { ...product, stockAvailable: movement.resultingAvailable }
+        : product));
+      setStockMovements((previous) => [movement, ...previous]);
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de mise à jour du stock.', 'error');
+      return;
+    }
+    notifyToast(`Stock et mouvement enregistrés côté serveur (${delta > 0 ? '+' : ''}${delta}) — ${reason}`, 'success');
   };
 
-  const recordInboundStock = (
+  const recordInboundStock = async (
     productId: string,
     quantity: number,
     reason: string,
     referenceDocument?: string,
     batchNumber?: string
-  ) => {
+  ): Promise<boolean> => {
     if (currentUser.role === 'COMPTABLE') {
       notifyToast('Action refusée : Le Comptable est en lecture seule (Stage 3) sur les stocks.', 'error');
-      return;
+      return false;
     }
     if (quantity <= 0) {
       notifyToast('Quantité invalide : la valeur doit être supérieure à zéro.', 'error');
-      return;
+      return false;
     }
     const target = products.find((p) => p.id === productId);
-    if (!target) return;
+    if (!target) {
+      notifyToast('Produit introuvable dans le catalogue chargé.', 'error');
+      return false;
+    }
 
-    const newAvailable = target.stockAvailable + quantity;
-    setProducts((prev) =>
-      prev.map((p) => (p.id === productId ? { ...p, stockAvailable: newAvailable } : p))
-    );
-
-    const movId = `stkm-${Date.now()}`;
-    const movNumber = `MOV-2026-${getSecureRandomInt(100000, 1000000)}`;
-    const newMovement: StockMovementRecord = {
-      id: movId,
-      movementNumber: movNumber,
-      productId: target.id,
-      sku: target.sku,
-      movementType: 'INBOUND_RECEIPT',
-      quantityChange: quantity,
-      resultingAvailable: newAvailable,
-      resultingReserved: target.stockReserved,
-      resultingOrdered: target.stockOrdered || 0,
-      resultingShipped: target.stockShipped || 0,
-      reason,
-      referenceDocument,
-      batchNumber,
-      performedByUserId: currentUser.id,
-      performedByUserName: `${currentUser.firstName} ${currentUser.lastName}`,
-      performedByUserRole: currentUser.role,
-      timestamp: new Date().toISOString(),
-      minStockAlertTriggered: false,
-    };
-
-    setStockMovements((prev) => [newMovement, ...prev]);
-    addAuditLog('STOCK_INBOUND_RECORDED', 'Product', productId, 'SUCCESS', `Entrée de stock (+${quantity}) : ${reason}`);
-    notifyToast(`Entrée de stock de ${quantity} unités enregistrée avec succès.`, 'success');
+    let movement: StockMovementRecord;
+    try {
+      movement = await stockApi.recordInbound({ productId, quantity, reason, referenceDocument, batchNumber });
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de mise à jour du stock.', 'error');
+      return false;
+    }
+    setProducts((prev) => prev.map((p) => (p.id === productId
+      ? { ...p, stockAvailable: movement.resultingAvailable }
+      : p)));
+    setStockMovements((prev) => [movement, ...prev]);
+    notifyToast(`Entrée de ${quantity} unités et mouvement enregistrés côté serveur.`, 'success');
+    return true;
   };
 
-  const adjustStockManual = (
+  const adjustStockManual = async (
     productId: string,
     delta: number,
     reason: string,
     movementType: StockMovementType = 'INVENTORY_ADJUSTMENT'
-  ) => {
+  ): Promise<boolean> => {
     if (currentUser.role === 'COMPTABLE') {
       notifyToast('Action refusée : Le Comptable est en lecture seule (Stage 3) sur les stocks.', 'error');
-      return;
+      return false;
     }
     const target = products.find((p) => p.id === productId);
-    if (!target) return;
+    if (!target) {
+      notifyToast('Produit introuvable dans le catalogue chargé.', 'error');
+      return false;
+    }
 
     const newAvailable = target.stockAvailable + delta;
     if (newAvailable < 0) {
       notifyToast('Erreur : le stock disponible résultant ne peut pas être négatif.', 'error');
-      return;
+      return false;
     }
 
-    setProducts((prev) =>
-      prev.map((p) => (p.id === productId ? { ...p, stockAvailable: newAvailable } : p))
-    );
-
-    const movId = `stkm-${Date.now()}`;
-    const newMovement: StockMovementRecord = {
-      id: movId,
-      movementNumber: `MOV-2026-${getSecureRandomInt(100000, 1000000)}`,
-      productId: target.id,
-      sku: target.sku,
-      movementType,
-      quantityChange: delta,
-      resultingAvailable: newAvailable,
-      resultingReserved: target.stockReserved,
-      resultingOrdered: target.stockOrdered || 0,
-      resultingShipped: target.stockShipped || 0,
-      reason,
-      performedByUserId: currentUser.id,
-      performedByUserName: `${currentUser.firstName} ${currentUser.lastName}`,
-      performedByUserRole: currentUser.role,
-      timestamp: new Date().toISOString(),
-      minStockAlertTriggered: newAvailable <= target.minStockAlert,
-    };
-
-    setStockMovements((prev) => [newMovement, ...prev]);
-    addAuditLog('STOCK_ADJUSTMENT', 'Product', productId, 'SUCCESS', `Ajustement de stock (${delta > 0 ? '+' : ''}${delta}) : ${reason}`);
-    notifyToast(`Ajustement appliqué (${delta > 0 ? '+' : ''}${delta}) : ${reason}`, 'success');
+    let movement: StockMovementRecord;
+    try {
+      movement = await stockApi.adjust({
+        productId,
+        deltaAvailable: delta,
+        movementType,
+        reason,
+      });
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de mise à jour du stock.', 'error');
+      return false;
+    }
+    setProducts((prev) => prev.map((p) => (p.id === productId
+      ? { ...p, stockAvailable: movement.resultingAvailable }
+      : p)));
+    setStockMovements((prev) => [movement, ...prev]);
+    notifyToast(`Stock et mouvement enregistrés côté serveur (${delta > 0 ? '+' : ''}${delta}) : ${reason}`, 'success');
+    return true;
   };
 
   const createInventorySession = (title: string, notes?: string): PhysicalInventorySession | null => {
@@ -3040,45 +2939,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notifyToast(`Session d'inventaire ${sess.sessionNumber} rapprochée et clôturée.`, 'success');
   };
 
-  const archiveProduct = (productId: string) => {
-    setProducts((prev) =>
-      prev.map((p) => (p.id === productId ? { ...p, isPublished: false } : p))
-    );
-    addAuditLog('PRODUCT_ARCHIVED', 'Product', productId, 'SUCCESS', `Produit ${productId} archivé.`);
-    notifyToast(`Produit archivé avec succès.`, 'info');
+  const archiveProduct = async (productId: string) => {
+    try {
+      const archived = await catalogApi.archiveProduct(productId);
+      setProducts((prev) => prev.map((product) => product.id === productId ? archived : product));
+      addAuditLog('CATALOG_PRODUCT_ARCHIVED', 'CATALOG_PRODUCT', productId, 'SUCCESS', `Produit ${productId} archivé côté serveur.`);
+      notifyToast('Produit archivé avec succès.', 'info');
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec d’archivage du produit.', 'error');
+    }
   };
 
-  const deleteProduct = (productId: string): { ok: boolean; message: string } => {
+  const deleteProduct = async (productId: string): Promise<{ ok: boolean; message: string }> => {
     const isReferenced = orders.some(
       (o) =>
         ['PENDING', 'ACCEPTED', 'PREPARING', 'SHIPPED'].includes(o.status) &&
         o.items.some((it) => it.productId === productId)
     );
     if (isReferenced) {
-      archiveProduct(productId);
+      await archiveProduct(productId);
       return {
         ok: false,
         message: 'Le produit est référencé dans des commandes en cours. Il a été archivé pour respecter les règles d’intégrité.',
       };
     }
-    setProducts((prev) => prev.filter((p) => p.id !== productId));
-    addAuditLog('PRODUCT_DELETED', 'Product', productId, 'SUCCESS', `Produit ${productId} supprimé définitivement.`);
-    notifyToast('Produit supprimé du catalogue.', 'success');
-    return { ok: true, message: 'Produit supprimé avec succès.' };
+    try {
+      const result = await catalogApi.deleteProduct(productId);
+      setProducts((prev) => prev.filter((product) => product.id !== productId));
+      addAuditLog('CATALOG_PRODUCT_SOFT_DELETED', 'CATALOG_PRODUCT', productId, 'SUCCESS', `Produit ${productId} supprimé logiquement.`);
+      notifyToast(result.message, 'success');
+      return { ok: true, message: result.message };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Échec de suppression du produit.';
+      notifyToast(message, 'error');
+      return { ok: false, message };
+    }
   };
 
-  const importProductsBulk = (items: Omit<ProductItem, 'id'>[]): number => {
-    const newItems: ProductItem[] = items.map((it, idx) => ({
-      ...it,
-      id: `prod-bulk-${Date.now()}-${idx}`,
-    }));
-    setProducts((prev) => [...newItems, ...prev]);
-    addAuditLog('PRODUCTS_BULK_IMPORTED', 'Product', `${items.length} items`, 'SUCCESS', `${items.length} produits importés en masse.`);
-    notifyToast(`${items.length} produits importés avec succès dans le catalogue.`, 'success');
-    return newItems.length;
+  const importProductsBulk = async (items: Partial<ProductItem>[]): Promise<number> => {
+    try {
+      const result = await catalogApi.importProducts(items);
+      setProducts((previous) => [...result.importedProducts, ...previous]);
+      addAuditLog('CATALOG_PRODUCTS_BULK_IMPORTED', 'CATALOG_PRODUCT', `${result.successfulImports} items`, 'SUCCESS', `${result.successfulImports} produits importés côté serveur.`);
+      if (result.failedImports > 0) {
+        const firstError = result.errors[0];
+        notifyToast(
+          `${result.successfulImports} importés; ${result.failedImports} rejetés.${firstError ? ` Ligne ${firstError.row}: ${firstError.error}` : ''}`,
+          'warning'
+        );
+      } else {
+        notifyToast(`${result.successfulImports} produits importés en brouillon.`, 'success');
+      }
+      return result.successfulImports;
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de l’import catalogue.', 'error');
+      return 0;
+    }
   };
 
-  const addCategory = (cat: {
+  const addCategory = async (cat: {
     code: string;
     name: Record<Locale, string>;
     description: Record<Locale, string>;
@@ -3087,84 +3006,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     imageUrl?: string;
     displayOrder?: number;
   }) => {
-    const id = `cat-${cat.code.toLowerCase().replace(/[^a-z0-9]/g, '-')}-${Date.now().toString().slice(-4)}`;
-    const record: ProductCategoryRecord = {
-      id,
-      code: cat.code.toUpperCase(),
-      name: cat.name,
-      description: cat.description,
-      parentCategoryId: cat.parentCategoryId,
-      icon3d: cat.icon3d || 'pallet-load',
-      imageUrl: cat.imageUrl,
-      displayOrder: cat.displayOrder || categories.length + 1,
-      isActive: true,
-    };
-    setCategories((prev) => {
-      if (cat.parentCategoryId) {
-        return prev.map((c) =>
-          c.id === cat.parentCategoryId
-            ? { ...c, subcategories: [...(c.subcategories || []), record] }
-            : c
-        );
-      }
-      return [...prev, record];
-    });
-    notifyToast(`Catégorie ${record.name[locale] || record.code} créée avec succès.`, 'success');
-  };
-
-  const updateCategory = (id: string, updates: Partial<ProductCategoryRecord>) => {
-    setCategories((prev) =>
-      prev.map((c) => {
-        if (c.id === id) {
-          return { ...c, ...updates };
+    try {
+      const record = await catalogApi.createCategory(cat);
+      setCategories((previous) => {
+        if (record.parentCategoryId) {
+          return previous.map((category) => category.id === record.parentCategoryId
+            ? { ...category, subcategories: [...(category.subcategories || []), record] }
+            : category);
         }
-        if (c.subcategories) {
-          return {
-            ...c,
-            subcategories: c.subcategories.map((sub) =>
-              sub.id === id ? { ...sub, ...updates } : sub
-            ),
-          };
-        }
-        return c;
-      })
-    );
-    notifyToast('Catégorie mise à jour.', 'success');
+        return [...previous, record];
+      });
+      notifyToast(`Catégorie ${record.name[locale] || record.code} créée côté serveur.`, 'success');
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de création de la catégorie.', 'error');
+    }
   };
 
-  const deleteCategory = (id: string): { ok: boolean; message: string } => {
-    const cat = categories.find((c) => c.id === id);
-    if (cat?.subcategories && cat.subcategories.length > 0) {
-      notifyToast('Impossible de supprimer une catégorie contenant des sous-catégories.', 'error');
-      return { ok: false, message: 'La catégorie possède des sous-catégories.' };
+  const updateCategory = async (id: string, updates: Partial<ProductCategoryRecord>) => {
+    try {
+      const updated = await catalogApi.updateCategory(id, updates);
+      setCategories((previous) => previous.map((category) => category.id === id
+        ? updated
+        : {
+            ...category,
+            subcategories: category.subcategories?.map((subcategory) => subcategory.id === id ? updated : subcategory),
+          }));
+      notifyToast('Catégorie mise à jour côté serveur.', 'success');
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de mise à jour de la catégorie.', 'error');
     }
-    const isLinked = products.some((p) => p.categoryId === id || p.category === cat?.code);
-    if (isLinked) {
-      notifyToast('Impossible de supprimer une catégorie liée à des produits du catalogue.', 'error');
-      return { ok: false, message: 'Des produits sont rattachés à cette catégorie.' };
-    }
-    setCategories((prev) =>
-      prev
-        .filter((c) => c.id !== id)
-        .map((c) => ({
-          ...c,
-          subcategories: c.subcategories?.filter((sub) => sub.id !== id),
-        }))
-    );
-    notifyToast('Catégorie supprimée avec succès.', 'success');
-    return { ok: true, message: 'Catégorie supprimée.' };
   };
 
-  const toggleCatalogFavorite = (productId: string) => {
-    setCatalogFavorites((prev) => {
-      const exists = prev.includes(productId);
-      const next = exists ? prev.filter((id) => id !== productId) : [...prev, productId];
+  const deleteCategory = async (id: string): Promise<{ ok: boolean; message: string }> => {
+    try {
+      const archived = await catalogApi.archiveCategory(id);
+      setCategories((previous) => previous.map((category) => category.id === id
+        ? archived
+        : {
+            ...category,
+            subcategories: category.subcategories?.map((subcategory) => subcategory.id === id ? archived : subcategory),
+          }));
+      notifyToast('Catégorie archivée sans supprimer ses produits historiques.', 'success');
+      return { ok: true, message: 'Catégorie archivée.' };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Échec d’archivage de la catégorie.';
+      notifyToast(message, 'error');
+      return { ok: false, message };
+    }
+  };
+
+  const toggleCatalogFavorite = async (productId: string) => {
+    try {
+      const result = await catalogApi.toggleFavorite(productId);
+      setCatalogFavorites((previous) => result.isFavorite
+        ? [...new Set([...previous, productId])]
+        : previous.filter((id) => id !== productId));
       notifyToast(
-        exists ? 'Produit retiré des favoris.' : 'Produit ajouté à votre liste d’envies B2B !',
+        result.isFavorite ? 'Produit ajouté à votre liste d’envies B2B !' : 'Produit retiré des favoris.',
         'info'
       );
-      return next;
-    });
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de mise à jour des favoris.', 'error');
+    }
   };
 
   const isCatalogFavorite = (productId: string): boolean => {
@@ -3190,72 +3093,78 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notifyToast('Comparateur réinitialisé.', 'info');
   };
 
-  const moderateProduct = (productId: string, action: 'APPROVE' | 'REJECT', reason?: string) => {
+  const moderateProduct = async (productId: string, action: 'APPROVE' | 'REJECT', reason?: string) => {
     if (action === 'REJECT' && !reason?.trim()) {
       notifyToast('Le motif de rejet est obligatoire.', 'error');
       return;
     }
-    setProducts((prev) =>
-      prev.map((p) => {
-        if (p.id !== productId) return p;
-        if (action === 'APPROVE') {
-          return {
-            ...p,
-            status: 'PUBLISHED',
-            isPublished: true,
-            adminRejectionReason: undefined,
-          };
-        } else {
-          return {
-            ...p,
-            status: 'DRAFT',
-            isPublished: false,
-            adminRejectionReason: reason,
-          };
-        }
-      })
-    );
-    notifyToast(
-      action === 'APPROVE'
-        ? `Produit ${productId} validé et publié au catalogue.`
-        : `Produit ${productId} rejeté avec motif envoyé au fournisseur.`,
-      action === 'APPROVE' ? 'success' : 'warning'
-    );
+    try {
+      const updated = await catalogApi.moderateProduct(productId, action, reason);
+      setProducts((previous) => previous.map((product) => product.id === productId ? updated : product));
+      notifyToast(
+        action === 'APPROVE'
+          ? `Produit ${productId} approuvé et publié.`
+          : `Produit ${productId} rejeté avec motif.`,
+        action === 'APPROVE' ? 'success' : 'warning'
+      );
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de modération du produit.', 'error');
+    }
   };
 
-  const reportProduct = (productId: string, reason: string) => {
+  const submitCatalogProduct = async (productId: string): Promise<boolean> => {
+    try {
+      const result = await catalogApi.submitProduct(productId);
+      setProducts((previous) => previous.map((product) =>
+        product.id === productId ? result.product : product
+      ));
+      if (result.missingFields.length > 0) {
+        notifyToast(`Fiche incomplète : ${result.missingFields.join(', ')}.`, 'warning');
+        return false;
+      }
+      notifyToast('Produit soumis à la modération. Vous serez informé de la décision.', 'success');
+      return true;
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de soumission du produit.', 'error');
+      return false;
+    }
+  };
+
+  const reportProduct = async (productId: string, reason: string) => {
     if (!reason.trim()) {
       notifyToast('Veuillez préciser le motif du signalement.', 'error');
       return;
     }
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId ? { ...p, isReported: true, reportReason: reason } : p
-      )
-    );
-    notifyToast('Produit signalé aux administrateurs pour vérification.', 'info');
+    try {
+      const updated = await catalogApi.reportProduct(productId, reason);
+      setProducts((previous) => previous.map((product) => product.id === productId ? updated : product));
+      notifyToast('Produit signalé aux administrateurs pour vérification.', 'info');
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec du signalement.', 'error');
+    }
   };
 
-  const suspendProduct = (productId: string, reason: string) => {
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId
-          ? { ...p, status: 'SUSPENDED', isPublished: false, adminRejectionReason: reason }
-          : p
-      )
-    );
-    notifyToast(`Produit ${productId} suspendu par l'administration.`, 'warning');
+  const suspendProduct = async (productId: string, reason: string) => {
+    try {
+      const suspended = await catalogApi.suspendProduct(productId, reason);
+      setProducts((previous) => previous.map((product) => product.id === productId ? suspended : product));
+      notifyToast(`Produit ${productId} suspendu par l'administration.`, 'warning');
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de suspension du produit.', 'error');
+    }
   };
 
-  const updateProductQuick = (productId: string, stock: number, price: string) => {
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId
-          ? { ...p, stockAvailable: Math.max(0, stock), unitPrice: price }
-          : p
-      )
-    );
-    notifyToast('Prix et stock mis à jour instantanément.', 'success');
+  const updateProductQuick = async (productId: string, stock: number, price: string) => {
+    try {
+      const updated = await catalogApi.quickUpdateProduct(productId, {
+        stockAvailable: Math.max(0, stock),
+        unitPrice: price,
+      });
+      setProducts((previous) => previous.map((product) => product.id === productId ? updated : product));
+      notifyToast('Prix et stock mis à jour côté serveur.', 'success');
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Échec de mise à jour du prix et du stock.', 'error');
+    }
   };
 
   const addToCart = (product: ProductItem, qty = 1) => {
@@ -3787,24 +3696,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notifyToast(`Facture ${inv.invoiceNumber} payée et rapprochée (Idempotence Webhook vérifiée)`, 'success');
   };
 
-  const updateShipmentStatus = (shipmentId: string, status: ShipmentStatus, podSign = false) => {
-    setShipments((prev) =>
-      prev.map((s) =>
-        s.id === shipmentId
-          ? {
-              ...s,
-              status,
-              podSigned: podSign || s.podSigned || status === 'DELIVERED',
-              podTimestamp:
-                podSign || status === 'DELIVERED'
-                  ? new Date().toISOString().replace('T', ' ').slice(0, 16)
-                  : s.podTimestamp,
-            }
-          : s
-      )
-    );
-    addAuditLog('SHIPMENT_STATUS_UPDATED', 'Shipment', shipmentId, 'SUCCESS', `Statut expédition : ${status}`);
-    notifyToast(`Expédition mise à jour : ${status}`, 'success');
+  const updateShipmentStatus = (shipmentId: string, status: ShipmentStatus) => {
+    void logisticsApi
+      .updateShipmentStatus(shipmentId, status)
+      .then((updatedShipment) => {
+        setShipments((previous) =>
+          previous.map((shipment) => (shipment.id === updatedShipment.id ? updatedShipment : shipment))
+        );
+        notifyToast(`Expédition mise à jour : ${updatedShipment.status}`, 'success');
+      })
+      .catch((error: unknown) => {
+        notifyToast(error instanceof Error ? error.message : 'Impossible de mettre à jour l’expédition.', 'error');
+      });
   };
 
   const reportIncident = (
@@ -3813,54 +3716,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     description: string,
     severity: IncidentRecord['severity']
   ) => {
-    const shp = shipments.find((s) => s.id === shipmentId);
-    const inc: IncidentRecord = {
-      id: `inc-${Date.now()}`,
-      shipmentId,
-      trackingNumber: shp?.trackingNumber ?? 'TRK-2026',
-      carrierId: currentUser.id,
-      title,
-      description,
-      severity,
-      status: 'OPEN',
-      reportedAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
-    };
-    setIncidents((prev) => [inc, ...prev]);
-    addAuditLog('LOGISTICS_INCIDENT_REPORTED', 'Shipment', inc.trackingNumber, 'WARNING', `Incident signalé : ${title}`);
-    notifyToast(`Incident logistique enregistré sur ${inc.trackingNumber}`, 'warning');
+    void logisticsApi
+      .reportIncident({ shipmentId, title, description, severity })
+      .then((incident) => {
+        setIncidents((previous) => [incident, ...previous]);
+        notifyToast(`Incident enregistré sur ${incident.trackingNumber}.`, 'warning');
+      })
+      .catch((error: unknown) => {
+        notifyToast(error instanceof Error ? error.message : 'Impossible d’enregistrer l’incident.', 'error');
+      });
   };
 
   const respondToMission = (missionId: string, accept: boolean, rejectionReason?: string) => {
-    const mis = missions.find((m) => m.id === missionId);
-    if (!mis) return;
-    try {
-      const { updatedMission, createdShipment } = LogisticsEngine.respondToMission(mis, accept, rejectionReason);
-      setMissions((prev) => prev.map((m) => (m.id === missionId ? updatedMission : m)));
-      if (createdShipment) {
-        setShipments((prev) => [createdShipment, ...prev]);
-        setWaypoints((prev) => ({
-          ...prev,
-          [createdShipment.trackingNumber]: INITIAL_SHIPMENT_WAYPOINTS['SHP-2026-8819'] ?? [],
-        }));
-      }
-      addAuditLog(
-        accept ? 'LOGISTICS_MISSION_ACCEPTED' : 'LOGISTICS_MISSION_REFUSED',
-        'LogisticsMission',
-        missionId,
-        'SUCCESS',
-        accept
-          ? `Mission ${mis.id} acceptée par ${currentUser.companyName}. Expédition ${createdShipment?.trackingNumber} créée.`
-          : `Mission ${mis.id} refusée par ${currentUser.companyName}. Motif : ${rejectionReason}`
-      );
-      notifyToast(
-        accept
-          ? `Mission ${mis.id} acceptée avec succès ! Expédition ${createdShipment?.trackingNumber} générée.`
-          : `Mission refusée avec motif motivé enregistré.`,
-        accept ? 'success' : 'info'
-      );
-    } catch (err) {
-      notifyToast(err instanceof Error ? err.message : 'Erreur mission', 'error');
-    }
+    void logisticsApi
+      .respondToMission(missionId, accept, rejectionReason)
+      .then(({ updatedMission, createdShipment }) => {
+        setMissions((previous) =>
+          previous.map((mission) => (mission.id === missionId ? updatedMission : mission))
+        );
+        if (createdShipment) {
+          setShipments((previous) => [createdShipment, ...previous]);
+        }
+        notifyToast(
+          accept
+            ? `Mission acceptée. Expédition ${createdShipment?.trackingNumber ?? 'créée'}`
+            : 'Refus de mission enregistré.',
+          accept ? 'success' : 'info'
+        );
+      })
+      .catch((error: unknown) => {
+        notifyToast(error instanceof Error ? error.message : 'Impossible de traiter cette mission.', 'error');
+      });
   };
 
   const createLogisticsMission = (orderId: string, carrierId = 'usr-trans-01', isColdChain = false): LogisticsMissionRecord | null => {
@@ -3883,36 +3769,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const recordProofOfDelivery = (shipmentId: string, podData: ProofOfDeliveryData) => {
-    const shp = shipments.find((s) => s.id === shipmentId);
-    if (!shp) return;
-    const ord = orders.find((o) => o.id === shp.orderId || o.orderNumber === shp.orderNumber) ?? orders[0];
-    try {
-      const { updatedShipment, updatedOrder, podCertifiedRecord } = LogisticsEngine.recordProofOfDelivery(shp, ord, podData);
-      setShipments((prev) => prev.map((s) => (s.id === shipmentId ? updatedShipment : s)));
-      setOrders((prev) => prev.map((o) => (o.id === ord.id ? updatedOrder : o)));
-      addAuditLog(
-        'LOGISTICS_POD_CERTIFIED',
-        'Shipment',
-        shp.trackingNumber,
-        'SUCCESS',
-        `Preuve de livraison émargée par ${podData.recipientFullName} (${podCertifiedRecord.certificationSha256}).`
-      );
-      setNotificationsList((prev) => [
-        {
-          id: `notif-pod-${Date.now()}`,
-          cat: 'LOGISTIQUE',
-          title: `Preuve de Livraison (POD) Certifiée — ${shp.trackingNumber}`,
-          msg: `Marchandises livrées à ${podData.recipientFullName}. Certificat électronique scellé.`,
-          icon: 'air-freight',
-          isRead: false,
-          timestamp: 'À l’instant',
-        },
-        ...prev,
-      ]);
-      notifyToast(`Preuve de Livraison POD signée et certifiée (${podCertifiedRecord.certificationSha256}) !`, 'success');
-    } catch (err) {
-      notifyToast(err instanceof Error ? err.message : 'Erreur validation POD', 'error');
-    }
+    const { shipmentId: _shipmentId, ...proof } = podData;
+    void logisticsApi
+      .submitProofOfDelivery(shipmentId, proof)
+      .then(({ updatedShipment, updatedOrder, podCertifiedRecord }) => {
+        setShipments((previous) =>
+          previous.map((shipment) => (shipment.id === updatedShipment.id ? updatedShipment : shipment))
+        );
+        setOrders((previous) =>
+          previous.map((order) => (order.id === updatedOrder.id ? updatedOrder : order))
+        );
+        notifyToast(
+          `Preuve de livraison enregistrée (${podCertifiedRecord.certificationSha256 ?? 'sceau en attente'}).`,
+          'success'
+        );
+      })
+      .catch((error: unknown) => {
+        notifyToast(error instanceof Error ? error.message : 'Impossible de valider la preuve de livraison.', 'error');
+      });
   };
 
   const addVehicle = (v: Omit<VehicleRecord, 'id'>) => {
@@ -3931,138 +3805,126 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notifyToast(`Statut du véhicule mis à jour : ${status}`, 'info');
   };
 
-  const resolveIncident = (incidentId: string) => {
-    setIncidents((prev) => prev.map((i) => (i.id === incidentId ? { ...i, status: 'RESOLVED' } : i)));
-    addAuditLog('LOGISTICS_INCIDENT_RESOLVED', 'Incident', incidentId, 'SUCCESS', `Incident logistique résolu.`);
-    notifyToast(`Incident logistique résolu.`, 'success');
+  const resolveIncident = (incidentId: string, resolutionNotes: string) => {
+    void logisticsApi
+      .resolveIncident(incidentId, resolutionNotes)
+      .then(async (incident) => {
+        setIncidents((previous) =>
+          previous.map((current) => (current.id === incident.id ? incident : current))
+        );
+        const refreshedShipments = await logisticsApi.listShipments();
+        setShipments(refreshedShipments);
+        notifyToast('Incident résolu et historisé.', 'success');
+      })
+      .catch((error: unknown) => {
+        notifyToast(error instanceof Error ? error.message : 'Impossible de résoudre l’incident.', 'error');
+      });
   };
 
-  const uploadKycDocumentForDossier = (
+  const uploadKycDocumentForDossier = async (
     dossierId: string,
     docType: string,
-    fileName: string,
-    fileSizeBytes?: number
-  ) => {
+    file: File
+  ): Promise<void> => {
     try {
-      const targetDossier: KYCDossier | undefined =
-        kycDossiers.find((d) => d.id === dossierId) ?? kycDossiers[0];
+      const targetDossier = kycDossiers.find((d) => d.id === dossierId);
       if (!targetDossier) {
-        notifyToast('Aucun dossier KYC actif disponible pour le téléversement.', 'warning');
-        return;
+        throw new Error('Aucun dossier KYC actif disponible pour le téléversement.');
       }
-      const { documentItem } = encryptAndStoreKycDocument({
-        dossierId: targetDossier.id,
-        actorType: targetDossier.actorType,
-        docType,
-        fileName,
-        fileSizeBytes,
+      if (file.size === 0 || file.size > 10 * 1024 * 1024) {
+        throw new Error('Le fichier doit contenir au moins un octet et ne pas dépasser 10 Mo.');
+      }
+
+      const csrf = await requestData<{ csrfToken: string }>('/api/v1/auth/csrf-token');
+      const query = new URLSearchParams({ docType, fileName: file.name });
+      const response = await fetch(
+        `/api/v1/kyc/${encodeURIComponent(dossierId)}/documents?${query.toString()}`,
+        {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/octet-stream',
+            'X-CSRF-Token': csrf.csrfToken,
+          },
+          credentials: 'include',
+          body: file,
+        }
+      );
+      const payload = (await response.json()) as {
+        data?: { dossier?: KYCDossier };
+        error?: { message?: string };
+      };
+      if (!response.ok || !payload.data?.dossier) {
+        throw new Error(payload.error?.message || `Échec du dépôt KYC (${response.status}).`);
+      }
+      const updatedDossier = payload.data.dossier;
+      setKycDossiers((previous) =>
+        previous.map((dossier) => (dossier.id === updatedDossier.id ? updatedDossier : dossier))
+      );
+      void refreshPersistedNotifications().catch((error: unknown) => {
+        notifyToast(
+          error instanceof Error ? error.message : 'Le document est déposé, mais les notifications n’ont pas été actualisées.',
+          'warning'
+        );
       });
 
-      const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
-
-      setKycDossiers((prev) =>
-        prev.map((dos) => {
-          if (dos.id !== targetDossier.id) return dos;
-          const updatedDocs = [
-            ...dos.documents.filter((existing) => existing.docType !== docType),
-            {
-              id: documentItem.id,
-              docType: documentItem.docType,
-              label: documentItem.label,
-              fileName: documentItem.fileName,
-              uploadedAt: documentItem.uploadedAt,
-              sha256: documentItem.sha256,
-              encryptionKeyId: documentItem.encryptionKeyId,
-              status: 'UPLOADED' as const,
-              mimeType: documentItem.encryptedMeta.mimeType,
-              fileSizeBytes: documentItem.encryptedMeta.fileSizeBytes,
-              encryptedVaultUri: documentItem.encryptedMeta.encryptedVaultUri,
-              ivHex: documentItem.encryptedMeta.ivHex,
-              authTagHex: documentItem.encryptedMeta.authTagHex,
-              virusScanStatus: documentItem.encryptedMeta.virusScanStatus,
-            },
-          ];
-
-          const completion = checkMandatoryKycCompletion(dos.actorType, updatedDocs);
-          const nextStatus =
-            completion.allMandatoryUploaded && dos.status !== 'VALIDATED'
-              ? 'SUBMITTED_IN_TIME_PENDING_REVIEW'
-              : dos.status === 'COMPLEMENT_REQUESTED'
-              ? 'SUBMITTED_IN_TIME_PENDING_REVIEW'
-              : dos.status;
-
-          const histEntry = {
-            id: `khist-${Date.now()}`,
-            timestamp: nowStr,
-            actorName: `${currentUser.firstName} ${currentUser.lastName}`,
-            actorRole: currentUser.role,
-            action: completion.allMandatoryUploaded
-              ? 'ALL_MANDATORY_SUBMITTED_IN_TIME'
-              : 'DOCUMENT_UPLOADED_ENCRYPTED',
-            summary: `Pièce [${docType}] (${fileName}) chiffrée AES-256-GCM (SHA-256: ${documentItem.sha256.slice(
-              0,
-              16
-            )}...). Complétude obligatoire : ${completion.uploadedMandatory}/${completion.totalMandatory}.`,
-          };
-
-          return {
-            ...dos,
-            status: nextStatus,
-            submittedAt: completion.allMandatoryUploaded ? dos.submittedAt ?? nowStr : dos.submittedAt,
-            documents: updatedDocs,
-            history: [histEntry, ...(dos.history ?? [])],
-          };
-        })
-      );
-
-      setNotificationsList((prev) => [
-        {
-          id: `notif-kyc-up-${Date.now()}`,
-          cat: 'KYC',
-          title: `Dépôt KYC chiffré : ${docType}`,
-          msg: `Fichier "${fileName}" chiffré AES-256-GCM et déposé sur le coffre S3/MinIO pour ${targetDossier.companyName}.`,
-          icon: 'customs-stamp',
-          isRead: false,
-          timestamp: 'À l’instant',
-        },
-        ...prev,
-      ]);
-
-      addAuditLog(
-        'KYC_DOCUMENT_UPLOADED_ENCRYPTED',
-        'KYC',
-        `${targetDossier.id}:${docType}`,
-        'SUCCESS',
-        `Pièce ${fileName} chiffrée AES-256-GCM (${documentItem.encryptionKeyId}). Scan AV: CLEAN.`
-      );
       notifyToast(
-        `Pièce ${docType} (${fileName}) chiffrée AES-256-GCM et déposée avec succès !`,
+        `Pièce ${docType} (${file.name}) contrôlée et déposée avec succès.`,
         'success'
       );
-    } catch (err) {
-      const msg =
-        err instanceof Error && err.message === 'KYC_SECURITY_MALICIOUS_FILE_EXTENSION'
-          ? 'Sécurité Antivirus : Extension de fichier exécutable/script interdite.'
-          : 'Erreur lors du téléversement KYC (taille max 10 Mo, formats PDF/JPG/PNG).';
-      notifyToast(msg, 'error');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Erreur lors du téléversement KYC.';
+      notifyToast(message, 'error');
+      throw error;
     }
   };
 
-  const submitClientKYCDocument = (docType: string, fileName: string) => {
+  const submitClientKYCDocument = async (docType: string, file: File): Promise<void> => {
     const clientDossier: KYCDossier | undefined =
-      kycDossiers.find((d) => d.userId === currentUser.id) ?? kycDossiers[0];
+      kycDossiers.find(
+        (d) => d.actorType === 'CLIENT' && d.organizationId === currentUser.organizationId
+      ) ??
+      kycDossiers.find(
+        (d) => d.actorType === 'CLIENT' && d.userId === currentUser.id && !d.organizationId
+      );
     if (!clientDossier) {
-      notifyToast('Aucun dossier KYC actif disponible pour le téléversement.', 'warning');
-      return;
+      throw new Error('Aucun dossier KYC actif disponible pour le téléversement.');
     }
-    uploadKycDocumentForDossier(clientDossier.id, docType, fileName);
+    await uploadKycDocumentForDossier(clientDossier.id, docType, file);
   };
 
-  const reviewKYCDossier = (
+  const submitKycDossier = async (dossierId: string): Promise<boolean> => {
+    try {
+      const { dossier } = await requestData<{ dossier: KYCDossier }>(
+        `/api/v1/kyc/${encodeURIComponent(dossierId)}/submit`,
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+        }
+      );
+      setKycDossiers((previous) =>
+        previous.map((item) => (item.id === dossier.id ? dossier : item))
+      );
+      void refreshPersistedNotifications().catch((error: unknown) => {
+        notifyToast(
+          error instanceof Error ? error.message : t('kyc.submit.notificationRefreshError'),
+          'warning'
+        );
+      });
+      notifyToast(t('kyc.submit.success'), 'success');
+      return true;
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : t('kyc.submit.error'), 'error');
+      return false;
+    }
+  };
+
+  const reviewKYCDossier = async (
     dossierId: string,
     decision: 'VALIDATED' | 'REJECTED' | 'COMPLEMENT_REQUESTED' | 'REACTIVATE',
-    reason?: string
-  ) => {
+    reason?: string,
+    complementDocs: string[] = []
+  ): Promise<boolean> => {
     if (currentUser.role !== 'ADMIN') {
       addAuditLog(
         'KYC_DECISION_DENIED_NON_ADMIN',
@@ -4075,7 +3937,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'Interdit (Chapitre 6.3) : Seul un Administrateur autorisé peut valider, rejeter, demander un complément ou réactiver un compte.',
         'error'
       );
-      return;
+      return false;
     }
 
     if (
@@ -4086,218 +3948,111 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'Un motif explicite (au moins 5 caractères) est obligatoire pour un rejet ou une demande de complément KYC.',
         'error'
       );
-      return;
+      return false;
     }
 
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    const adminFullName = `${currentUser.firstName} ${currentUser.lastName}`;
+    const endpoint =
+      decision === 'REACTIVATE'
+        ? `/api/v1/kyc/${encodeURIComponent(dossierId)}/reactivate`
+        : decision === 'COMPLEMENT_REQUESTED'
+          ? `/api/v1/kyc/${encodeURIComponent(dossierId)}/complements`
+          : `/api/v1/kyc/${encodeURIComponent(dossierId)}/decision`;
+    const body =
+      decision === 'COMPLEMENT_REQUESTED'
+        ? { complementDocs, reason }
+        : decision === 'REACTIVATE'
+          ? { reason }
+          : { decision, reason };
 
-    setKycDossiers((prev) =>
-      prev.map((d) => {
-        if (d.id !== dossierId) return d;
-        const nextStatus =
-          decision === 'REACTIVATE' ? 'SUBMITTED_IN_TIME_PENDING_REVIEW' : decision;
-
-        const histAction =
-          decision === 'VALIDATED'
-            ? 'ADMIN_VALIDATED'
-            : decision === 'REJECTED'
-            ? 'ADMIN_REJECTED_WITH_REASON'
-            : decision === 'COMPLEMENT_REQUESTED'
-            ? 'ADMIN_COMPLEMENT_REQUESTED'
-            : 'ADMIN_ACCOUNT_REACTIVATED';
-
-        const histSummary =
-          decision === 'VALIDATED'
-            ? `Dossier KYC validé par ${adminFullName}.`
-            : decision === 'REJECTED'
-            ? `Dossier KYC rejeté par ${adminFullName} — Motif : ${reason}`
-            : decision === 'COMPLEMENT_REQUESTED'
-            ? `Demande de complément émise par ${adminFullName} : ${reason}`
-            : `Compte réactivé par ${adminFullName} (${reason ?? 'Réactivation administrative'}).`;
-
-        const updatedDocs =
-          decision === 'VALIDATED'
-            ? d.documents.map((doc) => ({ ...doc, status: 'VALIDATED' as const }))
-            : d.documents;
-
-        return {
-          ...d,
-          status: nextStatus,
-          reviewedAt: nowStr,
-          reviewedBy: adminFullName,
-          rejectionReason: decision === 'REJECTED' ? reason : d.rejectionReason,
-          complementReason: decision === 'COMPLEMENT_REQUESTED' ? reason : d.complementReason,
-          reactivatedAt: decision === 'REACTIVATE' ? nowStr : d.reactivatedAt,
-          reactivatedBy: decision === 'REACTIVATE' ? adminFullName : d.reactivatedBy,
-          documents: updatedDocs,
-          adminComments: reason
-            ? [
-                {
-                  id: `kcom-${Date.now()}`,
-                  authorEmail: currentUser.email,
-                  authorName: adminFullName,
-                  createdAt: nowStr,
-                  comment: `[${decision}] ${reason}`,
-                  visibility: 'SHARED_WITH_APPLICANT',
-                },
-                ...(d.adminComments ?? []),
-              ]
-            : d.adminComments,
-          history: [
-            {
-              id: `khist-${Date.now()}`,
-              timestamp: nowStr,
-              actorName: adminFullName,
-              actorRole: 'ADMIN',
-              action: histAction,
-              summary: histSummary,
-            },
-            ...(d.history ?? []),
-          ],
-        };
-      })
-    );
-
-    setNotificationsList((prev) => [
-      {
-        id: `notif-kyc-dec-${Date.now()}`,
-        cat: 'KYC',
-        title: `Décision KYC Admin : ${decision}`,
-        msg: reason
-          ? `Dossier ${dossierId} : ${decision} — Motif : ${reason}`
-          : `Dossier ${dossierId} mis à jour avec le statut ${decision}.`,
-        icon: 'customs-stamp',
-        isRead: false,
-        timestamp: 'À l’instant',
-      },
-      ...prev,
-    ]);
-
-    addAuditLog(
-      `KYC_ADMIN_${decision}`,
-      'KYC',
-      dossierId,
-      'SUCCESS',
-      reason ? `${decision} — Motif : ${reason}` : `Décision ${decision} appliquée.`
-    );
-    notifyToast(`Décision KYC [${decision}] enregistrée et notifiée à l’entreprise.`, 'success');
+    try {
+      await requestData<{ dossier: KYCDossier }>(endpoint, {
+        method: decision === 'VALIDATED' || decision === 'REJECTED' ? 'PUT' : 'POST',
+        body: JSON.stringify(body),
+      });
+      await refreshKycDossiers();
+      notifyToast(`Décision KYC [${decision}] enregistrée côté serveur.`, 'success');
+      return true;
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'La décision KYC a échoué.', 'error');
+      return false;
+    }
   };
 
-  const addAdminKycComment = (
+  const assignKycDossierToSelf = async (dossierId: string): Promise<boolean> => {
+    try {
+      await requestData(`/api/v1/kyc/${encodeURIComponent(dossierId)}/assign`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      await refreshKycDossiers();
+      notifyToast(t('kyc.assignment.success'), 'success');
+      return true;
+    } catch (error) {
+      notifyToast(
+        error instanceof Error ? error.message : t('kyc.assignment.error'),
+        'error'
+      );
+      return false;
+    }
+  };
+
+  const addAdminKycComment = async (
     dossierId: string,
     comment: string,
     visibility: 'INTERNAL_ADMIN_ONLY' | 'SHARED_WITH_APPLICANT' = 'SHARED_WITH_APPLICANT',
     targetDocType?: string
-  ) => {
-    if (!comment.trim()) return;
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    const authorName = `${currentUser.firstName} ${currentUser.lastName} (${currentUser.role})`;
-
-    setKycDossiers((prev) =>
-      prev.map((d) =>
-        d.id === dossierId
-          ? {
-              ...d,
-              adminComments: [
-                {
-                  id: `kcom-${Date.now()}`,
-                  authorEmail: currentUser.email,
-                  authorName,
-                  createdAt: nowStr,
-                  comment: comment.trim(),
-                  targetDocType,
-                  visibility,
-                },
-                ...(d.adminComments ?? []),
-              ],
-              history: [
-                {
-                  id: `khist-${Date.now()}`,
-                  timestamp: nowStr,
-                  actorName: authorName,
-                  actorRole: currentUser.role,
-                  action: 'ADMIN_COMMENT_ADDED',
-                  summary: `Commentaire ajouté (${visibility}) : "${comment.trim()}"`,
-                },
-                ...(d.history ?? []),
-              ],
-            }
-          : d
-      )
-    );
-    addAuditLog('KYC_ADMIN_COMMENT_ADDED', 'KYC', dossierId, 'SUCCESS', comment.trim());
-    notifyToast('Commentaire administratif ajouté au dossier KYC.', 'info');
+  ): Promise<boolean> => {
+    if (!comment.trim()) return false;
+    try {
+      await requestData<{ dossier: KYCDossier }>(`/api/v1/kyc/${encodeURIComponent(dossierId)}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ comment, visibility, targetDocType }),
+      });
+      await refreshKycDossiers();
+      notifyToast('Commentaire administratif enregistré côté serveur.', 'success');
+      return true;
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Le commentaire KYC n’a pas pu être enregistré.', 'error');
+      return false;
+    }
   };
 
-  const triggerKycScheduledCron = (simulatedDayOverride?: number): KycCronExecutionReport => {
-    const cloned = structuredClone(kycDossiers);
-    const report = executeKycCronBatch(cloned, simulatedDayOverride);
-    setKycDossiers(cloned);
-
-    if (report.generatedNotifications.length > 0) {
-      setNotificationsList((prev) => [
-        ...report.generatedNotifications.map((gn) => ({
-          id: gn.id,
-          cat: 'KYC' as const,
-          title: gn.title,
-          msg: gn.message,
-          icon: 'customs-stamp' as const,
-          isRead: false,
-          timestamp: gn.sentAt,
-        })),
-        ...prev,
-      ]);
-    }
-
-    addAuditLog(
-      'KYC_SCHEDULED_CRON_EXECUTED',
-      'KYCCronService',
-      `BATCH-${report.evaluatedCount}`,
-      'SUCCESS',
-      `Cron exécuté : ${report.remindersTriggered.length} relance(s) J+1/J+3/J+5/J+6, ${report.suspendedAtJ7.length} suspension(s) J+7 (dossiers non soumis), ${report.protectedInTimeAtJ7.length} dossier(s) soumis à temps protégés contre toute suspension.`
-    );
-
+  const triggerKycScheduledCron = async (): Promise<KycCronExecutionReport> => {
+    const report = await requestData<KycCronExecutionReport>('/api/v1/kyc/cron/run', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    await refreshKycDossiers();
     notifyToast(
-      `Tâche planifiée KYCCronService exécutée : ${report.protectedInTimeAtJ7.length} dossier(s) soumis à temps protégés à J+7, ${report.suspendedAtJ7.length} suspendu(s), ${report.remindersTriggered.length} relance(s).`,
+      `Traitement KYC exécuté côté serveur : ${report.protectedInTimeAtJ7.length} dossier(s) protégés, ${report.suspendedAtJ7.length} suspendu(s), ${report.remindersTriggered.length} relance(s).`,
       'info'
     );
-
     return report;
   };
 
-  const recordKycDocumentPreview = (dossierId: string, docId: string, fileName: string) => {
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    setKycDossiers((prev) =>
-      prev.map((d) =>
-        d.id === dossierId
-          ? {
-              ...d,
-              history: [
-                {
-                  id: `khist-${Date.now()}`,
-                  timestamp: nowStr,
-                  actorName: `${currentUser.firstName} ${currentUser.lastName}`,
-                  actorRole: currentUser.role,
-                  action: 'DOCUMENT_PREVIEWED',
-                  summary: `Prévisualisation sécurisée et déchiffrement KMS à la volée de la pièce ${fileName} (${docId}).`,
-                },
-                ...(d.history ?? []),
-              ],
-            }
-          : d
-      )
+  const recordKycDocumentPreview = async (dossierId: string, docId: string): Promise<string> => {
+    const response = await fetch(
+      `/api/v1/kyc/${encodeURIComponent(dossierId)}/documents/${encodeURIComponent(docId)}/preview`,
+      { credentials: 'include', headers: { Accept: 'application/octet-stream' } }
     );
-    addAuditLog(
-      'KYC_ENCRYPTED_DOCUMENT_PREVIEWED',
-      'KYCDocument',
-      `${dossierId}:${docId}`,
-      'SUCCESS',
-      `Consultation et déchiffrement autorisé de ${fileName} par ${currentUser.email}.`
-    );
+    if (!response.ok) {
+      let message = `La prévisualisation KYC a échoué (${response.status}).`;
+      try {
+        const payload = (await response.json()) as { error?: { message?: string } };
+        message = payload.error?.message || message;
+      } catch {
+        // Keep the explicit HTTP status message for a non-JSON response.
+      }
+      throw new Error(message);
+    }
+    const blob = await response.blob();
+    if (blob.size === 0) {
+      throw new Error('Le serveur a retourné un document vide.');
+    }
+    return URL.createObjectURL(blob);
   };
 
-  const updateKycProfile = (
+  const updateKycProfile = async (
     dossierId: string,
     profile: {
       companyLegalType?: string;
@@ -4312,31 +4067,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       legalCapital?: number;
       incorporationDate?: string;
     }
-  ) => {
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    const authorName = `${currentUser.firstName} ${currentUser.lastName} (${currentUser.role})`;
-    setKycDossiers((prev) =>
-      prev.map((d) => {
-        if (d.id !== dossierId) return d;
-        return {
-          ...d,
-          ...profile,
-          history: [
-            {
-              id: `khist-${Date.now()}`,
-              timestamp: nowStr,
-              actorName: authorName,
-              actorRole: currentUser.role,
-              action: 'PROFILE_INFO_UPDATED',
-              summary: `Mise à jour des informations juridiques et du représentant (${profile.representativeName ?? d.companyName}).`,
-            },
-            ...(d.history ?? []),
-          ],
-        };
-      })
-    );
-    addAuditLog('KYC_PROFILE_UPDATED', 'KYC', dossierId, 'SUCCESS', 'Informations légales et représentant mises à jour.');
-    notifyToast('Informations juridiques et du représentant enregistrées avec succès.', 'success');
+  ): Promise<boolean> => {
+    try {
+      await requestData<KYCDossier>(`/api/v1/kyc/${encodeURIComponent(dossierId)}/profile`, {
+        method: 'PUT',
+        body: JSON.stringify(profile),
+      });
+      await refreshKycDossiers();
+      notifyToast('Informations juridiques enregistrées côté serveur.', 'success');
+      return true;
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Le profil KYC n’a pas pu être enregistré.', 'error');
+      return false;
+    }
   };
 
   const runFinancialCalculation = (
@@ -4535,7 +4278,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       typeof titleOrParams === 'object' && titleOrParams.allowedUserIds
         ? titleOrParams.allowedUserIds
         : !import.meta.env.PROD
-        ? ['usr-admin-01', 'usr-client-01', 'usr-supp-01', 'usr-trans-01', currentUser.id]
+        ? ['usr-admin-active', 'usr-client-01', 'usr-supp-01', 'usr-trans-01', currentUser.id]
         : [currentUser.id];
     const invitedEmails = typeof titleOrParams === 'object' ? titleOrParams.invitedEmails || [] : [];
 
@@ -4661,7 +4404,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const bkp = backups.find((b) => b.id === backupId);
     if (!bkp) return { ok: false, message: 'Sauvegarde introuvable' };
 
-    const initiatorId = bkp.restoreInitiatorId ?? (!import.meta.env.PROD ? 'usr-admin-01' : '');
+    const initiatorId = bkp.restoreInitiatorId ?? (!import.meta.env.PROD ? 'usr-admin-active' : '');
     const check = validateDualAdminApproval(initiatorId, currentUser.id);
     if (!check.allowed) {
       addAuditLog(
@@ -4760,7 +4503,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { ok: false, message: 'Rapport Sandbox introuvable.' };
     }
 
-    const initiatorId = report.firstAdminApproverId || (!import.meta.env.PROD ? 'usr-admin-01' : '');
+    const initiatorId = report.firstAdminApproverId || (!import.meta.env.PROD ? 'usr-admin-active' : '');
     const check = validateDualAdminOperation({
       initiatorId,
       approverId: currentUser.id,
@@ -4866,13 +4609,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setKmsOperationsHistory((prev) => [op, ...prev]);
 
     addAuditLog(
-      'KMS_ENVELOPE_ENCRYPT_SIMULATED',
+      'KMS_ENVELOPE_ENCRYPT',
       'KMSKey',
       kek.keyAlias,
       'SUCCESS',
-      `Simulation chiffrement enveloppe AES-256-GCM : payload ${plainText.length} octets chiffré, DEK enveloppée.`
+      `Chiffrement enveloppe AES-256-GCM réel : payload ${plainText.length} octets chiffré sous DEK aléatoire, DEK enveloppée sous KEK.`
     );
-    notifyToast(`Payload chiffré par enveloppe sous ${kek.keyAlias} (AES-256-GCM) !`, 'success');
+    notifyToast(`Payload chiffré sous ${kek.keyAlias} (AES-256-GCM) !`, 'success');
     return cipherResult;
   };
 
@@ -4894,9 +4637,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           { id: 'entry-02', entryNumber: 'ECR-2026-002', journalCode: 'BQ', date: '2026-11-16', debitAccount: '512000', creditAccount: '411000', amount: '31430.00', currency: 'EUR', label: 'Règlement Stripe FAC-2026-9901' },
         ];
         break;
-      case 'AUDIT_LOGS':
-        records = auditLogs;
-        break;
     }
 
     const exported = exportDatasetToFormat({
@@ -4914,30 +4654,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
     notifyToast(`Export ${exported.fileName} (${format}) généré avec succès !`, 'success');
     return exported;
-  };
-
-  const verifyAuditChainAction = () => {
-    const chain = buildAuditChainFromLogs(auditLogs);
-    const integrity = verifyAuditLogChainIntegrity(chain);
-
-    addAuditLog(
-      'AUDIT_HASH_CHAIN_VERIFIED',
-      'AuditLog',
-      'CHAIN_INTEGRITY',
-      integrity.isChainIntact ? 'SUCCESS' : 'WARNING',
-      `Vérification cryptographique de la chaîne (${integrity.totalEntriesVerified} entrées vérifiées, Intacte : ${integrity.isChainIntact}).`
-    );
-
-    if (integrity.isChainIntact) {
-      notifyToast(`Chaîne de hachage d’audit immuable vérifiée avec succès (${integrity.totalEntriesVerified} blocs scellés) !`, 'success');
-    } else {
-      notifyToast(`Alerte sécurité : rupture détectée dans la chaîne d'audit au bloc #${integrity.brokenIndex} !`, 'error');
-    }
-
-    return {
-      ...integrity,
-      latestHash: chain[0]?.currentHash || 'GENESIS_HASH_TRADELINK_V6_INITIAL_BLOCK',
-    };
   };
 
   const toggleFloatingButton = (id: string) => {
@@ -4977,53 +4693,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const activeConv = conversationsList.find((c) => c.id === activeConversationId);
     if (!activeConv) return;
 
-    const senderDetail: ConversationParticipantDetail = {
-      id: currentUser.id,
-      name: `${currentUser.firstName} ${currentUser.lastName}`.trim() || currentUser.email.split('@')[0],
-      role: currentUser.role,
-      email: currentUser.email,
-    };
+    try {
+      const sendRes = await clientWorkspaceApi.sendMessage(activeConversationId, {
+        text,
+        attachments,
+        targetRecipientLocale: locale,
+      });
 
-    const sendRes = await defaultB2BMessagingEngine.sendMessage({
-      conversation: activeConv,
-      sender: senderDetail,
-      text,
-      attachments,
-      recipientLocalePreference: 'fr',
-    });
-
-    setMessagesByConversation((prev) => ({
-      ...prev,
-      [activeConversationId]: [...(prev[activeConversationId] || []), sendRes.message],
-    }));
-
-    setConversationsList((prev) =>
-      prev.map((c) => (c.id === activeConversationId ? sendRes.conversation : c))
-    );
-
-    // Ajoute une notification dans la liste pour les autres participants
-    setNotificationsList((prev) => [
-      {
-        id: `notif-msg-${Date.now()}`,
-        cat: 'MESSAGE',
-        priority: 'MEDIUM',
-        title: `Message de ${senderDetail.name}`,
-        msg: text.slice(0, 70) || 'Pièce jointe envoyée',
-        icon: 'mailbox',
-        isRead: false,
-        timestamp: 'À l’instant',
-      },
-      ...prev,
-    ]);
+      setMessagesByConversation((previous) => ({
+        ...previous,
+        [activeConversationId]: [...(previous[activeConversationId] || []), sendRes.message],
+      }));
+      setConversationsList((previous) => previous.map((conversation) =>
+        conversation.id === sendRes.conversation.id ? sendRes.conversation : conversation
+      ));
+    } catch (error) {
+      notifyToast(
+        error instanceof Error ? error.message : 'Le message n’a pas pu être envoyé.',
+        'error'
+      );
+      throw error;
+    }
   };
 
   const uploadB2BAttachment = async (file: File): Promise<MessageAttachment | null> => {
+    if (!activeConversationId) {
+      notifyToast('Sélectionnez une conversation avant de téléverser une pièce jointe.', 'warning');
+      return null;
+    }
     try {
-      const att = SecureAttachmentManager.validateAndProcess({
-        fileName: file.name,
-        fileSizeBytes: file.size,
-        mimeType: file.type || 'application/pdf',
-      });
+      const att = await clientWorkspaceApi.uploadMessageAttachment(activeConversationId, file);
       notifyToast(`Fichier "${file.name}" analysé et sécurisé.`, 'success');
       return att;
     } catch (err: any) {
@@ -5038,21 +4737,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     relatedId?: string,
     relatedType?: 'ORDER' | 'SHIPMENT' | 'QUOTE' | 'TICKET' | 'OTHER'
   ): Promise<ConversationRecord> => {
-    const conv = defaultB2BMessagingEngine.createConversation({
-      type: relatedType ? (`${relatedType}_THREAD` as any) : 'DIRECT',
-      title,
-      participants,
-      initiatorId: currentUser.id,
-      initiatorRole: currentUser.role,
-      relatedEntityId: relatedId,
-      relatedEntityType: relatedType,
-    });
-
-    setConversationsList((prev) => [conv, ...prev]);
-    setMessagesByConversation((prev) => ({ ...prev, [conv.id]: [] }));
-    setActiveConversationId(conv.id);
-    notifyToast(`Conversation "${title}" créée.`, 'success');
-    return conv;
+    const type: ConversationRecord['type'] =
+      relatedType === 'ORDER' ? 'ORDER_THREAD'
+        : relatedType === 'SHIPMENT' ? 'SHIPMENT_THREAD'
+        : relatedType === 'QUOTE' ? 'QUOTE_THREAD'
+        : relatedType === 'TICKET' ? 'SUPPORT_THREAD'
+        : 'DIRECT';
+    try {
+      const { conversation } = await clientWorkspaceApi.createConversation({
+        type,
+        title,
+        participants,
+        relatedEntityId: relatedId,
+        relatedEntityType: relatedType,
+      });
+      setConversationsList((previous) => [
+        conversation,
+        ...previous.filter((existing) => existing.id !== conversation.id),
+      ]);
+      setMessagesByConversation((previous) => ({ ...previous, [conversation.id]: [] }));
+      setActiveConversationId(conversation.id);
+      notifyToast(`Conversation "${title}" créée.`, 'success');
+      return conversation;
+    } catch (error) {
+      notifyToast(
+        error instanceof Error ? error.message : 'La conversation n’a pas pu être créée.',
+        'error'
+      );
+      throw error;
+    }
   };
 
   // ============================================================================
@@ -5219,6 +4932,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // OCR / IDP Studio
   const uploadOcrFile = (fileName: string) => {
+    if (IS_PROD_BUILD) {
+      notifyToast('Le traitement OCR n’est pas configuré dans cet environnement.', 'error');
+      return;
+    }
+
     const isImage = /\.(jpg|jpeg|png|webp)$/i.test(fileName);
     const newDoc: OcrDocumentRecord = {
       ...createMockOcrDocument(),
@@ -5234,7 +4952,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const correctOcrField = (fieldKey: string, newValue: string) => {
-    setOcrDocument((prev) => correctOcrFieldValue(prev, fieldKey, newValue, currentUser.email));
+    if (!ocrDocument) {
+      notifyToast('Aucun document OCR chargé.', 'warning');
+      return;
+    }
+    setOcrDocument((prev) =>
+      prev ? correctOcrFieldValue(prev, fieldKey, newValue, currentUser.email) : prev
+    );
     notifyToast(`Champ "${fieldKey}" corrigé manuellement. Traçabilité enregistrée.`, 'info');
   };
 
@@ -5243,12 +4967,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notifyToast('Action réservée à l’Administrateur TradeLink (Chapitre 6.9).', 'error');
       return;
     }
-    setOcrDocument((prev) => reviewDynamicOcrField(prev, fieldId, status, currentUser.email, comment));
+    if (!ocrDocument) {
+      notifyToast('Aucun document OCR chargé.', 'warning');
+      return;
+    }
+    setOcrDocument((prev) =>
+      prev ? reviewDynamicOcrField(prev, fieldId, status, currentUser.email, comment) : prev
+    );
     addAuditLog('DYNAMIC_FIELD_REVIEWED', 'OCR', fieldId, status === 'APPROVED' ? 'SUCCESS' : 'WARNING', `Validation admin champ dynamique: ${status}`);
     notifyToast(`Champ dynamique ${status === 'APPROVED' ? 'approuvé' : 'rejeté'} par l’administrateur !`, status === 'APPROVED' ? 'success' : 'info');
   };
 
   const validateOcrDocument = () => {
+    if (!ocrDocument) {
+      const message = 'Aucun document OCR chargé.';
+      notifyToast(message, 'error');
+      return { success: false, message };
+    }
     const result = commitOcrDocumentValidation(ocrDocument, currentUser.email);
     if (!result.success) {
       notifyToast(result.message, 'error');
@@ -5504,7 +5239,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         quoteId: options?.quoteId,
         lines: items.map((it) => ({
           sku: it.sku,
-          description: { fr: it.designation, en: it.designation, ar: it.designation },
+          description: { fr: it.designation, en: it.designation, ar: it.designation, es: it.designation },
           quantity: it.quantity,
           unit: it.unit || 'unité',
           unitPrice: it.unitPrice,
@@ -5609,30 +5344,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const generateDocumentDownloadLinkAction = (docId: string) => {
-    try {
-      const doc = commercialDocuments.find((d) => d.id === docId);
-      if (!doc) {
-        return { ok: false, error: 'NOT_FOUND' };
-      }
-      const token = BillingDocumentEngine.generateTemporaryDownloadToken(
-        doc.id,
-        doc.documentNumber,
-        currentUser.id,
-        'tradelink_super_secure_document_signing_key_2026_prod'
-      );
-      const origin = window.location.origin;
-      const downloadUrl = `${origin}/api/v1/documents/${doc.id}/download?token=${token.hmacSignature}&expires=${token.expiresAt}&user=${currentUser.id}&locale=${locale}`;
-      return {
-        ok: true,
-        url: downloadUrl,
-        expiresAt: new Date(token.expiresAt * 1000).toLocaleTimeString(),
-      };
-    } catch (err: any) {
-      return { ok: false, error: err.message };
-    }
-  };
-
   const verifyDocumentSealAction = (docId: string) => {
     const doc = commercialDocuments.find((d) => d.id === docId);
     if (!doc) {
@@ -5662,7 +5373,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         uxPreviewState,
         setUxPreviewState,
         currentUser,
-        switchUserAccount,
         products,
         categories,
         addCategory,
@@ -5675,6 +5385,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         toggleComparisonProduct,
         clearComparison,
         moderateProduct,
+        submitCatalogProduct,
         reportProduct,
         suspendProduct,
         updateProductQuick,
@@ -5737,7 +5448,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         kycDossiers,
         submitClientKYCDocument,
         uploadKycDocumentForDossier,
+        submitKycDossier,
         reviewKYCDossier,
+        assignKycDossierToSelf,
         addAdminKycComment,
         triggerKycScheduledCron,
         recordKycDocumentPreview,
@@ -5773,7 +5486,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         kmsOperationsHistory,
         simulateKmsEnvelopeCipher,
         exportDatasetAction,
-        verifyAuditChainAction,
         floatingButtons,
         toggleFloatingButton,
         notificationsList,
@@ -5837,7 +5549,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         createCommercialDocumentAction,
         createCreditNoteAction,
         downloadCommercialDocumentPdfAction,
-        generateDocumentDownloadLinkAction,
         verifyDocumentSealAction,
       }}
     >

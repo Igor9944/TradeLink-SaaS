@@ -1,4 +1,4 @@
-// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — ESPACE FOURNISSEUR COMPLET & SOUVERAIN (PAGES 40 À 52)
 // 10 PILIERS :
@@ -15,7 +15,7 @@
 // ISOLATION DES DONNÉES : Strict Anti-IDOR (supplierId === currentUser.id)
 // ============================================================================
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   Plus,
@@ -46,8 +46,8 @@ import { useApp } from '../contexts/AppContext';
 import { formatCurrency, translateStatus, downloadDataExport } from '../i18n/translations';
 import { ActorKycWorkspaceView } from '../components/kyc/KycModuleViews';
 import { ALL_3D_ICONS, Icon3D } from '../components/ui/Icon3D';
-import { InteractiveLogisticsMap } from '../components/logistics/InteractiveLogisticsMap';
 import { CommercialDocumentViewerModal } from '../components/CommercialDocumentViewerModal';
+import { CompanyManagementPanel } from '../components/company/CompanyManagementPanel';
 import {
   Badge,
   Button,
@@ -74,6 +74,10 @@ export const SupplierWorkspacePage: React.FC<{
     | 'paiements'
     | 'clients'
     | 'logistique'
+    | 'messagerie'
+    | 'entreprise'
+    | 'notifications'
+    | 'support'
     | 'assistant-ia'
     | 'room-live'
     | 'parametres';
@@ -85,6 +89,7 @@ export const SupplierWorkspacePage: React.FC<{
     setTheme,
     currentUser,
     products,
+    categories,
     addProduct,
     updateProductDetails,
     updateProductStock,
@@ -97,6 +102,7 @@ export const SupplierWorkspacePage: React.FC<{
     reconcileInventorySession,
     deleteProduct,
     importProductsBulk,
+    submitCatalogProduct,
     orders,
     updateOrderStatus,
     updateOrderStatusWithReason,
@@ -169,34 +175,47 @@ export const SupplierWorkspacePage: React.FC<{
   // --------------------------------------------------------------------------
   // ÉTATS LOCAUX : FORMULAIRE DE CRÉATION DE PRODUIT
   // --------------------------------------------------------------------------
-  const [newSku, setNewSku] = useState('TL-COLD-DRONE-800');
-  const [newNameFr, setNewNameFr] = useState('Drone Fret Cargo Autonome Pharma & Chaîne du Froid');
-  const [newNameEn, setNewNameEn] = useState('Pharma Cold-Chain Autonomous Cargo Drone 800L');
-  const [newNameAr, setNewNameAr] = useState('طائرة شحن بدون طيار للمنتجات الدوائية والتبريد');
-  const [newCategory, setNewCategory] = useState('Innovation & Chaîne du Froid');
-  const [newDescFr, setNewDescFr] = useState('Caisse isotherme certifiée GDP (-20°C à +4°C) avec télémétrie IoT temps réel.');
-  const [newDescEn, setNewDescEn] = useState('GDP certified isothermal payload (-20°C to +4°C) with real-time IoT tracking.');
-  const [newDescAr, setNewDescAr] = useState('حمولة متساوية الحرارة معتمدة مع تتبع مباشر ومراقبة مستمرة.');
-  const [newPrice, setNewPrice] = useState('4850.00');
-  const [newStock, setNewStock] = useState(15);
-  const [newMinAlert, setNewMinAlert] = useState(4);
+  const [newSku, setNewSku] = useState('');
+  const [newNameFr, setNewNameFr] = useState('');
+  const [newNameEn, setNewNameEn] = useState('');
+  const [newNameAr, setNewNameAr] = useState('');
+  const [newNameEs, setNewNameEs] = useState('');
+  const [newCategoryId, setNewCategoryId] = useState('');
+  const [newSubcategoryId, setNewSubcategoryId] = useState('');
+  const [newDescFr, setNewDescFr] = useState('');
+  const [newDescEn, setNewDescEn] = useState('');
+  const [newDescAr, setNewDescAr] = useState('');
+  const [newDescEs, setNewDescEs] = useState('');
+  const [newPrice, setNewPrice] = useState('');
+  const [newCurrency, setNewCurrency] = useState('');
+  const [newTaxRate, setNewTaxRate] = useState('');
+  const [newUnit, setNewUnit] = useState('');
+  const [newStock, setNewStock] = useState(0);
+  const [newMinAlert, setNewMinAlert] = useState(0);
   const [newMoq, setNewMoq] = useState(1);
-  const [newLeadTime, setNewLeadTime] = useState(3);
-  const [newOrigin, setNewOrigin] = useState('Allemagne (DE)');
-  const [newIncoterm, setNewIncoterm] = useState('CIP Casablanca Port');
+  const [newLeadTime, setNewLeadTime] = useState(0);
+  const [newOrigin, setNewOrigin] = useState('');
+  const [newIncoterm, setNewIncoterm] = useState('');
   const [newIcon, setNewIcon] = useState<Icon3DName>('drone');
 
   // --------------------------------------------------------------------------
   // ÉTATS LOCAUX : ÉDITION PRODUIT
   // --------------------------------------------------------------------------
   const editingProduct = useMemo(() => {
-    return myProducts.find((p) => p.id === params.id) ?? myProducts[0] ?? products[0];
-  }, [myProducts, products, params.id]);
+    return myProducts.find((p) => p.id === params.id);
+  }, [myProducts, params.id]);
 
   const [editSku, setEditSku] = useState(editingProduct?.sku || '');
   const [editPrice, setEditPrice] = useState(editingProduct?.unitPrice || '0.00');
   const [editNameFr, setEditNameFr] = useState(editingProduct?.name?.fr || '');
   const [editNameAr, setEditNameAr] = useState(editingProduct?.name?.ar || '');
+
+  useEffect(() => {
+    setEditSku(editingProduct?.sku || '');
+    setEditPrice(editingProduct?.unitPrice || '');
+    setEditNameFr(editingProduct?.name?.fr || '');
+    setEditNameAr(editingProduct?.name?.ar || '');
+  }, [editingProduct]);
 
   // --------------------------------------------------------------------------
   // ÉTATS LOCAUX : RECHERCHE ET FILTRES CATALOGUE & STOCKS
@@ -208,8 +227,8 @@ export const SupplierWorkspacePage: React.FC<{
   // ÉTATS LOCAUX : COMMANDE SÉLECTIONNÉE
   // --------------------------------------------------------------------------
   const selectedOrder = useMemo(() => {
-    return myOrders.find((o) => o.id === params.id) ?? myOrders[0] ?? orders[0];
-  }, [myOrders, orders, params.id]);
+    return myOrders.find((o) => o.id === params.id);
+  }, [myOrders, params.id]);
 
   // Modal de refus motivé
   const [orderToRefuse, setOrderToRefuse] = useState<string | null>(null);
@@ -240,34 +259,7 @@ export const SupplierWorkspacePage: React.FC<{
 
   // Modal d'import en masse CSV / JSON
   const [bulkImportModalOpen, setBulkImportModalOpen] = useState(false);
-  const [bulkImportText, setBulkImportText] = useState(
-    JSON.stringify(
-      [
-        {
-          sku: 'TL-BULK-001',
-          nameFr: 'Capteur Température IoT Chaîne du Froid',
-          nameEn: 'IoT Cold Chain Temperature Sensor',
-          nameAr: 'حساس درجة حرارة التبريد الذكي',
-          price: '89.00',
-          stock: 120,
-          category: 'IoT & Télémétrie',
-          icon3d: 'iot-sensor',
-        },
-        {
-          sku: 'TL-BULK-002',
-          nameFr: 'Palette Europe Isotherme Reconditionnée',
-          nameEn: 'Refurbished Isothermal Euro-Pallet',
-          nameAr: 'لوح تحميل معزول حرارياً',
-          price: '145.00',
-          stock: 60,
-          category: 'Emballage & Logistique',
-          icon3d: 'pallet-load',
-        },
-      ],
-      null,
-      2
-    )
-  );
+  const [bulkImportText, setBulkImportText] = useState('');
 
   // --------------------------------------------------------------------------
   // ÉTATS LOCAUX : DEVIS ET PROPOSITION COMMERCIALE
@@ -367,19 +359,28 @@ export const SupplierWorkspacePage: React.FC<{
   // --------------------------------------------------------------------------
   // HANDLERS MÉTIER
   // --------------------------------------------------------------------------
-  const handleCreateProduct = (e: React.FormEvent) => {
+  const handleCreateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    addProduct({
+    const category = categories.find((item) => item.id === newCategoryId && item.isActive);
+    if (!category) {
+      notifyToast('Sélectionnez une catégorie active du référentiel.', 'error');
+      return;
+    }
+    const subcategory = category.subcategories?.find((item) => item.id === newSubcategoryId && item.isActive);
+    const created = await addProduct({
       sku: newSku.trim(),
       supplierId: currentUser.id,
       supplierName: currentUser.companyName,
-      category: newCategory,
-      name: { fr: newNameFr, en: newNameEn, ar: newNameAr },
-      description: { fr: newDescFr, en: newDescEn, ar: newDescAr },
+      category: category.code,
+      categoryId: category.id,
+      subcategory: subcategory?.code,
+      subcategoryId: subcategory?.id,
+      name: { fr: newNameFr, en: newNameEn, ar: newNameAr, es: newNameEs },
+      description: { fr: newDescFr, en: newDescEn, ar: newDescAr, es: newDescEs },
       unitPrice: newPrice,
-      currency: 'EUR',
-      taxRate: '20.00',
-      unit: 'UNITÉ',
+      currency: newCurrency,
+      taxRate: newTaxRate,
+      unit: newUnit,
       stockAvailable: Number(newStock),
       stockReserved: 0,
       minStockAlert: Number(newMinAlert),
@@ -387,16 +388,17 @@ export const SupplierWorkspacePage: React.FC<{
       originCountry: newOrigin,
       incoterm: newIncoterm,
       leadTimeDays: Number(newLeadTime),
-      isPublished: true,
+      isPublished: false,
     });
-    navigate('/fournisseur/catalogue');
+    if (created) navigate('/fournisseur/catalogue');
   };
 
-  const handleUpdateProduct = (e: React.FormEvent) => {
+  const handleUpdateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingProduct) return;
-    updateProductDetails(editingProduct.id, editSku, editPrice, editNameFr, editNameAr);
-    navigate('/fournisseur/catalogue');
+    if (await updateProductDetails(editingProduct.id, editSku, editPrice, editNameFr, editNameAr)) {
+      navigate('/fournisseur/catalogue');
+    }
   };
 
   const handleExecuteDeleteOrArchive = () => {
@@ -405,10 +407,11 @@ export const SupplierWorkspacePage: React.FC<{
     setProductToDelete(null);
   };
 
-  const handleApplyStockAdjustment = () => {
+  const handleApplyStockAdjustment = async () => {
     if (!stockAdjustProductId) return;
-    adjustStockManual(stockAdjustProductId, stockDelta, stockAdjustReason);
-    setStockAdjustProductId(null);
+    if (await adjustStockManual(stockAdjustProductId, stockDelta, stockAdjustReason)) {
+      setStockAdjustProductId(null);
+    }
   };
 
   const handleApplyRefusal = () => {
@@ -417,47 +420,23 @@ export const SupplierWorkspacePage: React.FC<{
     setOrderToRefuse(null);
   };
 
-  const handleProcessBulkImport = () => {
+  const handleProcessBulkImport = async () => {
     try {
       const parsed = JSON.parse(bulkImportText);
       if (!Array.isArray(parsed)) {
         notifyToast('Le format JSON doit être un tableau d’objets produits.', 'error');
         return;
       }
-      const formattedItems = parsed.map((item: any) => ({
-        sku: item.sku || `TL-BULK-${Date.now()}`,
-        supplierId: currentUser.id,
-        supplierName: currentUser.companyName,
-        category: item.category || 'Équipements Industriels',
-        name: {
-          fr: item.nameFr || item.sku,
-          en: item.nameEn || item.sku,
-          ar: item.nameAr || item.sku,
-        },
-        description: {
-          fr: `Produit importé en masse certifié TradeLink V6.0.`,
-          en: `Bulk imported product TradeLink V6.0 certified.`,
-          ar: `منتج مستورد بالجملة معتمد مع تتبع كامل.`,
-        },
-        unitPrice: String(item.price || '100.00'),
-        currency: 'EUR',
-        taxRate: '20.00',
-        unit: 'UNITÉ',
-        stockAvailable: Number(item.stock || 10),
-        stockReserved: 0,
-        minStockAlert: 5,
-        icon3d: (item.icon3d as Icon3DName) || 'pallet-load',
-        originCountry: 'Allemagne (DE)',
-        incoterm: 'CIP Casablanca Port',
-        leadTimeDays: 4,
-        isPublished: true,
-      }));
-
-      const count = importProductsBulk(formattedItems);
-      notifyToast(`${count} produits intégrés avec succès au catalogue vendeur !`, 'success');
-      setBulkImportModalOpen(false);
-    } catch {
-      notifyToast('Erreur d’analyse de la syntaxe JSON.', 'error');
+      const importRows = parsed.map((item: unknown) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw new Error('Chaque ligne doit être un objet produit.');
+        }
+        return item as Partial<ProductItem>;
+      });
+      const count = await importProductsBulk(importRows);
+      if (count > 0) setBulkImportModalOpen(false);
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Erreur d’analyse de la syntaxe JSON.', 'error');
     }
   };
 
@@ -512,6 +491,10 @@ export const SupplierWorkspacePage: React.FC<{
             { to: '/fournisseur/logistique', label: '7. Logistique' },
             { to: '/fournisseur/ia', label: '8. Assistant IA' },
             { to: '/fournisseur/room-live', label: '9. Room Live' },
+            { to: '/fournisseur/messagerie', label: '💬 Messagerie' },
+            { to: '/fournisseur/entreprise', label: '🏢 Mon Entreprise' },
+            { to: '/fournisseur/notifications', label: '🔔 Notifications' },
+            { to: '/fournisseur/support', label: '🎫 Support' },
             { to: '/fournisseur/kyc', label: 'KYC J+7' },
             { to: '/fournisseur/parametres', label: '10. Paramètres' },
           ].map((item) => (
@@ -784,8 +767,8 @@ export const SupplierWorkspacePage: React.FC<{
                 key: 'status',
                 header: 'Disponibilité',
                 render: (p) => (
-                  <Badge variant={p.isPublished ? 'success' : 'neutral'}>
-                    {p.isPublished ? 'Actif au catalogue' : 'Archivé'}
+                  <Badge variant={p.status === 'PUBLISHED' ? 'success' : p.status === 'PENDING_REVIEW' ? 'warning' : 'neutral'}>
+                    {p.status || (p.isPublished ? 'PUBLISHED' : 'DRAFT')}
                   </Badge>
                 ),
               },
@@ -811,6 +794,16 @@ export const SupplierWorkspacePage: React.FC<{
                     >
                       + Stock
                     </Button>
+                    {['DRAFT', 'INCOMPLETE', 'REJECTED'].includes(p.status || '') && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => void submitCatalogProduct(p.id)}
+                        title="Soumettre la fiche complète à la modération"
+                      >
+                        Soumettre
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="secondary"
@@ -842,7 +835,7 @@ export const SupplierWorkspacePage: React.FC<{
         >
           <form onSubmit={handleCreateProduct} className="space-y-6 text-xs">
             {/* 1. Identification générale */}
-            <div className="grid sm:grid-cols-3 gap-4">
+            <div className="grid sm:grid-cols-4 gap-4">
               <Input
                 label="Référence SKU unique"
                 value={newSku}
@@ -858,9 +851,59 @@ export const SupplierWorkspacePage: React.FC<{
                 required
               />
               <Input
-                label="Catégorie métier"
-                value={newCategory}
-                onChange={(e) => setNewCategory(e.target.value)}
+                label="Devise"
+                value={newCurrency}
+                onChange={(e) => setNewCurrency(e.target.value.toUpperCase())}
+                maxLength={3}
+                required
+              />
+              <Input
+                label="Unité de vente"
+                value={newUnit}
+                onChange={(e) => setNewUnit(e.target.value)}
+                required
+              />
+            </div>
+            <div className="grid sm:grid-cols-3 gap-4">
+              <label className="block text-xs font-semibold">
+                Catégorie métier
+                <select
+                  value={newCategoryId}
+                  onChange={(event) => {
+                    setNewCategoryId(event.target.value);
+                    setNewSubcategoryId('');
+                  }}
+                  className="mt-1 w-full px-3 py-2 rounded-xl bg-white dark:bg-[#082225] border border-slate-300 dark:border-teal-800"
+                  required
+                >
+                  <option value="">Sélectionner une catégorie</option>
+                  {categories.filter((category) => category.isActive).map((category) => (
+                    <option key={category.id} value={category.id}>{category.name[locale]}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-xs font-semibold">
+                Sous-catégorie
+                <select
+                  value={newSubcategoryId}
+                  onChange={(event) => setNewSubcategoryId(event.target.value)}
+                  disabled={!newCategoryId}
+                  className="mt-1 w-full px-3 py-2 rounded-xl bg-white dark:bg-[#082225] border border-slate-300 dark:border-teal-800 disabled:opacity-50"
+                >
+                  <option value="">Aucune</option>
+                  {categories.find((category) => category.id === newCategoryId)?.subcategories
+                    ?.filter((subcategory) => subcategory.isActive)
+                    .map((subcategory) => (
+                      <option key={subcategory.id} value={subcategory.id}>{subcategory.name[locale]}</option>
+                    ))}
+                </select>
+              </label>
+              <Input
+                label="Taux de taxe (valeur décimale)"
+                type="number"
+                step="0.0001"
+                value={newTaxRate}
+                onChange={(e) => setNewTaxRate(e.target.value)}
                 required
               />
             </div>
@@ -868,7 +911,7 @@ export const SupplierWorkspacePage: React.FC<{
             {/* 2. Libellés multilingues (FR / EN / AR avec RTL) */}
             <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-3">
               <h4 className="font-bold text-sm text-slate-900 dark:text-white">
-                Désignation Multilingue du Produit (FR / EN / AR)
+                Désignation Multilingue du Produit (FR / EN / AR / ES)
               </h4>
               <div className="grid sm:grid-cols-3 gap-4">
                 <Input
@@ -891,6 +934,11 @@ export const SupplierWorkspacePage: React.FC<{
                     required
                   />
                 </div>
+                <Input
+                  label="Nombre en Español (ES)"
+                  value={newNameEs}
+                  onChange={(e) => setNewNameEs(e.target.value)}
+                />
               </div>
 
               <div className="grid sm:grid-cols-3 gap-4">
@@ -940,6 +988,22 @@ export const SupplierWorkspacePage: React.FC<{
                     value={newDescAr}
                     onChange={(e) => setNewDescAr(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#082225] border border-slate-300 dark:border-teal-800 text-xs text-right"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold">Descripción Detallada (ES)</label>
+                    <VoiceDictationButton
+                      language="es-ES"
+                      onTranscript={(t) => setNewDescEs((prev) => (prev ? `${prev} ${t}` : t))}
+                      size="sm"
+                    />
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={newDescEs}
+                    onChange={(e) => setNewDescEs(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#082225] border border-slate-300 dark:border-teal-800 text-xs"
                   />
                 </div>
               </div>
@@ -1019,7 +1083,7 @@ export const SupplierWorkspacePage: React.FC<{
                 <Button variant="secondary">Annuler</Button>
               </Link>
               <Button type="submit" variant="primary">
-                Publier le Produit au Catalogue B2B
+                Enregistrer le brouillon
               </Button>
             </div>
           </form>
@@ -1031,56 +1095,66 @@ export const SupplierWorkspacePage: React.FC<{
       {/* ===================================================================== */}
       {section === 'product-edit' && (
         <Card
-          title={`Édition Produit Détenu : ${editingProduct?.sku || ''} (Page 44)`}
-          subtitle={editingProduct?.name?.[locale] || 'Fiche produit'}
+          title={editingProduct ? `Édition Produit Détenu : ${editingProduct.sku} (Page 44)` : 'Produit introuvable'}
+          subtitle={
+            editingProduct
+              ? editingProduct.name?.[locale] || 'Fiche produit'
+              : 'Ce produit est introuvable ou ne fait pas partie de votre périmètre.'
+          }
           action={
             <Link to="/fournisseur/catalogue">
               <Button size="sm" variant="secondary">← Retour Catalogue</Button>
             </Link>
           }
         >
-          <form onSubmit={handleUpdateProduct} className="grid sm:grid-cols-2 gap-4 text-xs">
-            <Input
-              label="Référence SKU"
-              value={editSku}
-              onChange={(e) => setEditSku(e.target.value)}
-              required
-            />
-            <Input
-              label="Prix Unitaire HT (EUR)"
-              type="number"
-              step="0.01"
-              value={editPrice}
-              onChange={(e) => setEditPrice(e.target.value)}
-              required
-            />
-            <Input
-              label="Désignation (Français)"
-              value={editNameFr}
-              onChange={(e) => setEditNameFr(e.target.value)}
-              required
-            />
-            <div dir="rtl">
+          {editingProduct ? (
+            <form onSubmit={handleUpdateProduct} className="grid sm:grid-cols-2 gap-4 text-xs">
               <Input
-                label="الاسم بالعربية (العربية - RTL)"
-                value={editNameAr}
-                onChange={(e) => setEditNameAr(e.target.value)}
+                label="Référence SKU"
+                value={editSku}
+                onChange={(e) => setEditSku(e.target.value)}
                 required
               />
-            </div>
-            <div className="sm:col-span-2 flex justify-between items-center pt-4 border-t border-slate-200 dark:border-teal-800">
-              <Button
-                type="button"
-                variant="danger"
-                onClick={() => setProductToDelete(editingProduct)}
-              >
-                Supprimer / Archiver
-              </Button>
-              <Button type="submit" variant="primary">
-                Enregistrer les Modifications
-              </Button>
-            </div>
-          </form>
+              <Input
+                label="Prix Unitaire HT (EUR)"
+                type="number"
+                step="0.01"
+                value={editPrice}
+                onChange={(e) => setEditPrice(e.target.value)}
+                required
+              />
+              <Input
+                label="Désignation (Français)"
+                value={editNameFr}
+                onChange={(e) => setEditNameFr(e.target.value)}
+                required
+              />
+              <div dir="rtl">
+                <Input
+                  label="الاسم بالعربية (العربية - RTL)"
+                  value={editNameAr}
+                  onChange={(e) => setEditNameAr(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="sm:col-span-2 flex justify-between items-center pt-4 border-t border-slate-200 dark:border-teal-800">
+                <Button
+                  type="button"
+                  variant="danger"
+                  onClick={() => setProductToDelete(editingProduct)}
+                >
+                  Supprimer / Archiver
+                </Button>
+                <Button type="submit" variant="primary">
+                  Enregistrer les Modifications
+                </Button>
+              </div>
+            </form>
+          ) : (
+            <p className="py-6 text-center text-sm text-slate-500">
+              Aucun détail ni action n’est disponible pour cet élément.
+            </p>
+          )}
         </Card>
       )}
 
@@ -1708,7 +1782,7 @@ export const SupplierWorkspacePage: React.FC<{
                         variant="primary"
                         onClick={() => {
                           updateOrderStatus(o.id, 'SHIPPED');
-                          createLogisticsMission(o.id, 'usr-trans-01', true);
+                          createLogisticsMission(o.id, '', true);
                           notifyToast(`Commande ${o.orderNumber} remise au transporteur MedFreight !`, 'success');
                         }}
                       >
@@ -1728,14 +1802,23 @@ export const SupplierWorkspacePage: React.FC<{
       {/* ===================================================================== */}
       {section === 'order-detail' && (
         <Card
-          title={`Traitement Commande ${selectedOrder?.orderNumber || ''} & Affectation Logistique (Page 47)`}
-          subtitle={`Acheteur : ${selectedOrder?.clientName || ''} • Destination : ${selectedOrder?.shippingAddress || ''}`}
+          title={
+            selectedOrder
+              ? `Traitement Commande ${selectedOrder.orderNumber} & Affectation Logistique (Page 47)`
+              : 'Commande introuvable'
+          }
+          subtitle={
+            selectedOrder
+              ? `Acheteur : ${selectedOrder.clientName} • Destination : ${selectedOrder.shippingAddress}`
+              : 'Cette commande est introuvable ou ne fait pas partie de votre périmètre.'
+          }
           action={
             <Link to="/fournisseur/commandes">
               <Button size="sm" variant="secondary">← Retour Commandes</Button>
             </Link>
           }
         >
+          {selectedOrder ? (
           <div className="space-y-6 text-xs">
             {/* Lignes d'articles */}
             <div>
@@ -1829,7 +1912,7 @@ export const SupplierWorkspacePage: React.FC<{
                       size="sm"
                       variant="primary"
                       onClick={() => {
-                        const m = createLogisticsMission(selectedOrder.id, 'usr-trans-01', true);
+                        const m = createLogisticsMission(selectedOrder.id, '', true);
                         if (m) {
                           notifyToast(`Ordre de transport émis et transmis à MedFreight !`, 'success');
                         }
@@ -1842,6 +1925,11 @@ export const SupplierWorkspacePage: React.FC<{
               })()}
             </div>
           </div>
+          ) : (
+            <p className="py-6 text-center text-sm text-slate-500">
+              Aucun détail ni action n’est disponible pour cet élément.
+            </p>
+          )}
         </Card>
       )}
 
@@ -2261,13 +2349,6 @@ export const SupplierWorkspacePage: React.FC<{
             </div>
           </Card>
 
-          {/* Carte interactive des corridors de fret */}
-          <Card
-            title="Traçabilité GPS & Corridors de Transit Maritime / Routier"
-            subtitle="Visualisation interactive des flux logistiques entre l’Allemagne et le Maroc."
-          >
-            <InteractiveLogisticsMap />
-          </Card>
         </div>
       )}
 
@@ -2695,10 +2776,11 @@ export const SupplierWorkspacePage: React.FC<{
               </Button>
               <Button
                 variant="primary"
-                onClick={() => {
+                onClick={async () => {
                   if (!inboundProductId || inboundQty <= 0) return;
-                  recordInboundStock(inboundProductId, inboundQty, inboundReason, inboundBL, inboundBatch);
-                  setInboundModalOpen(false);
+                  if (await recordInboundStock(inboundProductId, inboundQty, inboundReason, inboundBL, inboundBatch)) {
+                    setInboundModalOpen(false);
+                  }
                 }}
               >
                 Enregistrer l'Entrée
@@ -2890,6 +2972,79 @@ export const SupplierWorkspacePage: React.FC<{
         document={activeDocumentPreview}
         onClose={() => setActiveDocumentPreview(null)}
       />
+
+      {/* =============================================================== */}
+      {/* MESSAGERIE FOURNISSEUR — LOT 10                                   */}
+      {/* =============================================================== */}
+      {section === 'messagerie' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Messagerie B2B</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Échangez avec vos clients et partenaires commerciaux.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 text-center space-y-3">
+            <div className="text-4xl">💬</div>
+            <p className="text-slate-600 dark:text-slate-300 text-sm">
+              Vos conversations clients apparaîtront ici. Le service backend <code>/api/v1/messaging/conversations</code> est connecté.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* ENTREPRISE FOURNISSEUR — LOT 7                                     */}
+      {/* =============================================================== */}
+      {section === 'entreprise' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Mon Entreprise</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Gérez le profil de votre organisation, ses membres et les invitations.
+            </p>
+          </div>
+          <CompanyManagementPanel actorId={currentUser.id} actorRole={currentUser.role} />
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* NOTIFICATIONS FOURNISSEUR — LOT 10                                 */}
+      {/* =============================================================== */}
+      {section === 'notifications' && (
+        <div className="space-y-4">
+          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Notifications</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Centre de notifications — vue complète via l'icône 🔔 en haut.
+          </p>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* SUPPORT FOURNISSEUR — LOT 9                                        */}
+      {/* =============================================================== */}
+      {section === 'support' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Centre d'assistance</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Tickets de support TradeLink.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 text-center space-y-3">
+            <div className="text-4xl">🎫</div>
+            <p className="text-slate-600 dark:text-slate-300 text-sm">
+              Créez un ticket pour toute question ou incident.
+            </p>
+            <button
+              className="px-4 py-2 rounded-xl bg-[#E85D22] text-white text-sm font-semibold hover:bg-[#c94e1a] transition-colors"
+              onClick={() => notifyToast('Création de ticket : disponible via /api/v1/support/tickets', 'info')}
+            >
+              Nouveau ticket
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

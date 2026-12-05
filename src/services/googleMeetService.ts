@@ -47,6 +47,19 @@ export interface GoogleMeetSessionSyncResult {
   error?: string;
 }
 
+export class GoogleMeetServiceError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = 'GoogleMeetServiceError';
+    this.statusCode = statusCode;
+    this.code = code;
+    Object.setPrototypeOf(this, GoogleMeetServiceError.prototype);
+  }
+}
+
 export class GoogleMeetService {
   private static instance: GoogleMeetService | null = null;
   private cachedAccessToken: string | null = null;
@@ -60,6 +73,15 @@ export class GoogleMeetService {
       GoogleMeetService.instance = new GoogleMeetService();
     }
     return GoogleMeetService.instance;
+  }
+
+  public static isDevSimulationAllowed(): boolean {
+    return process.env.NODE_ENV !== 'production' && process.env.GOOGLE_MEET_SIMULATE_IN_DEV === 'true';
+  }
+
+  private hasOAuthCredentials(): boolean {
+    const creds = this.getCredentialsFromEnv();
+    return Boolean(creds.clientId && creds.clientSecret && creds.refreshToken);
   }
 
   /**
@@ -223,6 +245,14 @@ export class GoogleMeetService {
       };
     }
 
+    if (!GoogleMeetService.isDevSimulationAllowed()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_NOT_CONFIGURED',
+        'Intégration Google Meet non configurée (identifiants OAuth2 manquants).'
+      );
+    }
+
     const seed = `${params.title}-${params.scheduledAt || nowIso}-${Date.now()}`;
     const code = GoogleMeetService.generateStandardMeetingCode(seed);
     const spaceId = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 12);
@@ -239,9 +269,10 @@ export class GoogleMeetService {
       accessType,
       syncStatus: 'SYNCED',
       fallbackSfuUsed: false,
-      message: 'Espace Google Meet v2 provisionné et configuré.',
+      message: 'Espace Google Meet v2 provisionné (simulation dev explicite).',
       createdAt: nowIso,
       metadata: {
+        isGatewaySimulated: true,
         entryPointAccess: 'ALL',
         scheduledAt: params.scheduledAt,
         durationMinutes: params.durationMinutes || 60,
@@ -254,7 +285,7 @@ export class GoogleMeetService {
 
   /**
    * Création dynamique d'un espace Google Meet officiel (Google Meet API v2 spaces.create)
-   * avec gestion automatique du fallback SFU sécurisé en cas d'indisponibilité.
+   * avec mécanisme fail-closed en cas d'identifiants absents ou d'erreur OAuth2/API.
    */
   public async createSpace(params: {
     title: string;
@@ -289,8 +320,9 @@ export class GoogleMeetService {
 
     // Si nous disposons d'un token valide, on appelle l'API Google Meet v2 officielle
     if (token) {
+      let response: Response;
       try {
-        const response = await fetch('https://meet.googleapis.com/v2/spaces', {
+        response = await fetch('https://meet.googleapis.com/v2/spaces', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
@@ -303,44 +335,69 @@ export class GoogleMeetService {
             },
           }),
         });
-
-        if (response.ok) {
-          const spaceData = (await response.json()) as {
-            name: string;
-            meetingUri: string;
-            meetingCode: string;
-            config?: { accessType?: string };
-          };
-
-          const meetingCode = spaceData.meetingCode || GoogleMeetService.parseGoogleMeetCode(spaceData.meetingUri) || '';
-
-          const result: GoogleMeetSpaceResult = {
-            success: true,
-            provider: 'GOOGLE_MEET',
-            spaceName: spaceData.name,
-            meetingUri: spaceData.meetingUri,
-            meetingCode,
-            accessType,
-            syncStatus: 'SYNCED',
-            fallbackSfuUsed: false,
-            message: 'Espace Google Meet v2 créé et synchronisé avec succès.',
-            createdAt: nowIso,
-            metadata: spaceData,
-          };
-
-          this.offlineSimulatedSpaces.set(result.spaceName, result);
-          return result;
-        } else {
-          // Journalisation et bascule vers mode dégradé sandbox / fallback SFU
-          console.warn(`[GoogleMeetService] Google Meet API v2 error HTTP ${response.status}, activation fallback`);
-        }
       } catch (err) {
-        console.warn('[GoogleMeetService] Network failure to Google Meet API, activating safe fallback:', err);
+        console.warn('[GoogleMeetService] Network failure to Google Meet API:', err);
+        throw new GoogleMeetServiceError(
+          502,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          'API Google Meet v2 indisponible (erreur réseau).'
+        );
       }
+
+      if (!response.ok) {
+        console.warn(`[GoogleMeetService] Google Meet API v2 error HTTP ${response.status}`);
+        throw new GoogleMeetServiceError(
+          response.status >= 500 ? 502 : 503,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          `API Google Meet v2 indisponible (HTTP ${response.status}).`
+        );
+      }
+
+      const spaceData = (await response.json()) as {
+        name: string;
+        meetingUri: string;
+        meetingCode: string;
+        config?: { accessType?: string };
+      };
+
+      const meetingCode =
+        spaceData.meetingCode || GoogleMeetService.parseGoogleMeetCode(spaceData.meetingUri) || '';
+
+      const result: GoogleMeetSpaceResult = {
+        success: true,
+        provider: 'GOOGLE_MEET',
+        spaceName: spaceData.name,
+        meetingUri: spaceData.meetingUri,
+        meetingCode,
+        accessType,
+        syncStatus: 'SYNCED',
+        fallbackSfuUsed: false,
+        message: 'Espace Google Meet v2 créé et synchronisé avec succès.',
+        createdAt: nowIso,
+        metadata: spaceData,
+      };
+
+      this.offlineSimulatedSpaces.set(result.spaceName, result);
+      return result;
     }
 
-    // Environnement sans credentials ou API injoignable :
-    // Génération d'un espace standard certifié TradeLink avec format officiel Google Meet v2
+    // Token absent : échec OAuth2 si credentials présents, sinon simulation dev explicite ou fail-closed
+    if (this.hasOAuthCredentials()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_AUTH_FAILED',
+        'Échec de l’authentification OAuth2 Google Meet (jeton d’accès refusé ou indisponible).'
+      );
+    }
+
+    if (!GoogleMeetService.isDevSimulationAllowed()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_NOT_CONFIGURED',
+        'Intégration Google Meet non configurée (identifiants OAuth2 manquants).'
+      );
+    }
+
     const seed = `${params.title}-${params.scheduledAt || nowIso}-${Date.now()}`;
     const code = GoogleMeetService.generateStandardMeetingCode(seed);
     const spaceId = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 12);
@@ -357,10 +414,10 @@ export class GoogleMeetService {
       accessType,
       syncStatus: 'SYNCED',
       fallbackSfuUsed: false,
-      message: 'Espace Google Meet provisionné via passerelle TradeLink sécurisée.',
+      message: 'Espace Google Meet provisionné via simulation dev explicite.',
       createdAt: nowIso,
       metadata: {
-        isGatewaySimulated: !token,
+        isGatewaySimulated: true,
         entryPointAccess: 'ALL',
         scheduledAt: params.scheduledAt,
         durationMinutes: params.durationMinutes || 60,
@@ -387,8 +444,9 @@ export class GoogleMeetService {
     const endDate = new Date(startDate.getTime() + durationMs);
 
     if (token) {
+      let res: Response;
       try {
-        const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?conferenceDataVersion=1', {
+        res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?conferenceDataVersion=1', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
@@ -408,22 +466,49 @@ export class GoogleMeetService {
             attendees: params.attendees?.map((email) => ({ email })),
           }),
         });
-
-        if (res.ok) {
-          const evt = (await res.json()) as { id: string; hangoutLink: string };
-          const code = GoogleMeetService.parseGoogleMeetCode(evt.hangoutLink) || '';
-          return {
-            eventId: evt.id,
-            hangoutLink: evt.hangoutLink,
-            meetingCode: code,
-          };
-        }
       } catch (err) {
         console.warn('[GoogleMeetService] Calendar API event creation failed:', err);
+        throw new GoogleMeetServiceError(
+          502,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          'API Google Calendar v3 indisponible (erreur réseau).'
+        );
       }
+
+      if (!res.ok) {
+        throw new GoogleMeetServiceError(
+          res.status >= 500 ? 502 : 503,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          `API Google Calendar v3 indisponible (HTTP ${res.status}).`
+        );
+      }
+
+      const evt = (await res.json()) as { id: string; hangoutLink: string };
+      const code = GoogleMeetService.parseGoogleMeetCode(evt.hangoutLink) || '';
+      return {
+        eventId: evt.id,
+        hangoutLink: evt.hangoutLink,
+        meetingCode: code,
+      };
     }
 
-    // Réponse déterministe certifiée pour le mode offline / sandbox
+    if (this.hasOAuthCredentials()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_AUTH_FAILED',
+        'Échec de l’authentification OAuth2 Google Calendar/Meet.'
+      );
+    }
+
+    if (!GoogleMeetService.isDevSimulationAllowed()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_NOT_CONFIGURED',
+        'Intégration Google Calendar/Meet non configurée (identifiants OAuth2 manquants).'
+      );
+    }
+
+    // Réponse déterministe explicite en mode simulation dev autorisé
     const code = GoogleMeetService.generateStandardMeetingCode(`cal-${params.title}-${params.startTime}`);
     return {
       eventId: `gcal-${Date.now().toString(36)}`,
@@ -438,28 +523,65 @@ export class GoogleMeetService {
   public async getSpace(spaceName: string): Promise<GoogleMeetSpaceResult | null> {
     const token = await this.getAccessToken();
     if (token && spaceName.startsWith('spaces/')) {
+      let res: Response;
       try {
-        const res = await fetch(`https://meet.googleapis.com/v2/${spaceName}`, {
+        res = await fetch(`https://meet.googleapis.com/v2/${spaceName}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (res.ok) {
-          const data = (await res.json()) as any;
-          return {
-            success: true,
-            provider: 'GOOGLE_MEET',
-            spaceName: data.name,
-            meetingUri: data.meetingUri,
-            meetingCode: data.meetingCode || GoogleMeetService.parseGoogleMeetCode(data.meetingUri) || '',
-            accessType: data.config?.accessType || 'TRUSTED',
-            syncStatus: 'SYNCED',
-            fallbackSfuUsed: false,
-            message: 'Espace Google Meet récupéré en direct.',
-            createdAt: new Date().toISOString(),
-          };
-        }
       } catch (err) {
         console.warn(`[GoogleMeetService] Failed to get space ${spaceName}:`, err);
+        throw new GoogleMeetServiceError(
+          502,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          'API Google Meet v2 indisponible lors de la lecture de l’espace.'
+        );
       }
+
+      if (res.status === 404) {
+        return null;
+      }
+      if (!res.ok) {
+        throw new GoogleMeetServiceError(
+          res.status >= 500 ? 502 : 503,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          `API Google Meet v2 indisponible (HTTP ${res.status}).`
+        );
+      }
+
+      const data = (await res.json()) as {
+        name: string;
+        meetingUri: string;
+        meetingCode?: string;
+        config?: { accessType?: 'OPEN' | 'TRUSTED' | 'RESTRICTED' };
+      };
+      return {
+        success: true,
+        provider: 'GOOGLE_MEET',
+        spaceName: data.name,
+        meetingUri: data.meetingUri,
+        meetingCode: data.meetingCode || GoogleMeetService.parseGoogleMeetCode(data.meetingUri) || '',
+        accessType: data.config?.accessType || 'TRUSTED',
+        syncStatus: 'SYNCED',
+        fallbackSfuUsed: false,
+        message: 'Espace Google Meet récupéré en direct.',
+        createdAt: new Date().toISOString(),
+      };
+    }
+
+    if (this.hasOAuthCredentials() && !token) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_AUTH_FAILED',
+        'Échec de l’authentification OAuth2 Google Meet.'
+      );
+    }
+
+    if (!GoogleMeetService.isDevSimulationAllowed()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_NOT_CONFIGURED',
+        'Intégration Google Meet non configurée (identifiants OAuth2 manquants).'
+      );
     }
 
     return this.offlineSimulatedSpaces.get(spaceName) || null;
@@ -471,24 +593,53 @@ export class GoogleMeetService {
   public async endActiveConference(spaceName: string): Promise<{ success: boolean; spaceName: string; message: string }> {
     const token = await this.getAccessToken();
     if (token && spaceName.startsWith('spaces/')) {
+      let res: Response;
       try {
-        const res = await fetch(`https://meet.googleapis.com/v2/${spaceName}:endActiveConference`, {
+        res = await fetch(`https://meet.googleapis.com/v2/${spaceName}:endActiveConference`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (res.ok) {
-          return {
-            success: true,
-            spaceName,
-            message: 'Conférence Google Meet terminée avec succès.',
-          };
-        }
       } catch (err) {
         console.warn(`[GoogleMeetService] Failed to end conference ${spaceName}:`, err);
+        throw new GoogleMeetServiceError(
+          502,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          'API Google Meet v2 indisponible lors de la clôture de la conférence.'
+        );
       }
+
+      if (!res.ok) {
+        throw new GoogleMeetServiceError(
+          res.status >= 500 ? 502 : 503,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          `API Google Meet v2 indisponible lors de la clôture (HTTP ${res.status}).`
+        );
+      }
+
+      return {
+        success: true,
+        spaceName,
+        message: 'Conférence Google Meet terminée avec succès.',
+      };
     }
 
-    // En local / offline
+    if (this.hasOAuthCredentials() && !token) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_AUTH_FAILED',
+        'Échec de l’authentification OAuth2 Google Meet.'
+      );
+    }
+
+    if (!GoogleMeetService.isDevSimulationAllowed()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_NOT_CONFIGURED',
+        'Intégration Google Meet non configurée (identifiants OAuth2 manquants).'
+      );
+    }
+
+    // En mode simulation dev explicite
     if (this.offlineSimulatedSpaces.has(spaceName)) {
       const space = this.offlineSimulatedSpaces.get(spaceName)!;
       space.syncStatus = 'SYNCED';
@@ -497,7 +648,7 @@ export class GoogleMeetService {
     return {
       success: true,
       spaceName,
-      message: 'Conférence Google Meet clôturée via session manager.',
+      message: 'Conférence Google Meet clôturée via session manager (simulation dev).',
     };
   }
 
@@ -555,7 +706,11 @@ export class GoogleMeetService {
     const creds = this.getCredentialsFromEnv();
     const clientId = creds.clientId?.trim();
     if (!clientId) {
-      throw new Error('GOOGLE_MEET_CLIENT_ID_NOT_CONFIGURED');
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_OAUTH_NOT_CONFIGURED',
+        'GOOGLE_MEET_CLIENT_ID_NOT_CONFIGURED'
+      );
     }
     const scopes = params.scopes && params.scopes.length > 0 ? params.scopes : GoogleMeetService.getRequiredScopes();
     const query = new URLSearchParams({
@@ -644,6 +799,13 @@ export class GoogleMeetService {
     spaceName: string,
     config: { accessType: 'OPEN' | 'TRUSTED' | 'RESTRICTED'; entryPointAccess?: 'ALL' | 'CREATOR_APP_ONLY' }
   ): GoogleMeetSpaceResult | null {
+    if (!GoogleMeetService.isDevSimulationAllowed()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_NOT_CONFIGURED',
+        'Intégration Google Meet non configurée (identifiants OAuth2 manquants).'
+      );
+    }
     const existing = this.offlineSimulatedSpaces.get(spaceName);
     if (!existing) return null;
     const updated: GoogleMeetSpaceResult = {
@@ -665,8 +827,9 @@ export class GoogleMeetService {
   ): Promise<GoogleMeetSpaceResult | null> {
     const token = await this.getAccessToken();
     if (token && spaceName.startsWith('spaces/')) {
+      let res: Response;
       try {
-        const res = await fetch(
+        res = await fetch(
           `https://meet.googleapis.com/v2/${spaceName}?updateMask=config.accessType,config.entryPointAccess`,
           {
             method: 'PATCH',
@@ -683,25 +846,54 @@ export class GoogleMeetService {
             }),
           }
         );
-        if (res.ok) {
-          const data = (await res.json()) as any;
-          return {
-            success: true,
-            provider: 'GOOGLE_MEET',
-            spaceName: data.name,
-            meetingUri: data.meetingUri,
-            meetingCode: data.meetingCode || GoogleMeetService.parseGoogleMeetCode(data.meetingUri) || '',
-            accessType: data.config?.accessType || config.accessType,
-            syncStatus: 'SYNCED',
-            fallbackSfuUsed: false,
-            message: 'Espace Google Meet mis à jour via spaces.patch.',
-            createdAt: new Date().toISOString(),
-          };
-        }
       } catch (err) {
         console.warn(`[GoogleMeetService] spaces.patch failed for ${spaceName}:`, err);
+        throw new GoogleMeetServiceError(
+          502,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          'API Google Meet v2 indisponible lors de la mise à jour de l’espace.'
+        );
       }
+
+      if (res.status === 404) {
+        return null;
+      }
+      if (!res.ok) {
+        throw new GoogleMeetServiceError(
+          res.status >= 500 ? 502 : 503,
+          'GOOGLE_MEET_API_UNAVAILABLE',
+          `API Google Meet v2 indisponible lors de spaces.patch (HTTP ${res.status}).`
+        );
+      }
+
+      const data = (await res.json()) as {
+        name: string;
+        meetingUri: string;
+        meetingCode?: string;
+        config?: { accessType?: 'OPEN' | 'TRUSTED' | 'RESTRICTED' };
+      };
+      return {
+        success: true,
+        provider: 'GOOGLE_MEET',
+        spaceName: data.name,
+        meetingUri: data.meetingUri,
+        meetingCode: data.meetingCode || GoogleMeetService.parseGoogleMeetCode(data.meetingUri) || '',
+        accessType: data.config?.accessType || config.accessType,
+        syncStatus: 'SYNCED',
+        fallbackSfuUsed: false,
+        message: 'Espace Google Meet mis à jour via spaces.patch.',
+        createdAt: new Date().toISOString(),
+      };
     }
+
+    if (this.hasOAuthCredentials() && !token) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_AUTH_FAILED',
+        'Échec de l’authentification OAuth2 Google Meet.'
+      );
+    }
+
     return this.patchSpaceSync(spaceName, config);
   }
 
@@ -723,6 +915,13 @@ export class GoogleMeetService {
       transcriptsAvailable: boolean;
     }[];
   } {
+    if (!GoogleMeetService.isDevSimulationAllowed()) {
+      throw new GoogleMeetServiceError(
+        503,
+        'GOOGLE_MEET_NOT_CONFIGURED',
+        'Intégration Google Meet non configurée (identifiants OAuth2 manquants).'
+      );
+    }
     const confId = crypto.createHash('sha256').update(spaceName).digest('hex').slice(0, 12);
     const confName = `conferenceRecords/${confId}`;
     const partName = `${confName}/participants/part-host-01`;

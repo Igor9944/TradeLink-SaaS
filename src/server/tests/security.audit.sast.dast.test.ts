@@ -39,8 +39,8 @@ function createSecurityTestDatabase(): DatabaseStateSnapshot {
         supplierId: 'usr-supp-sec',
         supplierName: 'Fournisseur A',
         category: 'Matériel Industriel',
-        name: { fr: 'Turbine Vapeur 100kW', en: 'Steam Turbine 100kW', ar: 'توربين بخاري' },
-        description: { fr: 'Haute efficacité', en: 'High efficiency', ar: 'كفاءة عالية' },
+        name: { fr: 'Turbine Vapeur 100kW', en: 'Steam Turbine 100kW', ar: 'توربين بخاري', es: 'steam turbine 100kw' },
+        description: { fr: 'Haute efficacité', en: 'High efficiency', ar: 'كفاءة عالية', es: 'high efficiency' },
         unitPrice: '45000.00',
         currency: 'EUR',
         taxRate: '20.0',
@@ -258,23 +258,29 @@ export function runSecurityAuditTestSuite() {
       },
       body: {
         sku: `SEC-XSS-${Date.now().toString(36)}`,
+        supplierId: 'usr-supp-01',
+        supplierName: 'EuroTech Industrial GmbH',
         name: { fr: `Produit ${xss}`, en: `Product ${xss}`, ar: `منتج ${xss}` },
         description: { fr: `Description ${xss}`, en: 'Desc EN', ar: 'Desc AR' },
-        category: 'Test Sécurité',
+        category: 'COLD_CHAIN',
+        categoryId: 'cat-cold-chain',
         unitPrice: '100.00',
         currency: 'EUR',
+        unit: 'PIECE',
         stockAvailable: 10,
-        icon3d: 'box',
+        icon3d: 'parcel-stack',
         originCountry: 'FR',
         incoterm: 'DAP',
         leadTimeDays: 2,
-        isPublished: true,
       },
       correlationId: `corr-xss-${Date.now()}`,
       ipAddress: '10.0.0.99',
     });
 
-    assert(productCreateRes.statusCode === 201, 'Création produit avec assainissement HTML réussie');
+    assert(
+      productCreateRes.statusCode === 201,
+      `Création produit avec assainissement HTML réussie (reçu ${productCreateRes.statusCode}: ${JSON.stringify(productCreateRes.body)})`
+    );
     const created = productCreateRes.body.data as any;
     // Les balises <script> et onerror doivent être neutralisées ou échappées
     assert(!created.name.fr.includes('<script>'), 'Balise <script> strippée ou échappée');

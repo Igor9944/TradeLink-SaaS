@@ -8,9 +8,8 @@
     <script>
       try {
         const savedScheme = localStorage.getItem("color-scheme");
-        // Par défaut, le thème CLAIR (lumineux / blanc) est activé pour une interface B2B claire.
-        // Le mode sombre ne s'active que si l'utilisateur l'a explicitement choisi ("dark").
-        const isDark = savedScheme === "dark";
+        const isDark = savedScheme === "dark"
+          || (savedScheme !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
         const meta = document.querySelector('meta[name="color-scheme"]');
         if (meta) {
           meta.content = isDark ? "dark" : "light";

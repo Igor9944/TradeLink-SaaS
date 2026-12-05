@@ -1522,12 +1522,18 @@ export class ImportExportEngine {
     approverAdminId: string
   ): DatabaseSandboxSession {
     if (session.dualAdminApproval.status !== 'PENDING_SECOND_ADMIN') {
-      throw new Error(`Statut d'approbation invalide : ${session.dualAdminApproval.status}.`);
+      throw new AppError(
+        409,
+        'INVALID_APPROVAL_STATE',
+        `Statut d'approbation invalide : ${session.dualAdminApproval.status}.`
+      );
     }
 
     // Protection stricte anti-auto-approbation
     if (session.dualAdminApproval.initiatedBy === approverAdminId) {
-      throw new Error(
+      throw new AppError(
+        403,
+        'ADMIN_SELF_APPROVAL_FORBIDDEN',
         'ADMIN_SELF_APPROVAL_FORBIDDEN (Sécurité Stage 3) : L’administrateur initiateur ne peut en aucun cas approuver sa propre migration sensible. Une validation distincte par un second administrateur est obligatoire.'
       );
     }
@@ -1550,11 +1556,19 @@ export class ImportExportEngine {
     executionLog: string[];
   } {
     if (session.dualAdminApproval.status !== 'APPROVED') {
-      throw new Error('Migration refusée : La double approbation par deux administrateurs distincts n’a pas été accordée.');
+      throw new AppError(
+        409,
+        'MIGRATION_APPROVAL_REQUIRED',
+        'Migration refusée : La double approbation par deux administrateurs distincts n’a pas été accordée.'
+      );
     }
 
     if (!session.compatibilityReport.isCompatible) {
-      throw new Error('Migration refusée : Incompatibilité structurelle détectée.');
+      throw new AppError(
+        409,
+        'MIGRATION_INCOMPATIBLE_SCHEMA',
+        'Migration refusée : Incompatibilité structurelle détectée.'
+      );
     }
 
     session.status = 'MIGRATION_EXECUTED';
@@ -1579,6 +1593,167 @@ export class ImportExportEngine {
   // 4. MOTEUR D'EXPORTATION MULTI-FORMATS CERTIFIÉ (CSV, XLSX, JSON, PDF)
   // ============================================================================
 
+  private static readonly VALID_EXPORT_ENTITIES = new Set<ExportDatasetType>([
+    'PRODUCTS',
+    'ORDERS',
+    'INVOICES',
+    'ENTRIES',
+    'AUDIT_LOGS',
+    'CUSTOM',
+  ]);
+
+  private static readonly VALID_EXPORT_FORMATS = new Set<ExportFormatType>([
+    'CSV',
+    'XLS',
+    'XLSX',
+    'ODS',
+    'PDF',
+    'DOCX',
+    'ODT',
+    'RTF',
+    'TXT',
+    'JSON',
+    'XML',
+    'YAML',
+    'SQL',
+    'SQLITE',
+    'DBF',
+    'CDX',
+    'BAK',
+  ]);
+
+  private static escapePdfText(value: unknown): string {
+    const asciiSafe = String(value ?? '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\x20-\x7E]/g, ' ');
+    return asciiSafe
+      .replace(/\\/g, '\\\\')
+      .replace(/\(/g, '\\(')
+      .replace(/\)/g, '\\)')
+      .replace(/[\r\n]+/g, ' ');
+  }
+
+  private static buildBinaryExportPdf(
+    entity: ExportDatasetType,
+    keys: string[],
+    records: any[]
+  ): string {
+    const dateStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const displayKeys = keys.slice(0, 5);
+    const contentLines: string[] = [];
+
+    // En-tête bannière TradeLink
+    contentLines.push('q');
+    contentLines.push('0.05 0.15 0.35 rg');
+    contentLines.push('20 780 555 42 re');
+    contentLines.push('f');
+    contentLines.push('1 1 1 rg');
+    contentLines.push('BT');
+    contentLines.push('/F2 14 Tf');
+    contentLines.push('30 798 Td');
+    contentLines.push(`(TRADELINK V6.2 OFFICIAL DATA EXPORT - ${this.escapePdfText(entity)}) Tj`);
+    contentLines.push('ET');
+
+    // Métadonnées
+    contentLines.push('0 0 0 rg');
+    contentLines.push('BT');
+    contentLines.push('/F1 9 Tf');
+    contentLines.push('30 760 Td');
+    contentLines.push(`(Entity: ${this.escapePdfText(entity)}  |  Date: ${dateStr} UTC  |  Records: ${records.length}) Tj`);
+    contentLines.push('0 -14 Td');
+    contentLines.push('(Integrity: SHA-256 CERTIFIED BY TRADELINK SECURE EXPORT ENGINE) Tj');
+    contentLines.push('ET');
+
+    // En-tête tableau
+    contentLines.push('0.10 0.20 0.40 rg');
+    contentLines.push('25 715 545 18 re');
+    contentLines.push('f');
+    contentLines.push('1 1 1 rg');
+    contentLines.push('BT');
+    contentLines.push('/F2 8 Tf');
+    contentLines.push('32 721 Td');
+    const colWidthPts = displayKeys.length > 0 ? Math.floor(525 / displayKeys.length) : 525;
+    displayKeys.forEach((k, idx) => {
+      if (idx > 0) contentLines.push(`${colWidthPts} 0 Td`);
+      contentLines.push(`(${this.escapePdfText(k.toUpperCase().slice(0, 18))}) Tj`);
+    });
+    contentLines.push('ET');
+
+    // Lignes de données (max 38 lignes sur la page A4)
+    let curY = 696;
+    const maxRows = 38;
+    const visibleRecords = records.slice(0, maxRows);
+    visibleRecords.forEach((r, rowIdx) => {
+      if (rowIdx % 2 === 1) {
+        contentLines.push('0.96 0.97 0.99 rg');
+        contentLines.push(`25 ${curY - 4} 545 15 re`);
+        contentLines.push('f');
+      }
+      contentLines.push('0 0 0 rg');
+      contentLines.push('BT');
+      contentLines.push('/F1 8 Tf');
+      contentLines.push(`32 ${curY} Td`);
+      displayKeys.forEach((k, idx) => {
+        if (idx > 0) contentLines.push(`${colWidthPts} 0 Td`);
+        const rawVal = r[k] ?? '';
+        const valStr = typeof rawVal === 'object' ? JSON.stringify(rawVal) : String(rawVal);
+        contentLines.push(`(${this.escapePdfText(valStr.slice(0, 20))}) Tj`);
+      });
+      contentLines.push('ET');
+      curY -= 15;
+    });
+
+    if (records.length === 0) {
+      contentLines.push('0 0 0 rg');
+      contentLines.push('BT');
+      contentLines.push('/F1 9 Tf');
+      contentLines.push('32 690 Td');
+      contentLines.push('(Aucun enregistrement trouve pour cette exportation.) Tj');
+      contentLines.push('ET');
+    }
+
+    // Pied de page
+    contentLines.push('0 0 0 rg');
+    contentLines.push('BT');
+    contentLines.push('/F2 8 Tf');
+    contentLines.push('30 35 Td');
+    contentLines.push(
+      `(TOTAL ITEMS EXPORTED: ${records.length} RECORDS | GENERATED BY TRADELINK SECURE EXPORT ENGINE) Tj`
+    );
+    contentLines.push('ET');
+    contentLines.push('Q');
+
+    const streamContent = contentLines.join('\n');
+    const streamLength = Buffer.byteLength(streamContent, 'utf8');
+
+    const objects: string[] = [
+      '%PDF-1.4\n',
+      '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+      '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>\nendobj\n',
+      `4 0 obj\n<< /Length ${streamLength} >>\nstream\n${streamContent}\nendstream\nendobj\n`,
+      '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+      '6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
+    ];
+
+    let offset = 0;
+    const xrefOffsets: number[] = [0];
+    for (let i = 0; i < objects.length; i++) {
+      if (i > 0) xrefOffsets.push(offset);
+      offset += Buffer.byteLength(objects[i], 'utf8');
+    }
+
+    const xrefStart = offset;
+    let xref = `xref\n0 ${objects.length}\n0000000000 65535 f \n`;
+    for (let i = 1; i < xrefOffsets.length; i++) {
+      xref += String(xrefOffsets[i]).padStart(10, '0') + ' 00000 n \n';
+    }
+
+    const trailer = `trailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+    return objects.join('') + xref + trailer;
+  }
+
   /**
    * Exporte un jeu de données en CSV, XLSX, JSON ou PDF avec protection anti-injection
    */
@@ -1590,16 +1765,46 @@ export class ImportExportEngine {
     preventFormulaInjection?: boolean;
   }): DataExportResult {
     const { entity, format, records } = params;
+    const normalizedEntity = String(entity || '').trim().toUpperCase() as ExportDatasetType;
+    const normalizedFormat = String(format || '').trim().toUpperCase() as ExportFormatType;
+
+    if (!this.VALID_EXPORT_ENTITIES.has(normalizedEntity)) {
+      throw new AppError(
+        400,
+        'INVALID_EXPORT_ENTITY',
+        `Entité d'exportation non prise en charge : ${String(entity)}.`
+      );
+    }
+    if (!this.VALID_EXPORT_FORMATS.has(normalizedFormat)) {
+      throw new AppError(
+        400,
+        'INVALID_EXPORT_FORMAT',
+        `Format d'exportation non pris en charge : ${String(format)}.`
+      );
+    }
+
     const preventFormula = params.preventFormulaInjection ?? true;
     const timestamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     let preventedCount = 0;
 
     if (records.length === 0) {
-      const emptyContent = format === 'JSON' ? '[]' : '';
+      if (normalizedFormat === 'PDF') {
+        const emptyPdf = this.buildBinaryExportPdf(normalizedEntity, [], []);
+        return {
+          fileName: `tradelink_${normalizedEntity.toLowerCase()}_${timestamp}.pdf`,
+          content: emptyPdf,
+          mimeType: 'application/pdf',
+          sha256: computeSha256Hex(emptyPdf),
+          rowsCount: 0,
+          generatedAt: new Date().toISOString(),
+          preventedInjectionsCount: 0,
+        };
+      }
+      const emptyContent = normalizedFormat === 'JSON' ? '[]' : '';
       return {
-        fileName: `tradelink_${entity.toLowerCase()}_${timestamp}.${format.toLowerCase()}`,
+        fileName: `tradelink_${normalizedEntity.toLowerCase()}_${timestamp}.${normalizedFormat.toLowerCase()}`,
         content: emptyContent,
-        mimeType: 'text/plain',
+        mimeType: normalizedFormat === 'JSON' ? 'application/json;charset=utf-8;' : 'text/plain',
         sha256: computeSha256Hex(emptyContent),
         rowsCount: 0,
         generatedAt: new Date().toISOString(),
@@ -1615,9 +1820,9 @@ export class ImportExportEngine {
 
     let outputContent = '';
     let mimeType = 'text/plain';
-    const ext = format.toLowerCase();
+    const ext = normalizedFormat.toLowerCase();
 
-    switch (format) {
+    switch (normalizedFormat) {
       case 'CSV': {
         mimeType = 'text/csv;charset=utf-8;';
         const formatFormula = (raw: string): string => {
@@ -1646,7 +1851,7 @@ export class ImportExportEngine {
       case 'XLS':
       case 'XLSX': {
         mimeType =
-          format === 'XLS'
+          normalizedFormat === 'XLS'
             ? 'application/vnd.ms-excel;'
             : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;';
         const formatFormula = (raw: string): string => {
@@ -1662,7 +1867,7 @@ export class ImportExportEngine {
           `<?mso-application progid="Excel.Sheet"?>\n` +
           `<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"\n` +
           ` xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">\n` +
-          `  <Worksheet ss:Name="${escapeXml(entity)}">\n` +
+          `  <Worksheet ss:Name="${escapeXml(normalizedEntity)}">\n` +
           `    <Table>\n` +
           `      <Row>\n` +
           keys.map((k) => `        <Cell><Data ss:Type="String">${escapeXml(formatFormula(k))}</Data></Cell>\n`).join('') +
@@ -1891,10 +2096,10 @@ export class ImportExportEngine {
 
       case 'SQL':
       case 'SQLITE': {
-        mimeType = format === 'SQLITE' ? 'application/vnd.sqlite3;' : 'application/sql;charset=utf-8;';
-        const tableName = `tl_${entity.toLowerCase()}`;
+        mimeType = normalizedFormat === 'SQLITE' ? 'application/vnd.sqlite3;' : 'application/sql;charset=utf-8;';
+        const tableName = `tl_${normalizedEntity.toLowerCase()}`;
         const headerComment =
-          format === 'SQLITE'
+          normalizedFormat === 'SQLITE'
             ? `-- SQLite 3 Compatible Schema & Data Dump (TABLE: ${tableName})\nBEGIN TRANSACTION;\n`
             : `-- TRADELINK V6.0 PostgreSQL 16 Compatible SQL Dump (TABLE: ${tableName})\n`;
         const ddl = `CREATE TABLE IF NOT EXISTS "${tableName}" (\n  ${keys.map((k) => `"${k}" TEXT`).join(',\n  ')}\n);\n`;
@@ -1909,7 +2114,7 @@ export class ImportExportEngine {
             .join(', ');
           return `INSERT INTO "${tableName}" ("${keys.join('", "')}") VALUES (${vals});`;
         });
-        const footer = format === 'SQLITE' ? '\nCOMMIT;' : '';
+        const footer = normalizedFormat === 'SQLITE' ? '\nCOMMIT;' : '';
         outputContent = headerComment + ddl + inserts.join('\n') + footer;
         break;
       }
@@ -1967,45 +2172,20 @@ export class ImportExportEngine {
 
       case 'PDF': {
         mimeType = 'application/pdf';
-        // Génération de la mise en page tabulaire textuelle structurée (compatible rendu PDF client & backend)
-        const dateStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
-        const colWidth = 24;
-        const separatorLine = '+'.padEnd(colWidth * Math.min(keys.length, 5), '-') + '+';
-
-        outputContent =
-          `%PDF-1.4\n` +
-          `% TRADELINK V6.0 OFFICIAL DATA EXPORT REPORT\n` +
-          `% ENTITY: ${entity} | DATE: ${dateStr}\n` +
-          `% SHA-256 INTEGRITY CERTIFIED\n\n` +
-          `${separatorLine}\n` +
-          `| ` +
-          keys.slice(0, 5).map((k) => k.toUpperCase().padEnd(colWidth - 2, ' ')).join('| ') +
-          `|\n` +
-          `${separatorLine}\n` +
-          records
-            .slice(0, 500)
-            .map((r) => {
-              return (
-                `| ` +
-                keys
-                  .slice(0, 5)
-                  .map((k) => {
-                    const val = r[k] ?? '';
-                    const str = (typeof val === 'object' ? JSON.stringify(val) : String(val)).slice(0, colWidth - 3);
-                    return str.padEnd(colWidth - 2, ' ');
-                  })
-                  .join('| ') +
-                `|`
-              );
-            })
-            .join('\n') +
-          `\n${separatorLine}\n\n` +
-          `[TOTAL ITEMS EXPORTED: ${records.length} RECORDS | GENERATED BY TRADELINK SECURE EXPORT ENGINE]\n%%EOF`;
+        outputContent = this.buildBinaryExportPdf(normalizedEntity, keys, records);
         break;
+      }
+
+      default: {
+        throw new AppError(
+          400,
+          'INVALID_EXPORT_FORMAT',
+          `Format d'exportation non pris en charge : ${String(format)}.`
+        );
       }
     }
 
-    const fileName = `tradelink_${entity.toLowerCase()}_${timestamp}.${ext}`;
+    const fileName = `tradelink_${normalizedEntity.toLowerCase()}_${timestamp}.${ext}`;
     const sha256 = computeSha256Hex(outputContent);
 
     return {

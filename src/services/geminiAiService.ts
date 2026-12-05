@@ -98,6 +98,63 @@ export interface RagQueryResult {
   modelUsed: GeminiModelId;
 }
 
+export function redactGeminiSensitiveData(input: string): {
+  sanitized: string;
+  redactionsCount: number;
+} {
+  if (!input || typeof input !== 'string') {
+    return { sanitized: '', redactionsCount: 0 };
+  }
+
+  let sanitized = input;
+  let redactionsCount = 0;
+
+  const replaceAndCount = (pattern: RegExp, replacement: string) => {
+    sanitized = sanitized.replace(pattern, () => {
+      redactionsCount += 1;
+      return replacement;
+    });
+  };
+
+  // 1. Tokens JWT complets
+  replaceAndCount(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]');
+
+  // 2. En-têtes Bearer
+  replaceAndCount(/\bBearer\s+[A-Za-z0-9\-_.~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]');
+
+  // 3. Clés Google / Gemini API (AIza...)
+  replaceAndCount(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_API_KEY]');
+
+  // 4. Clés Stripe, GitHub, AWS et jetons API standards
+  replaceAndCount(
+    /\b(?:(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{16,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/g,
+    '[REDACTED_TOKEN]'
+  );
+
+  // 5. Mots de passe / secrets explicites
+  replaceAndCount(
+    /\b(?:password|motdepasse|mot\s+de\s+passe|pwd|pass|api_secret|secret_key)\s*[:=]\s*[^\s,;]+/gi,
+    '[REDACTED_PASSWORD]'
+  );
+
+  // 6. Adresses email (PII)
+  replaceAndCount(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]');
+
+  // 7. Numéros IBAN (compacts ou groupés par blocs de 4)
+  replaceAndCount(
+    /\b[A-Za-z]{2}\d{2}(?:[ ]?[A-Za-z0-9]{4}){2,7}(?:[ ]?[A-Za-z0-9]{1,4})?\b|\b[A-Za-z]{2}\d{2}[A-Za-z0-9]{10,30}\b/g,
+    '[REDACTED_IBAN]'
+  );
+
+  // 8. Numéros de carte bancaire (13 à 19 chiffres)
+  replaceAndCount(/\b(?:\d{4}[ -]?){3}\d{4,7}\b/g, '[REDACTED_CARD]');
+
+  // 9. Cryptogrammes CVV / CVC
+  replaceAndCount(/\b(?:CVV|CVC|CID|cryptogramme)\s*[:=]?\s*\d{3,4}\b/gi, '[REDACTED_CVV]');
+
+  return { sanitized, redactionsCount };
+}
+
 export class GeminiAiService {
   private static instance: GeminiAiService | null = null;
   private cache: Map<string, { response: GeminiContentResponse; expiresAt: number }> = new Map();
@@ -146,7 +203,7 @@ export class GeminiAiService {
   }
 
   /**
-   * Appel sécurisé avec retry exponentiel et mise en cache
+   * Appel sécurisé avec retry exponentiel, redaction PII/secrets et mise en cache
    */
   public async generateContent(
     prompt: string,
@@ -156,10 +213,15 @@ export class GeminiAiService {
     const temperature = options.temperature ?? 0.2;
     const maxOutputTokens = options.maxOutputTokens ?? 2048;
 
-    // Clé de cache déterministe SHA-256
+    const { sanitized: sanitizedPrompt } = redactGeminiSensitiveData(prompt);
+    const sanitizedSystemInstruction = options.systemInstruction
+      ? redactGeminiSensitiveData(options.systemInstruction).sanitized
+      : undefined;
+
+    // Clé de cache déterministe SHA-256 (basée sur l'entrée assainie)
     const cacheKey = crypto
       .createHash('sha256')
-      .update(`${model}:${prompt}:${options.systemInstruction || ''}`)
+      .update(`${model}:${sanitizedPrompt}:${sanitizedSystemInstruction || ''}`)
       .digest('hex');
 
     if (!options.bypassCache && this.cache.has(cacheKey)) {
@@ -173,14 +235,14 @@ export class GeminiAiService {
 
     const apiKey = this.getApiKey();
 
-    // Si la clé cloud est configurée, appel réel à l'API Google Gemini
+    // Si la clé cloud est configurée, appel réel à l'API Google Gemini (via header x-goog-api-key)
     if (apiKey) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
       const payload: Record<string, unknown> = {
         contents: [
           {
             role: 'user',
-            parts: [{ text: prompt }],
+            parts: [{ text: sanitizedPrompt }],
           },
         ],
         generationConfig: {
@@ -189,9 +251,9 @@ export class GeminiAiService {
         },
       };
 
-      if (options.systemInstruction) {
+      if (sanitizedSystemInstruction) {
         payload.systemInstruction = {
-          parts: [{ text: options.systemInstruction }],
+          parts: [{ text: sanitizedSystemInstruction }],
         };
       }
 
@@ -200,7 +262,10 @@ export class GeminiAiService {
         try {
           const res = await fetch(url, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
             body: JSON.stringify(payload),
           });
 
@@ -211,12 +276,15 @@ export class GeminiAiService {
           }
 
           if (res.ok) {
-            const data = (await res.json()) as any;
-            const textResponse =
-              data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            const data = (await res.json()) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+              usageMetadata?: { totalTokenCount?: number };
+            };
+            const rawTextResponse = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            const textResponse = redactGeminiSensitiveData(rawTextResponse).sanitized;
             const tokens =
               data?.usageMetadata?.totalTokenCount ||
-              Math.ceil(prompt.length / 4) + Math.ceil(textResponse.length / 4);
+              Math.ceil(sanitizedPrompt.length / 4) + Math.ceil(textResponse.length / 4);
 
             const result: GeminiContentResponse = {
               text: textResponse,
@@ -240,11 +308,17 @@ export class GeminiAiService {
         }
       }
       console.warn('[GeminiAiService] Real API failed after 3 retries, falling back to deterministic engine:', lastError);
+    } else {
+      console.warn('[GeminiAiService] assistant désactivé : GEMINI_API_KEY manquante.');
     }
 
-    // Mode simulation souveraine certifiée en l'absence de clé ou d'indisponibilité externe
-    const simulatedText = this.generateDeterministicGeminiResponse(prompt, model, options.systemInstruction);
-    const tokens = Math.ceil(prompt.length / 4) + Math.ceil(simulatedText.length / 4);
+    // Mode repli déterministe sécurisé en l'absence de clé ou d'indisponibilité externe
+    const simulatedText = this.generateDeterministicGeminiResponse(
+      sanitizedPrompt,
+      model,
+      sanitizedSystemInstruction
+    );
+    const tokens = Math.ceil(sanitizedPrompt.length / 4) + Math.ceil(simulatedText.length / 4);
 
     const result: GeminiContentResponse = {
       text: simulatedText,
@@ -438,11 +512,12 @@ Toutes les règles opérationnelles sont conformes aux dispositions en vigueur.`
   }
 
   /**
-   * Générateur de réponse textuelle déterministe certifiée (mode offline / sandbox)
+   * Générateur de réponse textuelle déterministe certifiée (mode offline / assistant désactivé)
    */
   private generateDeterministicGeminiResponse(prompt: string, model: GeminiModelId, systemInstruction?: string): string {
-    const cleanPrompt = prompt.slice(0, 100);
-    return `[Google Gemini ${model}] Analyse validée avec succès.
+    const safePrompt = redactGeminiSensitiveData(prompt).sanitized;
+    const cleanPrompt = safePrompt.slice(0, 100);
+    return `[Google Gemini ${model}] Analyse validée avec succès (assistant désactivé hors clé API cloud).
 Traitement contextuel : « ${cleanPrompt} »
 Directives appliquées : ${systemInstruction ? 'Système certifié TradeLink V6.1' : 'Conformité standard'}
 Raisonnement multimodal conforme aux normes de souveraineté et de protection des données B2B.`;

@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 // TRADELINK V6.0 — ESPACES TRANSPORTEUR (53-61), COMPTABLE (62-68),
 // SUPPORT (69-73) & SERVICES TRANSVERSAUX : ROOM LIVE, OCR/IDP, NOTIFICATIONS, ERREURS (74-79)
 // ============================================================================
@@ -52,7 +52,6 @@ import { useApp } from '../contexts/AppContext';
 import { downloadDataExport, formatCurrency, translateStatus } from '../i18n/translations';
 import { ActorKycWorkspaceView } from '../components/kyc/KycModuleViews';
 import { Icon3D } from '../components/ui/Icon3D';
-import { InteractiveLogisticsMap } from '../components/logistics/InteractiveLogisticsMap';
 import { RoomLiveLobbyView } from '../components/room/RoomLiveLobbyView';
 import { RoomLiveCreateModal } from '../components/room/RoomLiveCreateModal';
 import { RoomLiveShareDocModal } from '../components/room/RoomLiveShareDocModal';
@@ -149,7 +148,7 @@ export const CarrierWorkspacePage: React.FC<{
   // Modale de Preuve de Livraison POD (Signature & Photos)
   const [podModalOpen, setPodModalOpen] = useState(false);
   const [podTargetShipmentId, setPodTargetShipmentId] = useState<string | null>(null);
-  const [podRecipientName, setPodRecipientName] = useState('Youssef Berrada');
+  const [podRecipientName, setPodRecipientName] = useState('Demandeur TradeLink');
   const [podRecipientIdDoc, setPodRecipientIdDoc] = useState('CIN BK-994102 / Atlas Import');
   const [podNotes, setPodNotes] = useState('Palettes vérifiées conformes, scellé douanier #MA-EU-98214 intact, température caisson conforme +3.8°C.');
   const [podSignatureDrawn, setPodSignatureDrawn] = useState(true);
@@ -239,8 +238,6 @@ export const CarrierWorkspacePage: React.FC<{
         ? '<svg viewBox="0 0 200 60" xmlns="http://www.w3.org/2000/svg"><path d="M 15 35 Q 45 10 75 35 T 135 30 Q 165 48 185 25" fill="none" stroke="#E85D22" stroke-width="3" stroke-linecap="round"/></svg>'
         : '',
       proofPhotoUri: '/assets/pod/delivery-receipt-signed-rungis.jpg',
-      deliveryLatitude: 48.749,
-      deliveryLongitude: 2.358,
       deliveryNotes: podNotes,
     };
     recordProofOfDelivery(podTargetShipmentId, podData);
@@ -255,7 +252,7 @@ export const CarrierWorkspacePage: React.FC<{
       return;
     }
     addVehicle({
-      carrierId: 'usr-trans-01',
+      carrierId: '',
       carrierName: 'MedFreight Multimodal Carriers',
       registrationPlate: newPlate,
       brandModel: newModel,
@@ -265,7 +262,6 @@ export const CarrierWorkspacePage: React.FC<{
       hasAtpReeferCert: newReefer,
       atpCertExpiry: newReefer ? '2028-12-31' : undefined,
       hasAdrDangerousGoodsPermit: newAdr,
-      gpsTrackingInstalled: true,
       status: 'AVAILABLE',
     });
     setNewPlate('');
@@ -297,7 +293,7 @@ export const CarrierWorkspacePage: React.FC<{
             { to: '/transporteur/dashboard', label: '53. Dashboard' },
             { to: '/transporteur/kyc', label: '54. KYC Flotte' },
             { to: '/transporteur/missions', label: '55. Missions' },
-            { to: '/transporteur/expeditions', label: '57. Expéditions & GPS' },
+            { to: '/transporteur/expeditions', label: '57. Expéditions' },
             { to: '/transporteur/documents', label: '58. CMR & Douane' },
             { to: '/transporteur/incidents', label: '59. Incidents' },
             { to: '/transporteur/room-live', label: '60. Room Live' },
@@ -366,7 +362,7 @@ export const CarrierWorkspacePage: React.FC<{
               </div>
               <p className="text-2xl font-black text-slate-900 dark:text-white">100% Conforme</p>
               <p className="text-xs text-slate-500 mt-1">
-                Certificat FRC valide • Télémétrie continue
+                Certificat FRC valide • Conformité ATP
               </p>
             </div>
 
@@ -383,14 +379,6 @@ export const CarrierWorkspacePage: React.FC<{
               </p>
             </div>
           </div>
-
-          {/* CARTE INTERACTIVE TEMPS RÉEL (SI COORDONNÉES GÉOGRAPHIQUES DISPONIBLES) */}
-          <InteractiveLogisticsMap
-            shipment={selectedShipment}
-            waypoints={waypoints[selectedShipment?.id] || []}
-            vehicle={assignedVehicle}
-            title={`Suivi GPS Télématique Flotte — ${selectedShipment?.trackingNumber || 'SHP-2026-8819'}`}
-          />
 
           {/* MISSIONS RÉCENTES AVEC ACTIONS DIRECTES */}
           <Card
@@ -848,12 +836,6 @@ export const CarrierWorkspacePage: React.FC<{
                         {assignedVehicle?.hasAtpReeferCert ? 'ATP FRC (Valide 2028)' : 'Standard'}
                       </Badge>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">Télématique IoT :</span>
-                      <span className="text-emerald-600 font-bold">
-                        {assignedVehicle?.gpsTrackingInstalled ? 'Actif GPS/4G' : 'Non installé'}
-                      </span>
-                    </div>
                   </div>
                 </div>
 
@@ -890,13 +872,6 @@ export const CarrierWorkspacePage: React.FC<{
           ========================================================================= */}
       {section === 'expeditions' && (
         <div className="space-y-6">
-          <InteractiveLogisticsMap
-            shipment={selectedShipment}
-            waypoints={waypoints[selectedShipment?.id] || []}
-            vehicle={assignedVehicle}
-            title="Tracé GPS Multimodal en Temps Réel & Points de Contrôle Douane"
-          />
-
           <Card
             title="Feuille de Route & Jalons d'Acheminement (Page 57)"
             subtitle="Points de passage obligatoires et statuts de dédouanement"
@@ -913,9 +888,7 @@ export const CarrierWorkspacePage: React.FC<{
                     </span>
                     <div>
                       <p className="font-bold text-slate-900 dark:text-white">{wp.name}</p>
-                      <p className="text-slate-500">
-                        {wp.country} • GPS : {wp.latitude.toFixed(4)}, {wp.longitude.toFixed(4)}
-                      </p>
+                      <p className="text-slate-500">{wp.country}</p>
                     </div>
                   </div>
 
@@ -1215,7 +1188,15 @@ export const CarrierWorkspacePage: React.FC<{
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => resolveIncident(inc.id)}
+                      onClick={() => {
+                        const resolutionNotes = window.prompt('Motif de résolution (5 caractères minimum) :');
+                        if (resolutionNotes === null) return;
+                        if (resolutionNotes.trim().length < 5) {
+                          notifyToast('Le motif de résolution doit contenir au moins 5 caractères.', 'error');
+                          return;
+                        }
+                        resolveIncident(inc.id, resolutionNotes.trim());
+                      }}
                     >
                       Marquer comme Résolu
                     </Button>
@@ -1303,7 +1284,7 @@ export const CarrierWorkspacePage: React.FC<{
                         {v.hasAdrDangerousGoodsPermit && <Badge variant="danger">ADR Matières Dangereuses</Badge>}
                       </div>
                       <p className="text-slate-500 mt-0.5">
-                        Charge Max : {v.capacityKg} kg • Volume : {v.capacityM3} m³ • GPS Télématique : {v.gpsTrackingInstalled ? 'Connecté' : 'Non installé'}
+                        Charge Max : {v.capacityKg} kg • Volume : {v.capacityM3} m³
                       </p>
                     </div>
                   </div>
@@ -1419,7 +1400,7 @@ export const CarrierWorkspacePage: React.FC<{
           <div className="p-3 rounded-xl bg-orange-500/10 border border-orange-500/30 text-[#E85D22]">
             <p className="font-bold">Décharge & Transfert de Responsabilité Marchandise</p>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              L'enregistrement du POD clôture la mission, met à jour la commande associée et scelle les métadonnées (horodatage, géolocalisation, signature).
+              L'enregistrement du POD clôture la mission, met à jour la commande associée et conserve l'horodatage ainsi que les informations de réception autorisées.
             </p>
           </div>
 
@@ -1469,7 +1450,6 @@ export const CarrierWorkspacePage: React.FC<{
               )}
             </div>
             <div className="flex justify-between items-center text-[11px] text-slate-400">
-              <span>Coordonnées GPS capturées : 48.7490° N, 2.3580° E</span>
               <button
                 type="button"
                 onClick={() => setPodSignatureDrawn(!podSignatureDrawn)}
@@ -4243,14 +4223,14 @@ export const SupportWorkspacePage: React.FC<{
   const [replyText, setReplyText] = useState('');
   const [ticketReplies, setTicketReplies] = useState([
     {
-      author: 'Youssef Berrada (Atlas Import S.A.)',
+      author: 'Demandeur TradeLink (Atlas Import S.A.)',
       time: '10:15',
-      text: 'Merci de confirmer la réception du certificat thermique IoT sur l’expédition TRK-AIR-2026-9041.',
+      text: 'Merci de confirmer la réception du certificat thermique joint aux documents de l’expédition TRK-AIR-2026-9041.',
     },
     {
-      author: 'Amine Khelifi (Support TradeLink)',
+      author: 'Agent Support TradeLink (Support TradeLink)',
       time: '10:22',
-      text: 'Le certificat GDP #GDP-9941-DE est bien rattaché à votre LTA. Température stable à +4.2°C.',
+      text: 'Le certificat GDP #GDP-9941-DE est bien rattaché à votre LTA. Consultez-y les relevés fournis pour cette expédition.',
     },
   ]);
 
@@ -4375,7 +4355,7 @@ export const SupportWorkspacePage: React.FC<{
                 setTicketReplies((prev) => [
                   ...prev,
                   {
-                    author: 'Amine Khelifi (Support TradeLink)',
+                    author: 'Agent Support TradeLink (Support TradeLink)',
                     time: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
                     text: replyText,
                   },

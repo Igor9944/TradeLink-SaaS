@@ -89,8 +89,9 @@ export function createApp(options: AppOptions = {}): Application {
               defaultSrc: ["'self'"],
               scriptSrc: ["'self'"],
               styleSrc: ["'self'", "'unsafe-inline'"],
-              imgSrc: ["'self'", 'data:', 'https:'],
+              imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
               connectSrc: ["'self'", 'https://app.tradelink.ma'],
+              frameSrc: ["'self'", 'blob:'],
               frameAncestors: ["'none'"],
               objectSrc: ["'none'"],
               upgradeInsecureRequests: [],
@@ -248,6 +249,7 @@ export function createApp(options: AppOptions = {}): Application {
     })
   );
 
+  app.use('/api/v1/kyc', express.raw({ type: 'application/octet-stream', limit: '10mb' }));
   app.use(
     express.json({
       limit: '10mb',
@@ -566,6 +568,53 @@ export function createApp(options: AppOptions = {}): Application {
     };
 
     try {
+      // Routes nécessitant des appels réseau async (Google Cloud, Gemini, Prisma)
+      const asyncRoutePrefixes = [
+        '/api/v1/auth/',
+        '/api/v1/admin/accounts/',
+        '/api/v1/translation/text',
+        '/api/v1/translation/detect',
+        '/api/v1/translation/metrics',
+        '/api/v1/room-live/meetings',
+        '/api/v1/room-live/google',
+        '/api/v1/integrations/google/callback',
+        '/api/v1/messaging/',
+        '/api/v1/notifications/persisted',
+        '/api/v1/kyc/',
+        '/api/v1/invoices/',
+        '/api/v1/crm/',
+        '/api/v1/international/',
+        '/api/v1/recommendations',
+        '/api/v1/governance',
+        '/api/v1/production',
+        '/api/v1/documents/',
+      ];
+      const isAsyncRoute = asyncRoutePrefixes.some((prefix) => fullPath.startsWith(prefix));
+
+      if (isAsyncRoute) {
+        // Dispatcher async — attend la résolution avant d'écrire la réponse
+        domainApp.handleAsyncRequest(ctx).then((result) => {
+          for (const [headerKey, headerVal] of Object.entries(result.headers)) {
+            res.setHeader(headerKey, headerVal);
+          }
+          if (result.binaryBody !== undefined) {
+            res.status(result.statusCode).send(result.binaryBody);
+          } else {
+            res.status(result.statusCode).json(result.body);
+          }
+        }).catch((err: any) => {
+          const status = err?.statusCode || 500;
+          res.status(status).json({
+            success: false,
+            correlationId: ctx.correlationId,
+            persistedInDatabase: repository.isProductionDatabaseConnected,
+            dataSource: repository.isProductionDatabaseConnected ? 'POSTGRESQL_PRISMA' : 'ISOLATED_SANDBOX_STORE',
+            error: { code: err?.errorCode || 'ASYNC_ERROR', message: err?.message || 'Erreur async.' },
+          });
+        });
+        return; // Réponse sera écrite dans le .then()
+      }
+
       const result = domainApp.handleRequest(ctx);
       for (const [headerKey, headerVal] of Object.entries(result.headers)) {
         res.setHeader(headerKey, headerVal);

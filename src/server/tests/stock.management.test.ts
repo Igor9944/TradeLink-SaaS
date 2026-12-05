@@ -605,6 +605,18 @@ async function runStockManagementTestSuite() {
     assert.strictEqual(resInbound.statusCode, 201);
     assert.strictEqual((resInbound.body as any).data.movementType, 'INBOUND_RECEIPT');
 
+    const invalidInbound = app.handleRequest(req({
+      method: 'POST',
+      path: '/api/v1/stocks/inbound',
+      user: supplierActorA,
+      body: {
+        productId: productA.id,
+        quantity: 1.5,
+        reason: 'Fractional units are not supported',
+      },
+    }));
+    assert.strictEqual(invalidInbound.statusCode, 400);
+
     // 3. POST /api/v1/stocks/adjust
     const resAdjust = app.handleRequest(req({
       method: 'POST',
@@ -617,6 +629,19 @@ async function runStockManagementTestSuite() {
       },
     }));
     assert.strictEqual(resAdjust.statusCode, 200);
+
+    const invalidAdjustment = app.handleRequest(req({
+      method: 'POST',
+      path: '/api/v1/stocks/adjust',
+      user: supplierActorA,
+      body: {
+        productId: productA.id,
+        deltaAvailable: 1,
+        newStockAvailable: 50,
+        reason: 'Ambiguous adjustment payload',
+      },
+    }));
+    assert.strictEqual(invalidAdjustment.statusCode, 400);
 
     // 4. POST /api/v1/stocks/reserve
     const resReserve = app.handleRequest(req({

@@ -2,7 +2,7 @@
 // TRADELINK V6.0 — SUITE DE TESTS END-TO-END (E2E PLAYWRIGHT SIMULATION)
 // PROMPT 12 : VÉRIFICATION DU WORKFLOW COMPLET DE BOUT EN BOUT
 // Scénarios couverts :
-// 1. Inscription Visiteur -> Hachage Argon2id -> Défi OTP -> Compte Client Promu
+// 1. Inscription Visiteur -> OTP -> KYC validé -> activation du rôle Client
 // 2. Dépôt KYC -> Horodatage & Chiffrement -> Protection Règle 7j -> Décision Admin
 // 3. Écosystème Commercial -> Devis -> Négociation -> Commande -> Paiement Stripe Idempotent
 // 4. Logistique -> Flotte Véhicule -> Mission -> CMR -> Transition Transit -> Signature POD
@@ -14,7 +14,11 @@
 import crypto from 'node:crypto';
 import { TradeLinkRepositoryStore, DatabaseStateSnapshot } from '../repositories/domain.repositories';
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
-import { registerSingleActiveSession, ServerResponsePayload } from '../middlewares/errorAndSecurity.middleware';
+import {
+  registerSingleActiveSession,
+  ServerRequestContext,
+  ServerResponsePayload,
+} from '../middlewares/errorAndSecurity.middleware';
 import { getServiceHmacSecret } from '../../services/securityCrypto';
 import { AccountingEngine } from '../../services/accountingEngine';
 import {
@@ -32,6 +36,7 @@ import {
   queryAiAssistantWithRag,
 } from '../../services/aiIntelligenceEngine';
 import { BackupRecord, KMSKeyRecord } from '../../types';
+import { loginWithMfa } from './helpers/authTestHelper';
 
 function assert(condition: boolean, message: string) {
   if (!condition) {
@@ -225,16 +230,16 @@ export function runE2EPlaywrightTestSuite() {
 
   assert(otpRes.statusCode === 200, 'Validation OTP retourne HTTP 200');
   const verifiedUser = otpRes.body.data as any;
-  assert(verifiedUser.role === 'CLIENT', 'Utilisateur promu au rôle CLIENT');
+  assert(verifiedUser.role === 'VISITEUR', 'Utilisateur reste Visiteur après vérification e-mail');
   const clientUserId = verifiedUser.userId;
-  const clientSessionId = 'sess-client-e2e-01';
-  registerSingleActiveSession(clientUserId, clientSessionId, true);
+  const visitorSessionId = 'sess-client-e2e-01';
+  registerSingleActiveSession(clientUserId, visitorSessionId, true);
 
-  const clientUser = {
+  let clientUser: NonNullable<ServerRequestContext['user']> = {
     id: clientUserId,
     email: visitorEmail,
-    role: 'CLIENT' as const,
-    sessionId: clientSessionId,
+    role: 'VISITEUR' as const,
+    sessionId: visitorSessionId,
     companyName: 'Nordic Green Infrastructure AB',
     mfaVerified: true,
   };
@@ -247,7 +252,7 @@ export function runE2EPlaywrightTestSuite() {
       kycDos.userId = clientUserId;
     }
   });
-  console.log('  -> [PASS] Visiteur inscrit, OTP validé, compte CLIENT provisionné.\n');
+  console.log('  -> [PASS] Visiteur inscrit et email vérifié; rôle métier toujours en attente du KYC.\n');
   passed++;
 
   // --------------------------------------------------------------------------
@@ -296,6 +301,12 @@ export function runE2EPlaywrightTestSuite() {
   });
   assert(decisionRes.statusCode === 200, 'Validation administrative KYC retourne HTTP 200');
   assert(decisionRes.body.data.dossier.status === 'VALIDATED', 'Dossier marqué VALIDATED');
+  const approvedClient = loginWithMfa(app, {
+    email: visitorEmail,
+    password: 'StrongP@ssw0rd2026!Argon2',
+  });
+  assert(approvedClient.user.role === 'CLIENT', 'Rôle CLIENT attribué après validation KYC');
+  clientUser = approvedClient.user;
   console.log('  -> [PASS] Pièces KYC chiffrées KMS, règle 7j validée, dossier certifié par Admin.\n');
   passed++;
 
@@ -520,15 +531,13 @@ export function runE2EPlaywrightTestSuite() {
       recipientIdNumber: 'CNI-SE-991044',
       signedAt: '2026-11-20 14:15',
       digitalSignatureSvg: '<svg><path d="M10 20 L50 40"/></svg>',
-      deliveryLatitude: 35.888,
-      deliveryLongitude: -5.512,
       deliveryNotes: 'Palettes réceptionnées conformes sous température dirigée.',
     },
   });
   assert(podRes.statusCode === 201, 'Preuve de livraison (POD) enregistrée');
   assert(podRes.body.data.updatedShipment.status === 'DELIVERED', 'Expédition livrée');
   assert(podRes.body.data.updatedOrder.status === 'DELIVERED', 'Commande synchronisée en DELIVERED');
-  console.log('  -> [PASS] Mission acceptée, CMR généré, transit tracé et signature POD enregistrée.\n');
+  console.log('  -> [PASS] Mission acceptée, CMR généré, événements de transit et signature POD enregistrés.\n');
   passed++;
 
   // --------------------------------------------------------------------------

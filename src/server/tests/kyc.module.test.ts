@@ -3,13 +3,14 @@
 // Vérifie de bout en bout :
 // 1. Liste des documents requis selon le profil (CLIENT, FOURNISSEUR, TRANSPORTEUR)
 // 2. Upload sécurisé, rejet antivirus (.exe) & taille > 10 Mo, chiffrement AES-256-GCM (KMS) & SHA-256
-// 3. Passage automatique en SUBMITTED_IN_TIME_PENDING_REVIEW dès dépôt complet avant J+7
+// 3. Soumission explicite après dépôt complet, verrouillage et protection J+7
 // 4. Prévisualisation KMS journalisée & Protection Anti-IDOR inter-entreprises
 // 5. Tâche programmée KYCCronService : Relances J+1, J+3, J+5, J+6
 // 6. Règle J+7 : Suspension UNIQUEMENT si non soumis ; Protection totale si soumis à temps en attente Admin
 // 7. Exclusivité Admin (403 pour non-Admin) sur Validation, Rejet motivé, Demande de complément & Réactivation
 // ============================================================================
 
+import { createHash } from 'node:crypto';
 import {
   DatabaseStateSnapshot,
   TradeLinkRepositoryStore,
@@ -19,8 +20,17 @@ import { registerSingleActiveSession } from '../middlewares/errorAndSecurity.mid
 import { computeCurrentTotpCode } from '../../services/securityCrypto';
 import { loginWithMfa } from './helpers/authTestHelper';
 import { translateStatus } from '../../i18n/translations';
-import { KYC_CANONICAL_STATUSES, KYC_JURISDICTION_REGISTRY } from '../../services/kycEngine';
-import { KYCPresignedUrlResponse } from '../../types';
+import {
+  KYC_CANONICAL_STATUSES,
+  KYC_JURISDICTION_REGISTRY,
+  KYC_REQUIRED_DOCUMENTS_BY_PROFILE,
+  executeKycCronBatch,
+} from '../../services/kycEngine';
+import {
+  KycDocumentStorageError,
+  KycDocumentStorageService,
+  KycObjectStore,
+} from '../../services/integrations/kycDocumentStorage.service';
 
 export interface KycTestAssertionResult {
   testId: string;
@@ -37,6 +47,7 @@ function createInitialKycTestSnapshot(): DatabaseStateSnapshot {
       {
         id: 'kyc-client-ontime',
         userId: 'usr-client-01',
+        organizationId: 'comp-atlas-01',
         userName: 'Youssef Berrada',
         companyName: 'Atlas Import & Distribution S.A.',
         actorType: 'CLIENT',
@@ -87,12 +98,12 @@ function createInitialKycTestSnapshot(): DatabaseStateSnapshot {
   };
 }
 
-export function runKycModuleTests(): {
+export async function runKycModuleTests(): Promise<{
   allPassed: boolean;
   totalTests: number;
   passedTests: number;
   results: KycTestAssertionResult[];
-} {
+}> {
   const repo = new TradeLinkRepositoryStore(createInitialKycTestSnapshot(), false);
   const app = new TradeLinkApiApplication(repo);
   const results: KycTestAssertionResult[] = [];
@@ -195,129 +206,248 @@ export function runKycModuleTests(): {
     });
   }
 
-  // TEST 2 : Upload sécurisé, filtrage antivirus (.exe), limite 10 Mo, chiffrement AES-256-GCM & complétude J+2
+  // TEST 2 : Scan, chiffrement réel AES-256-GCM, stockage et intégrité des octets
   {
-    // 2a. Tentative d'upload d'un fichier exécutable malveillant -> 400 KYC_SECURITY_MALICIOUS_FILE_EXTENSION
-    const maliciousUpload = app.handleRequest({
-      method: 'POST',
-      path: '/api/v1/kyc/kyc-client-ontime/documents',
-      headers: {},
-      query: {},
-      params: {},
-      body: {
-        docType: 'CIN_DIRIGEANT',
-        fileName: 'trojan_loader.exe',
+    const storedObjects = new Map<string, Buffer>();
+    const objectStore: KycObjectStore = {
+      async putObject(key, body) {
+        storedObjects.set(key, Buffer.from(body));
       },
-      correlationId: 'kyc-t2-mal',
-      ipAddress: '41.214.0.10',
-      user: clientUser,
-    });
-
-    // 2b. Dépôt des 3 pièces obligatoires CLIENT (CIN_DIRIGEANT, PATENTE_FISCAL, RNE_KBIS)
-    app.handleRequest({
-      method: 'POST',
-      path: '/api/v1/kyc/kyc-client-ontime/documents',
-      headers: {},
-      query: {},
-      params: {},
-      body: { docType: 'CIN_DIRIGEANT', fileName: 'CIN_Atlas_2026.pdf', fileSizeBytes: 320000 },
-      correlationId: 'kyc-t2-up1',
-      ipAddress: '41.214.0.10',
-      user: clientUser,
-    });
-
-    app.handleRequest({
-      method: 'POST',
-      path: '/api/v1/kyc/kyc-client-ontime/documents',
-      headers: {},
-      query: {},
-      params: {},
-      body: { docType: 'PATENTE_FISCAL', fileName: 'Patente_Atlas_2026.pdf', fileSizeBytes: 410000 },
-      correlationId: 'kyc-t2-up2',
-      ipAddress: '41.214.0.10',
-      user: clientUser,
-    });
-
-    const thirdUpload = app.handleRequest({
-      method: 'POST',
-      path: '/api/v1/kyc/kyc-client-ontime/documents',
-      headers: {},
-      query: {},
-      params: {},
-      body: { docType: 'RNE_KBIS', fileName: 'RNE_Atlas_2026.pdf', fileSizeBytes: 512000 },
-      correlationId: 'kyc-t2-up3',
-      ipAddress: '41.214.0.10',
-      user: clientUser,
-    });
-
-    const upData = thirdUpload.body.data as {
-      dossier: { status: string; documents: { id: string; encryptionKeyId: string; sha256: string }[] };
-      completion: { allMandatoryUploaded: boolean; progressPercent: number };
-      ruleEvaluation: { protectedFromAutoSuspension: boolean };
+      async getObject(key) {
+        const object = storedObjects.get(key);
+        if (!object) throw new Error('test object missing');
+        return Buffer.from(object);
+      },
+      async deleteObject(key) {
+        storedObjects.delete(key);
+      },
     };
+    const scan = async () => ({
+      status: 'CLEAN' as const,
+      engine: 'ClamAV-test',
+      scannedAt: '2026-11-18T12:00:00.000Z',
+    });
+    const wrapKey = async (dataKey: Buffer) => ({
+      ciphertext: `test:${dataKey.toString('base64')}`,
+      keyVersion: 1,
+    });
+    const unwrapKey = async (wrappedKey: string) =>
+      Buffer.from(wrappedKey.replace(/^test:/, ''), 'base64');
+    process.env.S3_BUCKET_DOCS = 'kyc-test-private';
+
+    const storage = new KycDocumentStorageService(objectStore, scan, wrapKey, unwrapKey);
+    const sourceFile = Buffer.from('%PDF-1.7\nTradeLink test document\n%%EOF', 'ascii');
+    const document = await storage.storeDocument({
+      dossierId: 'kyc-test',
+      docType: 'CIN_DIRIGEANT',
+      fileName: 'identity.pdf',
+      file: sourceFile,
+      allowedFormats: 'PDF',
+      maxFileSizeBytes: 1024 * 1024,
+    });
+    const encryptedObject = storedObjects.get(document.objectKey);
+    const restoredFile = await storage.decryptDocument({
+      objectKey: document.objectKey,
+      wrappedDataKey: document.wrappedDataKey,
+      ivHex: document.ivHex,
+      authTagHex: document.authTagHex,
+      sha256: document.sha256,
+    });
+    const infectedStorage = new KycDocumentStorageService(
+      objectStore,
+      async () => ({
+        status: 'INFECTED',
+        engine: 'ClamAV-test',
+        scannedAt: '2026-11-18T12:00:00.000Z',
+        threatName: 'test-signature',
+      }),
+      wrapKey,
+      unwrapKey
+    );
+    let infectionRejected = false;
+    try {
+      await infectedStorage.storeDocument({
+        dossierId: 'kyc-test',
+        docType: 'CIN_DIRIGEANT',
+        fileName: 'infected.pdf',
+        file: sourceFile,
+      });
+    } catch (error) {
+      infectionRejected =
+        error instanceof KycDocumentStorageError && error.code === 'KYC_FILE_INFECTED';
+    }
+    const invalidUpload = await app.handleAsyncRequest({
+      method: 'POST',
+      path: '/api/v1/kyc/kyc-client-ontime/documents',
+      headers: { 'content-type': 'application/octet-stream' },
+      query: { docType: 'CIN_DIRIGEANT', fileName: 'identity.pdf' },
+      params: {},
+      body: Buffer.from('not a PDF file'),
+      correlationId: 'kyc-t2-invalid-upload',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
 
     const passed =
-      maliciousUpload.statusCode === 400 &&
-      maliciousUpload.body.error?.code === 'KYC_SECURITY_MALICIOUS_FILE_EXTENSION' &&
-      thirdUpload.statusCode === 201 &&
-      upData.completion.allMandatoryUploaded === true &&
-      upData.completion.progressPercent === 100 &&
-      upData.dossier.status === 'SUBMITTED_IN_TIME_PENDING_REVIEW' &&
-      upData.ruleEvaluation.protectedFromAutoSuspension === true &&
-      upData.dossier.documents[0].encryptionKeyId.includes('alias/tradelink-kyc-kek-v6');
+      document.sha256 === createHash('sha256').update(sourceFile).digest('hex') &&
+      document.mimeType === 'application/pdf' &&
+      document.virusScanEngine === 'ClamAV-test' &&
+      document.virusScannedAt === '2026-11-18T12:00:00.000Z' &&
+      encryptedObject !== undefined &&
+      !encryptedObject.equals(sourceFile) &&
+      restoredFile.equals(sourceFile) &&
+      infectionRejected &&
+      invalidUpload.statusCode === 415 &&
+      invalidUpload.body.error?.code === 'KYC_FILE_TYPE_INVALID' &&
+      storedObjects.size === 1;
 
     results.push({
       testId: 'KYC-02',
-      title: 'Upload chiffré AES-256-GCM (KMS), rejet antivirus (.exe) & passage automatique en SUBMITTED_IN_TIME_PENDING_REVIEW',
+      title: 'Stockage KYC chiffré AES-256-GCM, ClamAV fail-closed et intégrité SHA-256',
       passed,
-      assertionSummary: `Malware rejeté (${maliciousUpload.statusCode}) ; 3/3 pièces chiffrées KMS -> statut=${upData.dossier.status}, protégé J+7=${upData.ruleEvaluation.protectedFromAutoSuspension}`,
+      assertionSummary: `Objet chiffré=${Boolean(encryptedObject)} ; déchiffrement/intégrité=${restoredFile.equals(sourceFile)} ; infecté refusé=${infectionRejected} ; octets invalides=${invalidUpload.statusCode}`,
     });
 
-    // TEST 3 : Prévisualisation KMS journalisée & Protection Anti-IDOR inter-entreprises
-    const docId = upData.dossier.documents[0].id;
-    const ownerPreview = app.handleRequest({
+    // TEST 3 : Métadonnées héritées, IDOR et absence de secrets cryptographiques dans l'API.
+    repo.executeTransaction((tx) => {
+      const legacyDocument = tx.kycDossiers
+        .find((dossier) => dossier.id === 'kyc-carrier-incomplete')
+        ?.documents.find((document) => document.id === 'doc-car-1');
+      if (!legacyDocument) throw new Error('Document KYC de test introuvable.');
+      legacyDocument.storageObjectKey = 'kyc/private/test.enc';
+      legacyDocument.wrappedDataKey = 'vault:v1:wrapped-test-key';
+      const clientDossier = tx.kycDossiers.find((dossier) => dossier.id === 'kyc-client-ontime');
+      if (!clientDossier) throw new Error('Dossier KYC client de test introuvable.');
+      clientDossier.adminComments = [
+        {
+          id: 'private-test-note',
+          authorEmail: adminUser.email,
+          authorName: adminUser.email,
+          createdAt: '2026-11-18 12:00:00',
+          comment: 'INTERNAL_REVIEW_SECRET',
+          visibility: 'INTERNAL_ADMIN_ONLY',
+        },
+      ];
+      clientDossier.history = [
+        {
+          id: 'private-test-history',
+          timestamp: '2026-11-18 12:00:00',
+          actorName: adminUser.email,
+          actorRole: adminUser.role,
+          action: 'ADMIN_COMMENT_ADDED',
+          summary: 'INTERNAL_REVIEW_SECRET',
+        },
+      ];
+    });
+    const statusResponse = app.handleRequest({
       method: 'GET',
-      path: `/api/v1/kyc/kyc-client-ontime/documents/${docId}/preview`,
+      path: '/api/v1/kyc/status',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t3-status',
+      ipAddress: '10.0.0.1',
+      user: adminUser,
+    });
+    const applicantStatus = app.handleRequest({
+      method: 'GET',
+      path: '/api/v1/kyc/status',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t3-applicant-status',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+    const applicantHistory = app.handleRequest({
+      method: 'GET',
+      path: '/api/v1/kyc/kyc-client-ontime/history',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t3-applicant-history',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+    const memberSessionId = 'sess-kyc-org-member';
+    registerSingleActiveSession('dev-client', memberSessionId, true);
+    const organizationMember = {
+      ...clientUser,
+      id: 'dev-client',
+      sessionId: memberSessionId,
+      companyId: 'comp-atlas-01',
+      organizationId: 'comp-atlas-01',
+    };
+    const memberStatus = app.handleRequest({
+      method: 'GET',
+      path: '/api/v1/kyc/status',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t3-member-status',
+      ipAddress: '41.214.0.10',
+      user: organizationMember,
+    });
+    const memberUpload = await app.handleAsyncRequest({
+      method: 'POST',
+      path: '/api/v1/kyc/kyc-client-ontime/documents',
+      headers: { 'content-type': 'application/octet-stream' },
+      query: { docType: 'CIN_DIRIGEANT', fileName: 'identity.pdf' },
+      params: {},
+      body: Buffer.from('not a PDF file'),
+      correlationId: 'kyc-t3-member-upload',
+      ipAddress: '41.214.0.10',
+      user: organizationMember,
+    });
+    const ownerPreview = await app.handleAsyncRequest({
+      method: 'GET',
+      path: '/api/v1/kyc/kyc-carrier-incomplete/documents/doc-car-1/preview',
       headers: {},
       query: {},
       params: {},
       body: {},
       correlationId: 'kyc-t3-own',
       ipAddress: '41.214.0.10',
-      user: clientUser,
+      user: adminUser,
     });
 
-    // Un autre transporteur/client tente de prévisualiser la pièce d'Atlas Import -> 403 RESOURCE_OWNERSHIP_VIOLATION
-    const otherAuth = loginWithMfa(app, {
-      email: 't.alami@logistrading.ma',
-      password: 'CarrierLogis!2026',
-      correlationId: 'kyc-t3-login-other',
-      ipAddress: '34.10.0.5',
-    });
-
-    const idorPreview = app.handleRequest({
+    const idorPreview = await app.handleAsyncRequest({
       method: 'GET',
-      path: `/api/v1/kyc/kyc-client-ontime/documents/${docId}/preview`,
+      path: '/api/v1/kyc/kyc-client-ontime/documents/nonexistent/preview',
       headers: {},
       query: {},
       params: {},
       body: {},
       correlationId: 'kyc-t3-idor',
       ipAddress: '34.10.0.5',
-      user: otherAuth.user,
+      user: otherUser,
     });
 
     const passedPreview =
-      ownerPreview.statusCode === 200 &&
-      (ownerPreview.body.data as { integrityVerified: boolean }).integrityVerified === true &&
+      ownerPreview.statusCode === 409 &&
+      ownerPreview.body.error?.code === 'KYC_DOCUMENT_STORAGE_UNAVAILABLE' &&
       idorPreview.statusCode === 403 &&
-      idorPreview.body.error?.code === 'RESOURCE_OWNERSHIP_VIOLATION';
+      idorPreview.body.error?.code === 'COMPANY_ISOLATION_IDOR_VIOLATION' &&
+      applicantStatus.statusCode === 200 &&
+      applicantHistory.statusCode === 200 &&
+      memberStatus.statusCode === 200 &&
+      JSON.stringify(memberStatus.body).includes('kyc-client-ontime') &&
+      memberUpload.statusCode === 415 &&
+      memberUpload.body.error?.code === 'KYC_FILE_TYPE_INVALID' &&
+      !JSON.stringify(statusResponse.body).includes('wrappedDataKey') &&
+      !JSON.stringify(statusResponse.body).includes('storageObjectKey') &&
+      !JSON.stringify(applicantStatus.body).includes('INTERNAL_REVIEW_SECRET') &&
+      !JSON.stringify(applicantHistory.body).includes('INTERNAL_REVIEW_SECRET');
 
     results.push({
       testId: 'KYC-03',
-      title: 'Prévisualisation KMS déchiffrée à la volée & Blocage Anti-IDOR inter-utilisateurs',
+      title: 'Métadonnées héritées refusées et consultation KYC protégée contre IDOR',
       passed: passedPreview,
-      assertionSummary: `Propriétaire preview=${ownerPreview.statusCode} (intégrité vérifiée) ; Tiers non autorisé=${idorPreview.statusCode} (${idorPreview.body.error?.code})`,
+      assertionSummary: `Document simulé refusé=${ownerPreview.statusCode} ; accès tiers=${idorPreview.statusCode} ; membre organisation statut=${memberStatus.statusCode} upload=${memberUpload.statusCode}/${memberUpload.body.error?.code ?? 'OK'} ; clés et commentaires internes masqués=${!JSON.stringify(applicantStatus.body).includes('INTERNAL_REVIEW_SECRET')}`,
     });
   }
 
@@ -362,6 +492,12 @@ export function runKycModuleTests(): {
 
   // TEST 5 : Règle critique J+7 — Suspension du dossier incomplet vs Protection du dossier soumis à temps
   {
+    repo.executeTransaction((tx) => {
+      const submittedDossier = tx.kycDossiers.find((dossier) => dossier.id === 'kyc-client-ontime');
+      if (!submittedDossier) throw new Error('Dossier KYC de test introuvable.');
+      submittedDossier.status = 'SUBMITTED_IN_TIME_PENDING_REVIEW';
+      submittedDossier.submittedAt = '2026-11-18 12:00:00';
+    });
     const cronJ7 = app.handleRequest({
       method: 'POST',
       path: '/api/v1/kyc/cron/run',
@@ -403,6 +539,18 @@ export function runKycModuleTests(): {
 
   // TEST 6 : Exclusivité Admin sur les décisions KYC, motif obligatoire, demande de complément & réactivation
   {
+    const invalidTransition = app.handleRequest({
+      method: 'PUT',
+      path: '/api/v1/kyc/kyc-carrier-incomplete/decision',
+      headers: {},
+      query: {},
+      params: {},
+      body: { decision: 'VALIDATED' },
+      correlationId: 'kyc-t6-invalid-transition',
+      ipAddress: '10.0.0.1',
+      user: adminUser,
+    });
+
     // 6a. Un Client tente de valider lui-même son dossier -> 403 RBAC_FORBIDDEN_ROLE
     const clientSelfValidate = app.handleRequest({
       method: 'PUT',
@@ -487,20 +635,35 @@ export function runKycModuleTests(): {
       user: adminUser,
     });
 
+    const clientKycNotifications = repo.listNotifications({
+      userId: clientUser.id,
+      category: 'KYC',
+    });
+    const carrierKycNotifications = repo.listNotifications({
+      userId: 'usr-trans-01',
+      category: 'KYC',
+    });
+    const hasDecisionNotifications =
+      clientKycNotifications.some((notification) => notification.title.includes('validé')) &&
+      carrierKycNotifications.some((notification) => notification.title.includes('réactivé'));
+
     const passed =
+      invalidTransition.statusCode === 409 &&
+      invalidTransition.body.error?.code === 'KYC_INVALID_STATE_TRANSITION' &&
       clientSelfValidate.statusCode === 403 &&
       rejectWithoutReason.statusCode === 400 &&
       commentRes.statusCode === 201 &&
       complementRes.statusCode === 200 &&
       reactivateRes.statusCode === 200 &&
       validateRes.statusCode === 200 &&
-      (validateRes.body.data as { dossier: { status: string } }).dossier.status === 'VALIDATED';
+      (validateRes.body.data as { dossier: { status: string } }).dossier.status === 'VALIDATED' &&
+      hasDecisionNotifications;
 
     results.push({
       testId: 'KYC-06',
       title: 'Exclusivité Admin (403 non-Admin), Motif obligatoire, Commentaires, Demande de complément, Réactivation & Validation',
       passed,
-      assertionSummary: `Auto-validation Client bloquée (${clientSelfValidate.statusCode}) ; Rejet sans motif bloqué (${rejectWithoutReason.statusCode}) ; Commentaire, Complément, Réactivation et Validation Admin=${validateRes.statusCode}`,
+      assertionSummary: `Transition invalide bloquée (${invalidTransition.statusCode}) ; Auto-validation bloquée (${clientSelfValidate.statusCode}) ; notifications serveur persistées=${hasDecisionNotifications}`,
     });
   }
 
@@ -596,6 +759,16 @@ export function runKycModuleTests(): {
 
   // TEST 9 : Parcours KYC & Collecte des Informations Juridiques et du Représentant Légal
   {
+    repo.executeTransaction((tx) => {
+      const dossier = tx.kycDossiers.find((item) => item.id === 'kyc-client-ontime');
+      if (!dossier) throw new Error('Dossier KYC de test introuvable.');
+      dossier.status = 'PENDING_SUBMISSION';
+      dossier.submittedAt = undefined;
+      dossier.daysElapsed = 0;
+    });
+    const dossierBeforeProtectedUpdate = repo
+      .getSnapshot()
+      .kycDossiers.find((dossier) => dossier.id === 'kyc-client-ontime');
     const idorUpdate = app.handleRequest({
       method: 'PUT',
       path: '/api/v1/kyc/kyc-client-ontime/profile',
@@ -607,6 +780,25 @@ export function runKycModuleTests(): {
       ipAddress: '192.168.1.100',
       user: otherUser,
     });
+
+    const protectedFieldUpdate = app.handleRequest({
+      method: 'PUT',
+      path: '/api/v1/kyc/kyc-client-ontime/profile',
+      headers: {},
+      query: {},
+      params: {},
+      body: {
+        representativeName: 'Updated representative',
+        status: 'VALIDATED',
+        organizationId: 'comp-attacker',
+      },
+      correlationId: 'kyc-t9-protected-fields',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+    const protectedDossier = repo
+      .getSnapshot()
+      .kycDossiers.find((dossier) => dossier.id === 'kyc-client-ontime');
 
     const legitimateUpdate = app.handleRequest({
       method: 'PUT',
@@ -634,6 +826,9 @@ export function runKycModuleTests(): {
     const updatedDossier = legitimateUpdate.body.data as { representativeName: string; registrationNumber: string };
     const passed =
       idorUpdate.statusCode === 403 &&
+      protectedFieldUpdate.statusCode === 400 &&
+      protectedDossier?.status === dossierBeforeProtectedUpdate?.status &&
+      protectedDossier?.organizationId === 'comp-atlas-01' &&
       legitimateUpdate.statusCode === 200 &&
       updatedDossier.representativeName === 'Youssef Berrada' &&
       updatedDossier.registrationNumber === 'ICE-002948192000034';
@@ -642,48 +837,15 @@ export function runKycModuleTests(): {
       testId: 'KYC-09',
       title: 'Parcours KYC & Collecte des Coordonnées Légales / Représentant avec Anti-IDOR',
       passed,
-      assertionSummary: `Tentative IDOR tiers bloquée (${idorUpdate.statusCode}) ; Mise à jour légale propriétaire validée (${legitimateUpdate.statusCode}) — Représentant : ${updatedDossier.representativeName}`,
+      assertionSummary: `Tentative IDOR bloquée (${idorUpdate.statusCode}) ; champs non autorisés rejetés (${protectedFieldUpdate.statusCode}) ; mise à jour légale autorisée (${legitimateUpdate.statusCode}) — Représentant : ${updatedDossier.representativeName}`,
     });
   }
 
-  // TEST 10 : URLs Présignées Temporaires S3/MinIO (15 min / 900s) avec Signature HMAC-SHA256
+  // TEST 10 : Les faux liens présignés sont explicitement désactivés.
   {
-    // Upload d'une pièce pour générer l'URL
-    const uploadRes = app.handleRequest({
-      method: 'POST',
-      path: '/api/v1/kyc/kyc-client-ontime/documents',
-      headers: {},
-      query: {},
-      params: {},
-      body: {
-        docType: 'CIN_DIRIGEANT',
-        fileName: 'CIN_Youssef_Berrada_RectoVerso.pdf',
-        fileSizeBytes: 650000,
-        mimeType: 'application/pdf',
-      },
-      correlationId: 'kyc-t10-up',
-      ipAddress: '41.214.0.10',
-      user: clientUser,
-    });
-    const docId = (uploadRes.body.data as { uploadedDocument: { id: string } }).uploadedDocument.id;
-
-    // Tentative d'accès IDOR par un tiers
-    const idorPresigned = app.handleRequest({
+    const disabledPresigned = app.handleRequest({
       method: 'GET',
-      path: `/api/v1/kyc/kyc-client-ontime/documents/${docId}/presigned-url`,
-      headers: {},
-      query: {},
-      params: {},
-      body: {},
-      correlationId: 'kyc-t10-idor',
-      ipAddress: '192.168.1.100',
-      user: otherUser,
-    });
-
-    // Génération autorisée par le titulaire
-    const clientPresigned = app.handleRequest({
-      method: 'GET',
-      path: `/api/v1/kyc/kyc-client-ontime/documents/${docId}/presigned-url`,
+      path: '/api/v1/kyc/kyc-client-ontime/documents/doc-client-legacy/presigned-url',
       headers: {},
       query: {},
       params: {},
@@ -692,22 +854,15 @@ export function runKycModuleTests(): {
       ipAddress: '41.214.0.10',
       user: clientUser,
     });
-
-    const presignedData = clientPresigned.body.data as KYCPresignedUrlResponse;
     const passed =
-      uploadRes.statusCode === 201 &&
-      idorPresigned.statusCode === 403 &&
-      clientPresigned.statusCode === 200 &&
-      presignedData.expiresInSeconds === 900 &&
-      presignedData.url.includes('X-TL-Algorithm=HMAC-SHA256') &&
-      presignedData.url.includes('X-TL-Signature=') &&
-      presignedData.signatureSha256.length === 64;
+      disabledPresigned.statusCode === 410 &&
+      disabledPresigned.body.error?.code === 'KYC_PRESIGNED_DOWNLOAD_UNAVAILABLE';
 
     results.push({
       testId: 'KYC-10',
-      title: 'URLs Présignées Temporaires (15 min / 900s) S3/MinIO & Signature HMAC-SHA256',
+      title: 'Désactivation des URL présignées fictives vers les objets chiffrés',
       passed,
-      assertionSummary: `Anti-IDOR vérifié (${idorPresigned.statusCode}) ; URL générée avec signature HMAC (expiration: ${presignedData.expiresInSeconds}s) ; Signature SHA-256 : ${presignedData.signatureSha256.slice(0, 16)}...`,
+      assertionSummary: `Route legacy répond ${disabledPresigned.statusCode} (${disabledPresigned.body.error?.code}) au lieu de générer un lien de succès fictif.`,
     });
   }
 
@@ -715,11 +870,11 @@ export function runKycModuleTests(): {
   {
     const clientAttempt = app.handleRequest({
       method: 'POST',
-      path: '/api/v1/kyc/kyc-client-ontime/complements',
+      path: '/api/v1/kyc/kyc-carrier-incomplete/complements',
       headers: {},
       query: {},
       params: {},
-      body: { complementDocs: ['RNE_KBIS'], reason: 'Extrait Kbis périmé' },
+      body: { complementDocs: ['ASSURANCE_MARCHANDISE_CMR'], reason: 'Attestation CMR périmée' },
       correlationId: 'kyc-t11-client',
       ipAddress: '41.214.0.10',
       user: clientUser,
@@ -727,11 +882,11 @@ export function runKycModuleTests(): {
 
     const missingReason = app.handleRequest({
       method: 'POST',
-      path: '/api/v1/kyc/kyc-client-ontime/complements',
+      path: '/api/v1/kyc/kyc-carrier-incomplete/complements',
       headers: {},
       query: {},
       params: {},
-      body: { complementDocs: ['RNE_KBIS'], reason: '' },
+      body: { complementDocs: ['ASSURANCE_MARCHANDISE_CMR'], reason: '' },
       correlationId: 'kyc-t11-noreason',
       ipAddress: '10.0.0.1',
       user: adminUser,
@@ -739,13 +894,13 @@ export function runKycModuleTests(): {
 
     const validComplement = app.handleRequest({
       method: 'POST',
-      path: '/api/v1/kyc/kyc-client-ontime/complements',
+      path: '/api/v1/kyc/kyc-carrier-incomplete/complements',
       headers: {},
       query: {},
       params: {},
       body: {
-        complementDocs: ['RNE_KBIS'],
-        reason: 'Extrait Registre du Commerce de plus de 90 jours. Merci de téléverser un extrait récent.',
+        complementDocs: ['ASSURANCE_MARCHANDISE_CMR'],
+        reason: 'Attestation CMR expirée. Merci de téléverser une version récente.',
       },
       correlationId: 'kyc-t11-valid',
       ipAddress: '10.0.0.1',
@@ -758,7 +913,7 @@ export function runKycModuleTests(): {
       missingReason.statusCode === 400 &&
       validComplement.statusCode === 200 &&
       resData.dossier.status === 'COMPLEMENT_REQUESTED' &&
-      resData.dossier.complementReason.includes('90 jours');
+      resData.dossier.complementReason.includes('expirée');
 
     results.push({
       testId: 'KYC-11',
@@ -780,6 +935,23 @@ export function runKycModuleTests(): {
       correlationId: 'kyc-t12-unauth',
       ipAddress: '192.168.1.100',
       user: otherUser,
+    });
+
+    const reactivationFromReview = app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/kyc/kyc-client-ontime/reactivate',
+      headers: {},
+      query: {},
+      params: {},
+      body: { reason: 'Tentative de réactivation depuis la revue.' },
+      correlationId: 'kyc-t12-invalid-state',
+      ipAddress: '10.0.0.1',
+      user: adminUser,
+    });
+    repo.executeTransaction((tx) => {
+      const dossier = tx.kycDossiers.find((item) => item.id === 'kyc-carrier-incomplete');
+      if (!dossier) throw new Error('Dossier KYC transporteur de test introuvable.');
+      dossier.status = 'SUSPENDED_J7_UNSUBMITTED';
     });
 
     const validReactivate = app.handleRequest({
@@ -809,6 +981,8 @@ export function runKycModuleTests(): {
     const histData = historyRes.body.data as { decisions: { action: string }[]; history: { action: string }[] };
     const passed =
       unauthorizedReactivate.statusCode === 403 &&
+      reactivationFromReview.statusCode === 409 &&
+      reactivationFromReview.body.error?.code === 'KYC_INVALID_STATE_TRANSITION' &&
       validReactivate.statusCode === 200 &&
       historyRes.statusCode === 200 &&
       histData.decisions.some((d) => d.action === 'REACTIVATE');
@@ -817,7 +991,272 @@ export function runKycModuleTests(): {
       testId: 'KYC-12',
       title: 'Réactivation Administrative d’un Compte Suspendu & Audit Trail Immuable',
       passed,
-      assertionSummary: `Réactivation non-Admin bloquée (${unauthorizedReactivate.statusCode}) ; Réactivation Admin réussie (${validReactivate.statusCode}) ; Historique auditable immuable (${histData.decisions.length} décision(s))`,
+      assertionSummary: `Réactivation non-Admin bloquée (${unauthorizedReactivate.statusCode}) ; transition invalide refusée (${reactivationFromReview.statusCode}) ; état suspendu réactivé et journalisé (${histData.decisions.length} décision(s))`,
+    });
+  }
+
+  // TEST 13 : Prise en charge administrative exclusive, idempotente et journalisée
+  {
+    const nonAdminAssignment = app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/kyc/kyc-client-ontime/assign',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t13-non-admin',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+
+    const assignment = app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/kyc/kyc-client-ontime/assign',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t13-admin',
+      ipAddress: '10.0.0.1',
+      user: adminUser,
+    });
+
+    const repeatedAssignment = app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/kyc/kyc-client-ontime/assign',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t13-admin-repeat',
+      ipAddress: '10.0.0.1',
+      user: adminUser,
+    });
+
+    const secondAdminSession = 'sess-admin-kyc-02';
+    registerSingleActiveSession('usr-admin-kyc-02', secondAdminSession, true);
+    const secondAdmin = {
+      id: 'usr-admin-kyc-02',
+      email: 'reviewer-2@tradelink-global.com',
+      role: 'ADMIN' as const,
+      sessionId: secondAdminSession,
+      companyName: 'TRADELINK',
+      mfaVerified: true,
+    };
+    const conflictingAssignment = app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/kyc/kyc-client-ontime/assign',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t13-conflict',
+      ipAddress: '10.0.0.2',
+      user: secondAdmin,
+    });
+    const applicantStatus = app.handleRequest({
+      method: 'GET',
+      path: '/api/v1/kyc/status',
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t13-applicant-status',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+    const applicantDossier = (
+      applicantStatus.body.data as {
+        dossier: { id: string; assignedToUserId?: string; history?: { action: string }[] };
+      }[]
+    ).find((entry) => entry.dossier.id === 'kyc-client-ontime')?.dossier;
+    const dossier = repo.getSnapshot().kycDossiers.find((item) => item.id === 'kyc-client-ontime');
+    const assignmentAuditCount = repo
+      .getSnapshot()
+      .auditLogs.filter((entry) => entry.action === 'KYC_DOSSIER_ASSIGNED' && entry.targetId === 'kyc-client-ontime')
+      .length;
+    const passed =
+      nonAdminAssignment.statusCode === 403 &&
+      assignment.statusCode === 200 &&
+      repeatedAssignment.statusCode === 200 &&
+      dossier?.assignedToUserId === adminUser.id &&
+      dossier.history?.some((entry) => entry.action === 'KYC_ASSIGNED') === true &&
+      conflictingAssignment.statusCode === 409 &&
+      applicantStatus.statusCode === 200 &&
+      applicantDossier !== undefined &&
+      !Object.prototype.hasOwnProperty.call(applicantDossier, 'assignedToUserId') &&
+      !(applicantDossier.history ?? []).some((entry) => entry.action === 'KYC_ASSIGNED') &&
+      assignmentAuditCount === 1;
+
+    results.push({
+      testId: 'KYC-13',
+      title: 'Prise en charge exclusive et journalisée des dossiers KYC',
+      passed,
+      assertionSummary: `Non-Admin refusé (${nonAdminAssignment.statusCode}), prise en charge admin (${assignment.statusCode}), réaffectation concurrente refusée (${conflictingAssignment.statusCode}), affectation masquée au demandeur, une entrée d’audit`,
+    });
+  }
+
+  // TEST 14 : Soumission explicite, échéance, verrouillage et accès propriétaire
+  {
+    const dossier = repo.getSnapshot().kycDossiers.find((item) => item.id === 'kyc-client-ontime');
+    if (!dossier) throw new Error('Dossier KYC de test introuvable.');
+    repo.executeTransaction((tx) => {
+      const mutable = tx.kycDossiers.find((item) => item.id === dossier.id);
+      if (!mutable) throw new Error('Dossier KYC de test introuvable.');
+      mutable.status = 'PENDING_SUBMISSION';
+      mutable.submittedAt = undefined;
+      mutable.documents = [];
+    });
+
+    const incompleteSubmission = app.handleRequest({
+      method: 'POST',
+      path: `/api/v1/kyc/${dossier.id}/submit`,
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t14-incomplete',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+
+    const now = new Date();
+    const startedAt = now.toISOString();
+    const deadlineAt = new Date(now.getTime() + 7 * 86400 * 1000).toISOString();
+    repo.executeTransaction((tx) => {
+      const mutable = tx.kycDossiers.find((item) => item.id === dossier.id);
+      if (!mutable) throw new Error('Dossier KYC de test introuvable.');
+      mutable.startedAt = startedAt;
+      mutable.deadlineAt = deadlineAt;
+      mutable.daysElapsed = 0;
+      mutable.documents = KYC_REQUIRED_DOCUMENTS_BY_PROFILE.CLIENT
+        .filter((spec) => spec.mandatory)
+        .map((spec, index) => ({
+          id: `kyc-t14-doc-${index}`,
+          docType: spec.docType,
+          label: spec.labelFr,
+          fileName: `document-${index}.pdf`,
+          uploadedAt: now.toISOString(),
+          sha256: 'a'.repeat(64),
+          encryptionKeyId: 'test-key',
+          status: 'UPLOADED' as const,
+        }));
+    });
+    const completeDraft = structuredClone(
+      repo.getSnapshot().kycDossiers.find((item) => item.id === dossier.id)!
+    );
+    const completeButUnsubmittedJ7 = executeKycCronBatch([completeDraft], 7);
+
+    const unauthorizedSubmission = app.handleRequest({
+      method: 'POST',
+      path: `/api/v1/kyc/${dossier.id}/submit`,
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t14-unauthorized',
+      ipAddress: '34.10.0.5',
+      user: otherUser,
+    });
+    const expiredStartedAt = new Date(now.getTime() - 8 * 86400 * 1000).toISOString();
+    repo.executeTransaction((tx) => {
+      const mutable = tx.kycDossiers.find((item) => item.id === dossier.id);
+      if (!mutable) throw new Error('Dossier KYC de test introuvable.');
+      mutable.startedAt = expiredStartedAt;
+    });
+    const expiredSubmission = app.handleRequest({
+      method: 'POST',
+      path: `/api/v1/kyc/${dossier.id}/submit`,
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t14-expired',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+    repo.executeTransaction((tx) => {
+      const mutable = tx.kycDossiers.find((item) => item.id === dossier.id);
+      if (!mutable) throw new Error('Dossier KYC de test introuvable.');
+      mutable.startedAt = startedAt;
+    });
+
+    const dossierBeforeSubmit = structuredClone(
+      repo.getSnapshot().kycDossiers.find((item) => item.id === dossier.id)!
+    );
+    const submission = app.handleRequest({
+      method: 'POST',
+      path: `/api/v1/kyc/${dossier.id}/submit`,
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'kyc-t14-submit',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+    const lockedDossier = repo.getSnapshot().kycDossiers.find((item) => item.id === dossier.id);
+    const submissionData = submission.body.data as {
+      dossier: { assignedToUserId?: string };
+    };
+    const lockedUpload = await app.handleAsyncRequest({
+      method: 'POST',
+      path: `/api/v1/kyc/${dossier.id}/documents`,
+      headers: { 'content-type': 'application/octet-stream' },
+      query: { docType: 'CIN_DIRIGEANT', fileName: 'late-upload.pdf' },
+      params: {},
+      body: Buffer.from('%PDF-1.7\nlate upload\n%%EOF', 'ascii'),
+      correlationId: 'kyc-t14-locked-upload',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+    const lockedProfileUpdate = app.handleRequest({
+      method: 'PUT',
+      path: `/api/v1/kyc/${dossier.id}/profile`,
+      headers: {},
+      query: {},
+      params: {},
+      body: { representativeName: 'Modification interdite' },
+      correlationId: 'kyc-t14-locked-profile',
+      ipAddress: '41.214.0.10',
+      user: clientUser,
+    });
+
+    const checks = {
+      incompleteRejected:
+        incompleteSubmission.statusCode === 409 &&
+        incompleteSubmission.body.error?.code === 'KYC_REQUIRED_DOCUMENTS_INCOMPLETE',
+      nonOwnerRejected: unauthorizedSubmission.statusCode === 403,
+      expiredRejected:
+        expiredSubmission.statusCode === 409 &&
+        expiredSubmission.body.error?.code === 'KYC_SUBMISSION_DEADLINE_PASSED',
+      completeDraftStillUnsubmitted:
+        completeButUnsubmittedJ7.protectedInTimeAtJ7.length === 0 &&
+        completeButUnsubmittedJ7.suspendedAtJ7.some(
+          (item) => item.submissionMissing && item.missingDocs.length === 0
+        ),
+      readyStatusPreserved:
+        dossierBeforeSubmit.status === 'PENDING_SUBMISSION' && !dossierBeforeSubmit.submittedAt,
+      explicitSubmitSucceeded:
+        submission.statusCode === 200 &&
+        !Object.prototype.hasOwnProperty.call(submissionData.dossier, 'assignedToUserId'),
+      submittedAndAudited:
+        lockedDossier?.status === 'SUBMITTED_IN_TIME_PENDING_REVIEW' &&
+        Boolean(lockedDossier.submittedAt) &&
+        lockedDossier.history?.some((event) => event.action === 'KYC_SUBMITTED') === true,
+      documentLocked:
+        lockedUpload.statusCode === 409 && lockedUpload.body.error?.code === 'KYC_DOSSIER_LOCKED',
+      profileLocked:
+        lockedProfileUpdate.statusCode === 409 &&
+        lockedProfileUpdate.body.error?.code === 'KYC_DOSSIER_LOCKED',
+    };
+    const passed = Object.values(checks).every(Boolean);
+
+    results.push({
+      testId: 'KYC-14',
+      title: 'Soumission KYC explicite, dans les délais et verrouillage des modifications',
+      passed,
+      assertionSummary: JSON.stringify(checks),
     });
   }
 
@@ -830,13 +1269,17 @@ export function runKycModuleTests(): {
   };
 }
 
-const kycSummary = runKycModuleTests();
-console.log(
-  `\n=== SUITE DE TESTS MODULE KYC COMPLET TRADELINK V6.0 (${kycSummary.passedTests}/${kycSummary.totalTests} RÉUSSIS) ===`
-);
-for (const r of kycSummary.results) {
-  console.log(`${r.passed ? '✓' : '✗'} [${r.testId}] ${r.title}\n   -> ${r.assertionSummary}`);
-}
-if (!kycSummary.allPassed) {
-  process.exit(1);
-}
+void runKycModuleTests()
+  .then((kycSummary) => {
+    console.log(
+      `\n=== SUITE DE TESTS MODULE KYC COMPLET TRADELINK V6.0 (${kycSummary.passedTests}/${kycSummary.totalTests} RÉUSSIS) ===`
+    );
+    for (const r of kycSummary.results) {
+      console.log(`${r.passed ? '✓' : '✗'} [${r.testId}] ${r.title}\n   -> ${r.assertionSummary}`);
+    }
+    if (!kycSummary.allPassed) process.exit(1);
+  })
+  .catch((error: unknown) => {
+    console.error('Échec inattendu des tests KYC :', error);
+    process.exit(1);
+  });

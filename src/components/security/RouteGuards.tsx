@@ -7,8 +7,8 @@
 
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { ShieldAlert, Lock, KeyRound } from 'lucide-react';
-import { useApp, DEMO_USERS, DemoUserKey } from '../../contexts/AppContext';
+import { Lock, KeyRound } from 'lucide-react';
+import { useApp } from '../../contexts/AppContext';
 import { UserRoleCode } from '../../types';
 import { Badge, Button, Card } from '../ui/DesignSystem';
 import { Icon3D } from '../ui/Icon3D';
@@ -18,7 +18,7 @@ export const RoleGuard: React.FC<{
   workspaceLabel: string;
   children: React.ReactNode;
 }> = ({ allowedRoles, workspaceLabel, children }) => {
-  const { currentUser, switchUserAccount } = useApp();
+  const { currentUser } = useApp();
 
   // Vérification MFA obligatoire pour l'Administrateur (Chapitre 2.2 & PROMPT 5)
   if (currentUser.role === 'ADMIN' && !currentUser.mfaVerified) {
@@ -43,11 +43,6 @@ export const RoleGuard: React.FC<{
 
   // Vérification RBAC stricte du rôle sur l'espace métier
   if (!allowedRoles.includes(currentUser.role)) {
-    const recommendedDemoKey: DemoUserKey =
-      allowedRoles[0] === 'ADMIN'
-        ? 'ADMIN_1'
-        : (allowedRoles[0] as DemoUserKey);
-
     return (
       <Card
         title={`403 — Accès Refusé à l'espace « ${workspaceLabel} » (Contrôle RBAC)`}
@@ -66,15 +61,6 @@ export const RoleGuard: React.FC<{
             <code>403 RBAC_FORBIDDEN_ROLE</code>.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-            {!import.meta.env.PROD && DEMO_USERS[recommendedDemoKey] && (
-              <Button
-                variant="primary"
-                onClick={() => switchUserAccount(recommendedDemoKey)}
-              >
-                <ShieldAlert className="w-4 h-4" />
-                Basculer sur le profil {allowedRoles[0]} autorisé (Simulateur)
-              </Button>
-            )}
             <Link to="/">
               <Button variant="secondary">
                 <Lock className="w-4 h-4" />

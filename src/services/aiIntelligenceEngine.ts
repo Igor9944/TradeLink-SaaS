@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 // TRADELINK V6.0 — MOTEUR D'INTELLIGENCE ARTIFICIELLE, OCR/IDP, DICTÉE & ROOM LIVE
 // PROMPT 10 : SUITE INTELLIGENTE B2B INTERNATIONALE
 // A. ASSISTANT IA & RAG (Filtrage par rôle strict, Multi-modèles, Quotas, Erreurs)
@@ -675,7 +675,7 @@ export function commitOcrDocumentValidation(
 // 3. DICTÉE VOCALE : STT & TTS TRILINGUE (FR / EN / AR + RTL)
 // ============================================================================
 
-export type VoiceLanguage = 'fr-FR' | 'en-US' | 'ar-SA';
+export type VoiceLanguage = 'fr-FR' | 'en-US' | 'ar-SA' | 'es-ES';
 
 export interface VoiceLanguageMeta {
   code: VoiceLanguage;
@@ -710,6 +710,14 @@ export const SUPPORTED_VOICE_LANGUAGES: VoiceLanguageMeta[] = [
     flag: '🇲🇦',
     isRtl: true,
     samplePhrase: 'إنشاء طلب شحن جديد مع فحص سلسلة التبريد وتفريغ البضائع في ميناء الدار البيضاء.',
+  },
+  {
+    code: 'es-ES',
+    label: 'Español',
+    nativeLabel: 'Español (España)',
+    flag: '🇪🇸',
+    isRtl: false,
+    samplePhrase: 'Crear una factura para EuroTech con términos CIP y 20 por ciento de IVA.',
   },
 ];
 
@@ -842,10 +850,10 @@ export function initializeRoomLiveSession(roomCode: string = 'RM-LIVE-8821'): Ro
     roomId: 'room-session-active-01',
     roomCode,
     title: 'Audit Thermique ColdChain & Coordination Quai Casablanca Port',
-    creatorId: 'usr-supp-01',
-    creatorName: 'Marc Vandenberg (EuroTech)',
+    creatorId: 'dev-supplier',
+    creatorName: 'Fournisseur TradeLink (EuroTech)',
     creatorRole: 'FOURNISSEUR',
-    hostUserId: 'usr-supp-01',
+    hostUserId: 'dev-supplier',
     status: 'LIVE',
     recordingConsent: true,
     screenShareActive: false,
@@ -853,8 +861,8 @@ export function initializeRoomLiveSession(roomCode: string = 'RM-LIVE-8821'): Ro
     participants: [
       {
         id: 'p-host-01',
-        userId: 'usr-supp-01',
-        name: 'Marc Vandenberg',
+        userId: 'dev-supplier',
+        name: 'Fournisseur TradeLink',
         role: 'FOURNISSEUR',
         avatarUrl: '/images/warehouse-operations.jpg',
         isHost: true,
@@ -867,7 +875,7 @@ export function initializeRoomLiveSession(roomCode: string = 'RM-LIVE-8821'): Ro
       {
         id: 'p-transp-02',
         userId: 'usr-transp-01',
-        name: 'Nadia El Amrani',
+        name: 'Transporteur TradeLink',
         role: 'TRANSPORTEUR',
         avatarUrl: '/images/road-freight-truck.jpg',
         isHost: false,
@@ -879,8 +887,8 @@ export function initializeRoomLiveSession(roomCode: string = 'RM-LIVE-8821'): Ro
       },
       {
         id: 'p-client-03',
-        userId: 'usr-client-01',
-        name: 'Youssef Berrada',
+        userId: 'dev-client',
+        name: 'Demandeur TradeLink',
         role: 'CLIENT',
         avatarUrl: '/images/container-terminal.jpg',
         isHost: false,
@@ -908,14 +916,14 @@ export function initializeRoomLiveSession(roomCode: string = 'RM-LIVE-8821'): Ro
     chatHistory: [
       {
         id: 'c-1',
-        senderName: 'Marc Vandenberg',
+        senderName: 'Fournisseur TradeLink',
         senderRole: 'Fournisseur (Hôte)',
         text: 'Bienvenue à tous. La connexion WebRTC SFU LiveKit est chiffrée de bout en bout.',
         timestamp: '10:01',
       },
       {
         id: 'c-2',
-        senderName: 'Nadia El Amrani',
+        senderName: 'Transporteur TradeLink',
         senderRole: 'Transporteur',
         text: 'La semi-remorque frigorifique #TG-882-CMN est en pré-refroidissement à +2°C.',
         timestamp: '10:02',
@@ -924,7 +932,7 @@ export function initializeRoomLiveSession(roomCode: string = 'RM-LIVE-8821'): Ro
     subtitlesHistory: [
       {
         id: 'st-1',
-        speakerName: 'Marc Vandenberg',
+        speakerName: 'Fournisseur TradeLink',
         speakerRole: 'FOURNISSEUR',
         text: 'Nous validons le départ immédiat dès la signature électronique de la lettre CMR.',
         timestamp: '10:03:12',
@@ -932,7 +940,7 @@ export function initializeRoomLiveSession(roomCode: string = 'RM-LIVE-8821'): Ro
       },
       {
         id: 'st-2',
-        speakerName: 'Youssef Berrada',
+        speakerName: 'Demandeur TradeLink',
         speakerRole: 'CLIENT',
         text: 'Parfait, le quai de déchargement Casablanca est réservé pour 14h00 précises.',
         timestamp: '10:03:25',

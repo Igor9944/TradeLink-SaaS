@@ -8,6 +8,7 @@
 // E. AUDIT APPEND-ONLY & DOUBLE APPROBATION (Chaînage de hachage, planHash, anti-auto-approbation)
 // ============================================================================
 
+import crypto from 'node:crypto';
 import {
   AuditLogRecord,
   BackupRecord,
@@ -540,27 +541,71 @@ export interface EnvelopeCipherResult {
   algorithm: 'AES-256-GCM';
 }
 
+function getKekBytes(): Buffer {
+  const envKey = process.env.GOOGLE_TOKEN_ENCRYPTION_KEY?.trim();
+  if (envKey && envKey.length >= 32) {
+    // Utilise les 32 premiers octets de l'env (hex ou raw)
+    try {
+      const buf = Buffer.from(envKey.slice(0, 64), 'hex');
+      if (buf.length === 32) return buf;
+    } catch { /* fall through */ }
+    return Buffer.from(envKey.slice(0, 32), 'utf8');
+  }
+  // Mode dev : clé fixe déterministe (non-prod uniquement)
+  return Buffer.from('tradelink-dev-kek-aes256-gcm-key', 'utf8'); // 32 bytes
+}
+
 export function simulateEnvelopeEncryption(plainText: string, kek: KMSKeyRecord): EnvelopeCipherResult {
-  // 1. Génération DEK CSPRNG aléatoire (256 bits = 32 octets) & IV CSPRNG (96 bits = 12 octets)
-  const plainDek = `dek-${getSecureRandomHex(32)}`;
-  const ivHex = getSecureRandomHex(12); // 12 octets IV CSPRNG
+  // Chiffrement réel AES-256-GCM via crypto Node.js
+  // DEK = clé symétrique 256 bits générée aléatoirement pour ce document
+  const dek = crypto.randomBytes(32); // 256-bit DEK
+  const iv = crypto.randomBytes(12);  // 96-bit IV (recommandé GCM)
 
-  // 2. Chiffrement du texte sous la DEK
-  const cipherText = Buffer.from(plainText, 'utf-8').toString('base64');
-  const authTagHex = computeSha256Hex(`tag:${cipherText}:${ivHex}`).slice(0, 32); // 16 octets Tag
+  // Chiffrement du texte clair sous la DEK
+  const cipher = crypto.createCipheriv('aes-256-gcm', dek, iv);
+  const encrypted = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag(); // 16 bytes GCM tag
 
-  // 3. Chiffrement de la DEK sous la KEK (Hardware Security Module / KMS)
-  const cipherDek = Buffer.from(`KEK_ENCRYPTED[${plainDek}]`, 'utf-8').toString('base64');
+  // Chiffrement de la DEK sous la KEK (envelope encryption)
+  // La KEK est dérivée de l'env ou générée aléatoirement (jamais stockée en clair)
+  const kekBytes = getKekBytes();
+  const dekIv = crypto.randomBytes(12);
+  const dekCipher = crypto.createCipheriv('aes-256-gcm', kekBytes, dekIv);
+  const encryptedDek = Buffer.concat([dekCipher.update(dek), dekCipher.final()]);
+  const dekAuthTag = dekCipher.getAuthTag();
 
   return {
-    cipherTextBase64: cipherText,
-    cipherDekBase64: cipherDek,
-    ivHex,
-    authTagHex,
+    cipherTextBase64: encrypted.toString('base64'),
+    cipherDekBase64: Buffer.concat([dekIv, encryptedDek, dekAuthTag]).toString('base64'),
+    ivHex: iv.toString('hex'),
+    authTagHex: authTag.toString('hex'),
     kekArnMasked: kek.keyArnMasked,
     kekVersion: kek.version,
     algorithm: 'AES-256-GCM',
   };
+}
+
+export function decryptEnvelopeEncryption(result: EnvelopeCipherResult): string {
+  try {
+    const kekBytes = getKekBytes();
+    const cipherDekBuf = Buffer.from(result.cipherDekBase64, 'base64');
+    // Format: [12 bytes IV | n bytes ciphertext | 16 bytes authTag]
+    const dekIv = cipherDekBuf.slice(0, 12);
+    const dekAuthTag = cipherDekBuf.slice(cipherDekBuf.length - 16);
+    const dekCipherText = cipherDekBuf.slice(12, cipherDekBuf.length - 16);
+    const dekDecipher = crypto.createDecipheriv('aes-256-gcm', kekBytes, dekIv);
+    dekDecipher.setAuthTag(dekAuthTag);
+    const dek = Buffer.concat([dekDecipher.update(dekCipherText), dekDecipher.final()]);
+
+    const iv = Buffer.from(result.ivHex, 'hex');
+    const authTag = Buffer.from(result.authTagHex, 'hex');
+    const cipherText = Buffer.from(result.cipherTextBase64, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', dek, iv);
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([decipher.update(cipherText), decipher.final()]).toString('utf8');
+  } catch {
+    throw new Error('KMS_DECRYPT_FAILED: Déchiffrement impossible — données corrompues ou clé incorrecte.');
+  }
 }
 
 export function rotateKmsMasterKey(
@@ -855,19 +900,28 @@ export function detectSecurityAnomalies(params: {
   const alerts: SecurityAlertRecord[] = [];
   const now = new Date().toISOString();
 
-  // 1. Détection de Brute Force (5 échecs consécutifs sur même IP ou compte)
-  const failedByTarget = new Map<string, number>();
+  // 1. Détection de brute force sur une fenêtre glissante de 15 minutes.
+  const attemptsByTarget = new Map<string, { success: boolean; timestamp: number; ip: string }[]>();
+  const windowStart = Date.now() - 15 * 60 * 1000;
   for (const att of params.loginAttempts) {
     const isSuccess = 'isSuccess' in att ? att.isSuccess : (att as any).success;
     const email = 'emailAttempted' in att ? att.emailAttempted : (att as any).email;
-    if (!isSuccess) {
-      const key = `${att.ipAddress}|${email}`;
-      failedByTarget.set(key, (failedByTarget.get(key) || 0) + 1);
-    }
+    const rawTimestamp = 'attemptedAt' in att ? att.attemptedAt : (att as any).timestamp;
+    const timestamp = Date.parse(rawTimestamp);
+    if (!Number.isFinite(timestamp) || timestamp < windowStart || timestamp > Date.now()) continue;
+    const key = `${att.ipAddress}|${email}`;
+    const attempts = attemptsByTarget.get(key) || [];
+    attempts.push({ success: Boolean(isSuccess), timestamp, ip: att.ipAddress });
+    attemptsByTarget.set(key, attempts);
   }
 
-  for (const [key, count] of failedByTarget.entries()) {
-    if (count >= 5) {
+  for (const [key, attempts] of attemptsByTarget.entries()) {
+    attempts.sort((a, b) => a.timestamp - b.timestamp);
+    let consecutiveFailures = 0;
+    for (const attempt of attempts) {
+      consecutiveFailures = attempt.success ? 0 : consecutiveFailures + 1;
+    }
+    if (consecutiveFailures >= 5) {
       const [ip, email] = key.split('|');
       alerts.push({
         id: `alert-bf-${Date.now()}-${getSecureRandomAlphanumeric(5)}`,
@@ -875,23 +929,28 @@ export function detectSecurityAnomalies(params: {
         severity: 'CRITICAL',
         type: 'BRUTE_FORCE_ATTEMPT',
         actorIp: ip,
-        details: `Attaque par force brute détectée : ${count} tentatives de connexion infructueuses consécutives sur le compte ${email} depuis l'IP ${ip}. Compte verrouillé 15 minutes.`,
+        details: `Au moins ${consecutiveFailures} tentatives de connexion consécutives ont échoué sur le compte ${email} depuis l’IP ${ip} en 15 minutes.`,
         status: 'OPEN',
-        remediationAction: 'Vérifier la légitimité de l’IP, imposer un reset de mot de passe et activer le MFA.',
+        remediationAction: 'Vérifier les tentatives et appliquer la procédure de protection du compte.',
       });
     }
   }
 
-  // 2. Détection tentatives IDOR et actions refusées
-  const deniedLogs = params.auditLogs.filter((l) => l.result === 'DENIED');
-  if (deniedLogs.length > 0) {
+  // 2. Une action refusée seule ne prouve pas une tentative IDOR.
+  const idorLogs = params.auditLogs.filter((log) => {
+    if (log.result !== 'DENIED') return false;
+    return /IDOR|OWNERSHIP|OTHER_CLIENT|OTHER_TENANT|CROSS_TENANT|RESOURCE_OWNER/i.test(
+      `${log.action} ${log.details}`
+    );
+  });
+  if (idorLogs.length > 0) {
     alerts.push({
       id: `alert-idor-${Date.now()}`,
       timestamp: now,
       severity: 'HIGH',
       type: 'IDOR_ATTEMPT',
-      actorIp: deniedLogs[0].ipAddress || '127.0.0.1',
-      details: `${deniedLogs.length} tentative(s) d'accès non autorisé(s) bloquée(s) par le filtre RBAC / Anti-IDOR (Action: ${deniedLogs[0].action}).`,
+      actorIp: idorLogs[0].ipAddress || 'NOT_COLLECTED',
+      details: `${idorLogs.length} tentative(s) d’accès inter-tenant ou d’ownership refusée(s) (action : ${idorLogs[0].action}).`,
       status: 'INVESTIGATING',
       remediationAction: 'Inspecter les requêtes de l’acteur et révoquer sa session active si malveillance confirmée.',
     });

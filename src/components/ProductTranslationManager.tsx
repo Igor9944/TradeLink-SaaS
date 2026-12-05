@@ -29,18 +29,21 @@ export const ProductTranslationManager: React.FC<ProductTranslationManagerProps>
     fr: product.name.fr || '',
     en: product.name.en || '',
     ar: product.name.ar || '',
+    es: product.name.es || '',
   });
 
   const [editedDescriptions, setEditedDescriptions] = useState<Record<SupportedLocale, string>>({
     fr: product.description.fr || '',
     en: product.description.en || '',
     ar: product.description.ar || '',
+    es: product.description.es || '',
   });
 
   const [verifiedStatus, setVerifiedStatus] = useState<Record<SupportedLocale, boolean>>({
     fr: true, // Langue source toujours réputée vérifiée
     en: Boolean(product.name.en && product.description.en),
     ar: Boolean(product.name.ar && product.description.ar),
+    es: Boolean(product.name.es && product.description.es),
   });
 
   // Déclenchement de la traduction automatique IA pour la langue de l'onglet actif

@@ -52,6 +52,7 @@ export interface ServerRequestContext {
 export interface ServerResponsePayload<T = unknown> {
   statusCode: number;
   headers: Record<string, string>;
+  binaryBody?: Buffer;
   body: {
     success: boolean;
     correlationId: string;
@@ -253,21 +254,94 @@ export function enforceRBACAndOwnership(
   }
 }
 
-// Middleware d'idempotence distribué via Redis 7 (Chapitre 9.20 : Idempotency-Key)
+interface IdempotencyCacheRecord {
+  version: 1;
+  requestFingerprint: string;
+  response: ServerResponsePayload;
+}
+
+function stableSerialize(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableSerialize).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableSerialize(record[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function getIdempotencyContext(ctx: ServerRequestContext, idempotencyKey: string | undefined) {
+  const user = ctx.user;
+  if (!idempotencyKey || !user?.id) return null;
+
+  const organizationId = user.organizationId ?? user.companyId ?? '';
+  const scope = [
+    organizationId,
+    user.id,
+    user.role,
+    ctx.method.toUpperCase(),
+    ctx.path,
+    idempotencyKey,
+  ]
+    .map(encodeURIComponent)
+    .join(':');
+
+  return {
+    cacheKey: `tradelink:idempotency:${scope}`,
+    requestFingerprint: stableSerialize({
+      method: ctx.method.toUpperCase(),
+      path: ctx.path,
+      body: ctx.body,
+    }),
+  };
+}
+
+// Idempotency replays are private to the authenticated caller, tenant, role, and route.
 export function checkIdempotencyCache(
+  ctx: ServerRequestContext,
   idempotencyKey: string | undefined
 ): ServerResponsePayload | null {
-  if (!idempotencyKey) return null;
-  return TradeLinkRedisManager.getIdempotencyPayload<ServerResponsePayload>(idempotencyKey);
+  const idempotencyContext = getIdempotencyContext(ctx, idempotencyKey);
+  if (!idempotencyContext) return null;
+
+  requireAuthenticatedSession(ctx);
+  const cached = TradeLinkRedisManager.getIdempotencyPayload<IdempotencyCacheRecord>(
+    idempotencyContext.cacheKey
+  );
+  if (!cached || cached.version !== 1 || !cached.response) return null;
+  if (cached.requestFingerprint !== idempotencyContext.requestFingerprint) {
+    throw new AppError(
+      409,
+      'IDEMPOTENCY_KEY_REUSE_CONFLICT',
+      'Cette clé d’idempotence a déjà été utilisée avec une requête différente.'
+    );
+  }
+  return cached.response;
 }
 
 export function storeIdempotencyResult(
+  ctx: ServerRequestContext,
   idempotencyKey: string | undefined,
   response: ServerResponsePayload
 ): void {
-  if (idempotencyKey && response.statusCode >= 200 && response.statusCode < 300) {
-    TradeLinkRedisManager.setIdempotencyPayload(idempotencyKey, response, 86400);
-  }
+  if (response.statusCode < 200 || response.statusCode >= 300) return;
+  const idempotencyContext = getIdempotencyContext(ctx, idempotencyKey);
+  if (!idempotencyContext) return;
+
+  requireAuthenticatedSession(ctx);
+  TradeLinkRedisManager.setIdempotencyPayload<IdempotencyCacheRecord>(
+    idempotencyContext.cacheKey,
+    {
+      version: 1,
+      requestFingerprint: idempotencyContext.requestFingerprint,
+      response,
+    },
+    86400
+  );
 }
 
 // Gestionnaire centralisé d'erreurs (Chapitre 9.20 : aucun secret ni stack trace exposé)

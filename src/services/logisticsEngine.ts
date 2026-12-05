@@ -2,7 +2,7 @@
 // ============================================================================
 // TRADELINK V6.0 — MOTEUR LOGISTIQUE ET TRANSPORT MULTIMODAL (PROMPT 13)
 // Gestion Transporteurs, Affectations & Réaffectations, Expéditions & Colisage,
-// Machine d'états à 10 statuts contrôlés serveur, Télémétrie GPS & Calcul ETA dynamique,
+// Machine d'états à 10 statuts contrôlés serveur, suivi événementiel et estimation ETA,
 // Preuve de Livraison (POD) scellée SHA-256, Documents e-CMR/BL/EUR.1/ATP & Incidents
 // ============================================================================
 
@@ -12,13 +12,12 @@ import {
   IncidentRecord,
   OrderRecord,
   ShipmentAddressDetail,
-  ShipmentGpsLocationRecord,
   ShipmentPackageDetail,
   ShipmentRecord,
   ShipmentStatus,
   UserRoleCode,
 } from '../types';
-import { getSecureRandomAlphanumeric, getSecureRandomInt } from './securityCrypto';
+import { getSecureRandomInt } from './securityCrypto';
 
 export type TransportMode = 'ROAD' | 'AIR' | 'SEA' | 'RAIL';
 
@@ -34,15 +33,12 @@ export interface VehicleRecord {
   hasAtpReeferCert: boolean; // Agrément transport sous température dirigée (-20°C à +12°C)
   atpCertExpiry?: string;
   hasAdrDangerousGoodsPermit: boolean;
-  gpsTrackingInstalled: boolean;
   status: 'AVAILABLE' | 'ON_MISSION' | 'MAINTENANCE';
 }
 
 export interface RouteWaypoint {
   name: string;
   country: string;
-  latitude: number;
-  longitude: number;
   estimatedPassedAt: string;
   actualPassedAt?: string;
   isCheckpoint: boolean;
@@ -87,8 +83,6 @@ export interface ProofOfDeliveryData {
   signedAt: string;
   digitalSignatureSvg: string; // Tracé vectoriel de la signature
   proofPhotoUri?: string;
-  deliveryLatitude?: number;
-  deliveryLongitude?: number;
   deliveryNotes?: string;
   certificationSha256?: string;
 }
@@ -264,7 +258,6 @@ export const INITIAL_CARRIER_VEHICLES: VehicleRecord[] = [
     hasAtpReeferCert: true,
     atpCertExpiry: '2028-06-30',
     hasAdrDangerousGoodsPermit: true,
-    gpsTrackingInstalled: true,
     status: 'AVAILABLE',
   },
   {
@@ -278,7 +271,6 @@ export const INITIAL_CARRIER_VEHICLES: VehicleRecord[] = [
     capacityM3: 92,
     hasAtpReeferCert: false,
     hasAdrDangerousGoodsPermit: false,
-    gpsTrackingInstalled: true,
     status: 'AVAILABLE',
   },
   {
@@ -292,7 +284,6 @@ export const INITIAL_CARRIER_VEHICLES: VehicleRecord[] = [
     capacityM3: 110,
     hasAtpReeferCert: false,
     hasAdrDangerousGoodsPermit: true,
-    gpsTrackingInstalled: true,
     status: 'AVAILABLE',
   },
 ];
@@ -302,8 +293,6 @@ export const INITIAL_SHIPMENT_WAYPOINTS: Record<string, RouteWaypoint[]> = {
     {
       name: 'Hub Logistique Zenata (Départ Usine)',
       country: 'Maroc',
-      latitude: 33.6333,
-      longitude: -7.4833,
       estimatedPassedAt: '2026-11-18 08:00',
       actualPassedAt: '2026-11-18 08:15',
       isCheckpoint: true,
@@ -311,8 +300,6 @@ export const INITIAL_SHIPMENT_WAYPOINTS: Record<string, RouteWaypoint[]> = {
     {
       name: 'Port Tanger Med Hub Douane & Sûreté',
       country: 'Maroc',
-      latitude: 35.8856,
-      longitude: -5.5019,
       estimatedPassedAt: '2026-11-18 14:00',
       actualPassedAt: '2026-11-18 14:30',
       isCheckpoint: true,
@@ -321,16 +308,12 @@ export const INITIAL_SHIPMENT_WAYPOINTS: Record<string, RouteWaypoint[]> = {
     {
       name: 'Ferry RORO Détroit de Gibraltar (Traversée)',
       country: 'International',
-      latitude: 36.0135,
-      longitude: -5.6042,
       estimatedPassedAt: '2026-11-18 18:00',
       isCheckpoint: false,
     },
     {
       name: 'Port Algésiras Terminal Cargo UE',
       country: 'Espagne',
-      latitude: 36.1333,
-      longitude: -5.45,
       estimatedPassedAt: '2026-11-19 02:00',
       isCheckpoint: true,
       customsTerminal: true,
@@ -338,8 +321,6 @@ export const INITIAL_SHIPMENT_WAYPOINTS: Record<string, RouteWaypoint[]> = {
     {
       name: 'Plateforme Logistique Rungis / Paris Sud (Arrivée)',
       country: 'France',
-      latitude: 48.7497,
-      longitude: 2.3556,
       estimatedPassedAt: '2026-11-20 16:00',
       isCheckpoint: true,
     },
@@ -471,8 +452,6 @@ export class LogisticsEngine {
     signedAt: string;
     recipientFullName: string;
     recipientIdNumber?: string;
-    deliveryLatitude?: number;
-    deliveryLongitude?: number;
     digitalSignatureSvg: string;
     proofPhotoUri?: string;
   }): string {
@@ -481,8 +460,6 @@ export class LogisticsEngine {
       data.signedAt,
       data.recipientFullName.trim().toUpperCase(),
       data.recipientIdNumber?.trim() || 'NO_DOC_ID',
-      (data.deliveryLatitude ?? 0).toFixed(6),
-      (data.deliveryLongitude ?? 0).toFixed(6),
       computeSha256Digest(data.digitalSignatureSvg || ''),
       computeSha256Digest(data.proofPhotoUri || ''),
     ].join('||');
@@ -606,7 +583,6 @@ export class LogisticsEngine {
         ...(colisage.hasColdChainAtp ? ['ATP_FRC_FRIGO'] : []),
         ...(colisage.hasDangerousGoodsAdr ? ['ADR_DANGEROUS'] : []),
       ],
-      gpsHistory: [],
     };
   }
 
@@ -732,7 +708,6 @@ export class LogisticsEngine {
           requiredTemperatureRange: mission.isColdChain ? '-20°C à -18°C' : undefined,
         },
       ],
-      gpsHistory: [],
     };
 
     return { updatedMission, createdShipment };
@@ -777,86 +752,7 @@ export class LogisticsEngine {
   }
 
   /**
-   * Enregistrement télématique d'une position GPS en temps réel avec recalcul de l'ETA
-   */
-  public static recordGpsPosition(
-    shipment: ShipmentRecord,
-    gpsData: {
-      latitude: number;
-      longitude: number;
-      altitudeMeters?: number;
-      speedKmh?: number;
-      headingDeg?: number;
-      ambientTempCelsius?: number;
-      batteryLevelPct?: number;
-      addressDescription?: string;
-      recordedAt?: string;
-    }
-  ): {
-    updatedShipment: ShipmentRecord;
-    gpsRecord: ShipmentGpsLocationRecord;
-    temperatureAnomalyDetected: boolean;
-  } {
-    const recordedAt = gpsData.recordedAt || new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-    const gpsRecord: ShipmentGpsLocationRecord = {
-      id: `gps-${Date.now()}-${getSecureRandomAlphanumeric(5)}`,
-      shipmentId: shipment.id,
-      latitude: gpsData.latitude,
-      longitude: gpsData.longitude,
-      altitudeMeters: gpsData.altitudeMeters,
-      speedKmh: gpsData.speedKmh,
-      headingDeg: gpsData.headingDeg,
-      ambientTempCelsius: gpsData.ambientTempCelsius,
-      batteryLevelPct: gpsData.batteryLevelPct,
-      addressDescription: gpsData.addressDescription,
-      recordedAt,
-    };
-
-    const history = shipment.gpsHistory ? [...shipment.gpsHistory] : [];
-    history.unshift(gpsRecord);
-
-    // Détection d'anomalie de chaîne du froid
-    let temperatureAnomalyDetected = false;
-    const isColdChain = Boolean(shipment.icon3d === 'cold-chain' || shipment.packages?.some((p) => p.isColdChainAtp));
-    if (isColdChain && typeof gpsData.ambientTempCelsius === 'number') {
-      // Pour du surgelé FRC (-18°C), alerte si température > -12°C
-      if (gpsData.ambientTempCelsius > -12) {
-        temperatureAnomalyDetected = true;
-      }
-    }
-
-    // Recalcul dynamique de l'ETA si coordonnées de destination disponibles
-    let updatedEta = shipment.estimatedArrival;
-    const destLat = shipment.deliveryAddressDetails?.latitude ?? 48.7497;
-    const destLon = shipment.deliveryAddressDetails?.longitude ?? 2.3556;
-
-    if (destLat && destLon) {
-      const etaCalc = this.calculateEstimatedTimeOfArrival({
-        originLat: gpsData.latitude,
-        originLon: gpsData.longitude,
-        destLat,
-        destLon,
-        currentLat: gpsData.latitude,
-        currentLon: gpsData.longitude,
-        speedKmh: gpsData.speedKmh,
-        transportMode: shipment.transportMode,
-      });
-      updatedEta = etaCalc.estimatedArrivalIso;
-    }
-
-    const updatedShipment: ShipmentRecord = {
-      ...shipment,
-      currentGpsLocation: gpsRecord,
-      gpsHistory: history,
-      estimatedArrival: updatedEta,
-    };
-
-    return { updatedShipment, gpsRecord, temperatureAnomalyDetected };
-  }
-
-  /**
-   * Enregistrement certifié de la Preuve de Livraison (POD) avec signature, photo et géolocalisation
+   * Enregistrement certifié de la preuve de livraison (POD) avec signature et photo
    */
   public static recordProofOfDelivery(
     shipment: ShipmentRecord,
@@ -897,15 +793,19 @@ export class LogisticsEngine {
       signedAt,
       recipientFullName: podData.recipientFullName,
       recipientIdNumber: podData.recipientIdNumber,
-      deliveryLatitude: podData.deliveryLatitude,
-      deliveryLongitude: podData.deliveryLongitude,
       digitalSignatureSvg: podData.digitalSignatureSvg,
       proofPhotoUri: podData.proofPhotoUri,
     });
 
-    const podCertifiedRecord = {
-      ...podData,
+    const podCertifiedRecord: ProofOfDeliveryData & { certificationSha256: string } = {
+      shipmentId: podData.shipmentId,
+      recipientFullName: podData.recipientFullName.trim(),
+      recipientIdNumber: podData.recipientIdNumber?.trim(),
+      recipientRoleOrTitle: podData.recipientRoleOrTitle?.trim() || 'Réceptionnaire Agréé',
       signedAt,
+      digitalSignatureSvg: podData.digitalSignatureSvg,
+      proofPhotoUri: podData.proofPhotoUri,
+      deliveryNotes: podData.deliveryNotes,
       certificationSha256,
     };
 
@@ -921,8 +821,6 @@ export class LogisticsEngine {
         signedAt,
         digitalSignatureSvg: podData.digitalSignatureSvg,
         proofPhotoUri: podData.proofPhotoUri,
-        deliveryLatitude: podData.deliveryLatitude,
-        deliveryLongitude: podData.deliveryLongitude,
         deliveryNotes: podData.deliveryNotes,
         certificationSha256,
       },
@@ -1090,11 +988,6 @@ export class LogisticsEngine {
     reporterRole?: UserRoleCode;
     reporterName?: string;
     evidencePhotos?: string[];
-    gpsLocation?: {
-      latitude: number;
-      longitude: number;
-      address?: string;
-    };
   }): IncidentRecord {
     if (!params.title || params.title.trim().length < 4) {
       throw new Error('Le titre de l’incident doit comporter au moins 4 caractères.');
@@ -1139,7 +1032,6 @@ export class LogisticsEngine {
       reporterName: params.reporterName,
       category: params.category || 'OTHER',
       evidencePhotos: params.evidencePhotos || [],
-      gpsLocation: params.gpsLocation,
       notificationsSent,
     };
   }

@@ -4,7 +4,8 @@
 // historique de connexion). 23 composants DesignSystem, i18n 3 langues, RTL.
 // ============================================================================
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import { useApp } from '../contexts/AppContext';
 import {
   Button,
@@ -18,7 +19,38 @@ import {
   Breadcrumb,
   ConfirmDialog,
 } from '../components/ui/DesignSystem';
-import { Locale, NotificationChannel, UserProfile, NotificationPreferencesRecord, NotificationDigestFrequency, NotificationCategory } from '../types';
+import { AuthSessionDetail, Locale, LoginAttemptRecord, NotificationChannel, UserProfile, NotificationPreferencesRecord, NotificationDigestFrequency, NotificationCategory } from '../types';
+
+type SettingsDevice = {
+  id: string;
+  deviceName: string;
+  userAgent: string;
+  ipAddress: string;
+  trusted: boolean;
+  revoked: boolean;
+  lastActiveAt: string;
+};
+
+type ApiResponse<T> = {
+  data?: T;
+  error?: { message?: string };
+};
+
+async function requestAuthenticatedData<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const payload = await response.json() as ApiResponse<T>;
+  if (!response.ok) {
+    throw new Error(payload.error?.message || `La requête a échoué (${response.status}).`);
+  }
+  if (payload.data === undefined) {
+    throw new Error('Réponse serveur invalide.');
+  }
+  return payload.data;
+}
 
 // formatDate / formatRelative ne sont pas exportés par le module i18n ; helpers locaux.
 const formatDate = (iso: string): string => {
@@ -50,15 +82,15 @@ const TIMEZONE_OPTIONS = [
 ] as const;
 
 const NOTIFICATION_CATEGORIES: { id: NotificationCategoryUi; label: Record<Locale, string> }[] = [
-  { id: 'ORDER', label: { fr: 'Commande & Achat', en: 'Order & Purchase', ar: 'الطلبات والشراء' } },
-  { id: 'STOCK', label: { fr: 'Stock', en: 'Stock', ar: 'المخزون' } },
-  { id: 'INVOICE', label: { fr: 'Facture', en: 'Invoice', ar: 'الفواتير' } },
-  { id: 'PAYMENT', label: { fr: 'Paiement', en: 'Payment', ar: 'الدفع' } },
-  { id: 'KYC', label: { fr: 'Verification KYC', en: 'KYC Verification', ar: 'التحقق من الهوية' } },
-  { id: 'SECURITY', label: { fr: 'Securite', en: 'Security', ar: 'أمن' } },
-  { id: 'NOTIFICATION', label: { fr: 'Notification', en: 'Notification', ar: 'إشعار' } },
-  { id: 'CALCULATION', label: { fr: 'Calcul & Comptabilite', en: 'Calculation & Accounting', ar: 'الحساب والمحاسبة' } },
-  { id: 'ROOM_LIVE', label: { fr: 'Salle Live', en: 'Live Room', ar: 'غرف مباشرة' } },
+  { id: 'ORDER', label: { fr: 'Commande & Achat', en: 'Order & Purchase', ar: 'الطلبات والشراء', es: 'Pedido y Compra' } },
+  { id: 'STOCK', label: { fr: 'Stock', en: 'Stock', ar: 'المخزون', es: 'Stock' } },
+  { id: 'INVOICE', label: { fr: 'Facture', en: 'Invoice', ar: 'الفواتير', es: 'Factura' } },
+  { id: 'PAYMENT', label: { fr: 'Paiement', en: 'Payment', ar: 'الدفع', es: 'Pago' } },
+  { id: 'KYC', label: { fr: 'Verification KYC', en: 'KYC Verification', ar: 'التحقق من الهوية', es: 'Verificación KYC' } },
+  { id: 'SECURITY', label: { fr: 'Securite', en: 'Security', ar: 'أمن', es: 'Seguridad' } },
+  { id: 'NOTIFICATION', label: { fr: 'Notification', en: 'Notification', ar: 'إشعار', es: 'Notificación' } },
+  { id: 'CALCULATION', label: { fr: 'Calcul & Comptabilite', en: 'Calculation & Accounting', ar: 'الحساب والمحاسبة', es: 'Cálculo y Contabilidad' } },
+  { id: 'ROOM_LIVE', label: { fr: 'Salle Live', en: 'Live Room', ar: 'غرف مباشرة', es: 'Sala en Directo' } },
 ];
 
 // Ensemble UI de catégories (sur-ensemble des catégories backend NotificationCategory
@@ -66,16 +98,16 @@ const NOTIFICATION_CATEGORIES: { id: NotificationCategoryUi; label: Record<Local
 type NotificationCategoryUi = 'ORDER' | 'STOCK' | 'INVOICE' | 'PAYMENT' | 'KYC' | 'SECURITY' | 'NOTIFICATION' | 'CALCULATION' | 'ROOM_LIVE';
 
 const NOTIFICATION_CHANNELS: { id: NotificationChannel; label: Record<Locale, string> }[] = [
-  { id: 'EMAIL', label: { fr: 'E-mail', en: 'Email', ar: 'البريد الإلكتروني' } },
-  { id: 'WEB_PUSH', label: { fr: 'Notification push', en: 'Push', ar: 'دفع' } },
-  { id: 'IN_APP', label: { fr: 'Centre de notification', en: 'In-app', ar: 'داخل التطبيق' } },
-  { id: 'SMS', label: { fr: 'SMS', en: 'SMS', ar: 'رسالة نصية' } },
+  { id: 'EMAIL', label: { fr: 'E-mail', en: 'Email', ar: 'البريد الإلكتروني', es: 'Correo Electrónico' } },
+  { id: 'WEB_PUSH', label: { fr: 'Notification push', en: 'Push', ar: 'دفع', es: 'Notificación Push' } },
+  { id: 'IN_APP', label: { fr: 'Centre de notification', en: 'In-app', ar: 'داخل التطبيق', es: 'Centro de Notificaciones' } },
+  { id: 'SMS', label: { fr: 'SMS', en: 'SMS', ar: 'رسالة نصية', es: 'SMS' } },
 ];
 
 const DIGEST_FREQUENCIES = [
-  { value: 'INSTANT', label: { fr: 'En temps reel', en: 'Real-time', ar: 'في الوقت الفعلي' } },
-  { value: 'DAILY_DIGEST', label: { fr: 'Chaque jour', en: 'Daily', ar: 'يومي' } },
-  { value: 'WEEKLY_DIGEST', label: { fr: 'Chaque semaine', en: 'Weekly', ar: 'أسبوعي' } },
+  { value: 'INSTANT', label: { fr: 'En temps reel', en: 'Real-time', ar: 'في الوقت الفعلي', es: 'En Tiempo Real' } },
+  { value: 'DAILY_DIGEST', label: { fr: 'Chaque jour', en: 'Daily', ar: 'يومي', es: 'Diario' } },
+  { value: 'WEEKLY_DIGEST', label: { fr: 'Chaque semaine', en: 'Weekly', ar: 'أسبوعي', es: 'Semanal' } },
 ];
 
 // ---------------------------------------------------------------------------
@@ -104,12 +136,26 @@ interface ProfileTabProps {
   user: UserProfile;
   canEdit: boolean;
   onSave: (patch: Partial<UserProfile>) => void;
+  onEmailChangeRequest: (newEmail: string, currentPassword: string) => Promise<{
+    maskedEmail: string;
+    sandboxOtpCode?: string;
+  }>;
+  onEmailChangeVerify: (code: string) => Promise<void>;
   saving: boolean;
   saveError: string | null;
   t: (key: string) => string;
 }
 
-export const ProfileTab: React.FC<ProfileTabProps> = ({ user, canEdit, onSave, saving, saveError, t }) => {
+export const ProfileTab: React.FC<ProfileTabProps> = ({
+  user,
+  canEdit,
+  onSave,
+  onEmailChangeRequest,
+  onEmailChangeVerify,
+  saving,
+  saveError,
+  t,
+}) => {
   const [form, setForm] = useState({
     firstName: user.firstName,
     lastName: user.lastName,
@@ -122,6 +168,15 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ user, canEdit, onSave, s
     phoneVerified: false,
   });
   const [, setTouched] = useState<Record<string, boolean>>({});
+  const [emailChangeOpen, setEmailChangeOpen] = useState(false);
+  const [emailVerificationPending, setEmailVerificationPending] = useState(false);
+  const [newEmail, setNewEmail] = useState('');
+  const [emailCurrentPassword, setEmailCurrentPassword] = useState('');
+  const [emailCode, setEmailCode] = useState('');
+  const [maskedPendingEmail, setMaskedPendingEmail] = useState('');
+  const [sandboxEmailCode, setSandboxEmailCode] = useState('');
+  const [emailChangeError, setEmailChangeError] = useState<string | null>(null);
+  const [emailChangeLoading, setEmailChangeLoading] = useState(false);
 
   const handleChange = (field: string, value: string) => {
     setForm((f) => ({ ...f, [field]: value }));
@@ -143,10 +198,41 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ user, canEdit, onSave, s
     } as Partial<UserProfile>);
   };
 
+  const handleRequestEmailChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailChangeError(null);
+    setEmailChangeLoading(true);
+    try {
+      const result = await onEmailChangeRequest(newEmail, emailCurrentPassword);
+      setMaskedPendingEmail(result.maskedEmail);
+      setSandboxEmailCode(result.sandboxOtpCode ?? '');
+      setEmailVerificationPending(true);
+      setEmailCurrentPassword('');
+    } catch (error) {
+      setEmailChangeError(error instanceof Error ? error.message : t('profile.email_change_error'));
+    } finally {
+      setEmailChangeLoading(false);
+    }
+  };
+
+  const handleVerifyEmailChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailChangeError(null);
+    setEmailChangeLoading(true);
+    try {
+      await onEmailChangeVerify(emailCode);
+      window.location.reload();
+    } catch (error) {
+      setEmailChangeError(error instanceof Error ? error.message : t('profile.email_change_error'));
+    } finally {
+      setEmailChangeLoading(false);
+    }
+  };
+
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
       <div className="flex items-center gap-4">
-        <Avatar initials={user.avatarInitials} status="online" size="lg" />
+        <Avatar initials={user.avatarInitials} size="lg" />
         <div className="min-w-0 flex-1">
           <p className="text-sm font-bold truncate">{user.firstName} {user.lastName}</p>
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate">{user.email}</p>
@@ -176,6 +262,82 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({ user, canEdit, onSave, s
           </p>
         </FieldRow>
       </div>
+
+      {canEdit && (
+        <section className="space-y-3 rounded-xl border border-slate-200 p-4 dark:border-teal-800" aria-labelledby="email-change-heading">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 id="email-change-heading" className="text-sm font-semibold">{t('profile.email_change_title')}</h2>
+              <p className="text-xs text-slate-500">{t('profile.email_change_description')}</p>
+            </div>
+            {!emailChangeOpen && (
+              <Button type="button" variant="secondary" size="sm" onClick={() => setEmailChangeOpen(true)}>
+                {t('profile.change_email')}
+              </Button>
+            )}
+          </div>
+
+          {emailChangeOpen && !emailVerificationPending && (
+            <form onSubmit={handleRequestEmailChange} className="grid gap-3 sm:grid-cols-2">
+              <Input
+                label={t('profile.new_email')}
+                type="email"
+                autoComplete="email"
+                value={newEmail}
+                onChange={(event) => setNewEmail(event.target.value)}
+                required
+              />
+              <Input
+                label={t('security.current_password')}
+                type="password"
+                autoComplete="current-password"
+                value={emailCurrentPassword}
+                onChange={(event) => setEmailCurrentPassword(event.target.value)}
+                required
+              />
+              <div className="flex justify-end gap-2 sm:col-span-2">
+                <Button type="button" variant="secondary" onClick={() => { setEmailChangeOpen(false); setEmailChangeError(null); }}>
+                  {t('common.cancel')}
+                </Button>
+                <Button type="submit" variant="primary" disabled={emailChangeLoading}>
+                  {emailChangeLoading ? t('common.loading') : t('profile.send_email_code')}
+                </Button>
+              </div>
+            </form>
+          )}
+
+          {emailVerificationPending && (
+            <form onSubmit={handleVerifyEmailChange} className="space-y-3">
+              <p role="status" className="text-sm">
+                {t('profile.email_code_sent')} <strong>{maskedPendingEmail}</strong>
+              </p>
+              {sandboxEmailCode && (
+                <p className="rounded bg-amber-50 p-2 text-xs text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                  {t('profile.email_test_code')}: <code className="font-mono">{sandboxEmailCode}</code>
+                </p>
+              )}
+              <Input
+                label={t('profile.email_verification_code')}
+                value={emailCode}
+                onChange={(event) => setEmailCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                required
+              />
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="secondary" onClick={() => { setEmailVerificationPending(false); setEmailChangeError(null); }}>
+                  {t('common.cancel')}
+                </Button>
+                <Button type="submit" variant="primary" disabled={emailChangeLoading}>
+                  {emailChangeLoading ? t('common.loading') : t('profile.verify_email_change')}
+                </Button>
+              </div>
+            </form>
+          )}
+          {emailChangeError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{emailChangeError}</p>}
+        </section>
+      )}
 
         <FieldRow label={t('profile.timezone')}>
           <Select
@@ -290,61 +452,150 @@ export const NotificationTab: React.FC<NotificationTabProps> = ({ prefs, onSave,
 // ---------------------------------------------------------------------------
 
 interface SecurityTabProps {
-  user: UserProfile;
+  mfaEnabled: boolean;
+  mfaVerified: boolean;
   t: (key: string) => string;
-  onMfaToggle: (enabled: boolean) => void;
-  onPasswordChange: (p: { current: string; new: string }) => void;
-  onSessionRevoke: (sessionId: string, reason: string) => void;
-  sessions: { id: string; deviceName: string; ipAddress: string; expiresAt: string; isRevoked: boolean }[];
+  onMfaSetup: () => Promise<{ otpauthUri: string; secretBase32: string }>;
+  onMfaVerify: (code: string) => Promise<void>;
+  onPasswordChange: (p: { current: string; new: string }) => Promise<boolean>;
+  onSessionRevoke: (sessionId: string) => Promise<void>;
+  sessions: AuthSessionDetail[];
+  saving: boolean;
+  saveError: string | null;
 }
 
-export const SecurityTab: React.FC<SecurityTabProps> = ({ user, t, onMfaToggle, onPasswordChange, onSessionRevoke, sessions }) => {
-  const [mfaEnabled, setMfaEnabled] = useState(user.mfaEnabled);
+export const SecurityTab: React.FC<SecurityTabProps> = ({
+  mfaEnabled,
+  mfaVerified,
+  t,
+  onMfaSetup,
+  onMfaVerify,
+  onPasswordChange,
+  onSessionRevoke,
+  sessions,
+  saving,
+  saveError,
+}) => {
   const [passwordForm, setPasswordForm] = useState({ current: '', new: '' });
+  const [passwordConfirmation, setPasswordConfirmation] = useState('');
+  const [passwordFormError, setPasswordFormError] = useState<string | null>(null);
   const [showMfaSetup, setShowMfaSetup] = useState(false);
+  const [mfaSetup, setMfaSetup] = useState<{ otpauthUri: string; secretBase32: string } | null>(null);
+  const [mfaQrCode, setMfaQrCode] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaError, setMfaError] = useState<string | null>(null);
+  const [mfaLoading, setMfaLoading] = useState(false);
   const [sessionToRevoke, setSessionToRevoke] = useState<string | null>(null);
 
-  const handlePasswordSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    onPasswordChange(passwordForm);
+  const handleMfaSetup = async () => {
+    setMfaError(null);
+    setMfaLoading(true);
+    try {
+      const setup = await onMfaSetup();
+      setMfaSetup(setup);
+      setShowMfaSetup(true);
+      try {
+        setMfaQrCode(await QRCode.toDataURL(setup.otpauthUri, { width: 192, margin: 1 }));
+      } catch {
+        setMfaError(t('security.qr_error'));
+      }
+    } catch (error) {
+      setMfaError(error instanceof Error ? error.message : t('security.setup_error'));
+    } finally {
+      setMfaLoading(false);
+    }
   };
-  const authCode = '000000'; // stub — le vrai code TOTP est servi par l'engine MFA côté back.
+
+  const handleMfaVerify = async () => {
+    setMfaError(null);
+    if (!/^\d{6}$/.test(mfaCode)) {
+      setMfaError(t('security.code_invalid'));
+      return;
+    }
+    setMfaLoading(true);
+    try {
+      await onMfaVerify(mfaCode);
+      setShowMfaSetup(false);
+      setMfaSetup(null);
+      setMfaCode('');
+    } catch (error) {
+      setMfaError(error instanceof Error ? error.message : t('security.verify_error'));
+    } finally {
+      setMfaLoading(false);
+    }
+  };
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordFormError(null);
+    if (passwordForm.new !== passwordConfirmation) {
+      setPasswordFormError(t('security.password_mismatch'));
+      return;
+    }
+    if (await onPasswordChange(passwordForm)) {
+      setPasswordForm({ current: '', new: '' });
+      setPasswordConfirmation('');
+    }
+  };
   return (
     <div className="space-y-5">
       <div className="flex items-center gap-3 p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30">
         <p className="text-xs text-amber-800 dark:text-amber-200">{t('security.strong_password_tip')}</p>
       </div>
 
-      <SectionCard title={t('security.mfa')} subtitle={user.mfaVerified ? t('security.mfa_verified') : t('security.mfa_not_verified')}>
+      <SectionCard title={t('security.mfa')} subtitle={mfaEnabled ? t('security.mfa_verified') : t('security.mfa_not_verified')}>
         {showMfaSetup ? (
           <div className="space-y-3">
-            <p className="text-sm text-slate-700 dark:text-slate-200">{t('security.enter_code')}</p>
-            <Input value={authCode} placeholder="000000" disabled />
+            <p className="text-sm text-slate-700 dark:text-slate-200">{t('security.scan_qr')}</p>
+            {mfaQrCode && <img src={mfaQrCode} alt={t('security.qr_alt')} className="h-48 w-48 rounded border bg-white p-2" />}
+            {mfaSetup && (
+              <p className="text-xs text-slate-500">
+                {t('security.manual_secret')}: <code className="select-all font-mono">{mfaSetup.secretBase32}</code>
+              </p>
+            )}
+            <Input
+              label={t('security.enter_code')}
+              value={mfaCode}
+              onChange={(event) => setMfaCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              required
+            />
+            {mfaError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{mfaError}</p>}
             <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setShowMfaSetup(false)}>{t('common.cancel')}</Button>
-              <Button variant="primary" onClick={() => { onMfaToggle(true); setShowMfaSetup(false); }}>{t('common.confirm')}</Button>
+              <Button type="button" variant="secondary" onClick={() => { setShowMfaSetup(false); setMfaSetup(null); setMfaQrCode(''); setMfaCode(''); }}>{t('common.cancel')}</Button>
+              <Button type="button" variant="primary" onClick={() => void handleMfaVerify()} disabled={mfaLoading}>{mfaLoading ? t('common.loading') : t('security.verify_code')}</Button>
             </div>
           </div>
         ) : mfaEnabled ? (
           <div className="flex items-center justify-between gap-3">
             <span className="text-sm text-slate-700 dark:text-slate-200">{t('security.mfa_enabled')}</span>
-            <Button size="sm" variant="danger" onClick={() => setMfaEnabled(false)}>{t('security.disable')}</Button>
           </div>
         ) : (
-          <Button variant="primary" onClick={() => setShowMfaSetup(true)}>{t('security.enable_mfa')}</Button>
+          <div className="space-y-2">
+            <Button variant="primary" onClick={() => void handleMfaSetup()} disabled={mfaLoading}>
+              {mfaLoading ? t('common.loading') : t('security.enable_mfa')}
+            </Button>
+            {mfaError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{mfaError}</p>}
+          </div>
         )}
-        {user.mfaEnabled && !user.mfaVerified && (
+        {mfaEnabled && !mfaVerified && (
           <p className="text-[11px] text-amber-600 dark:text-amber-400">{t('security.mfa_pending')}</p>
         )}
       </SectionCard>
 
       <SectionCard title={t('security.password')} subtitle={t('security.password_subtitle')}>
         <form onSubmit={handlePasswordSubmit} className="space-y-3">
-          <Input label={t('security.current_password')} type="password" value={passwordForm.current} onChange={(e) => setPasswordForm((p) => ({ ...p, current: e.target.value }))} />
-          <Input label={t('security.new_password')} type="password" value={passwordForm.new} onChange={(e) => setPasswordForm((p) => ({ ...p, new: e.target.value }))} />
+          <Input label={t('security.current_password')} type="password" autoComplete="current-password" value={passwordForm.current} onChange={(e) => setPasswordForm((p) => ({ ...p, current: e.target.value }))} required />
+          <Input label={t('security.new_password')} type="password" autoComplete="new-password" minLength={12} value={passwordForm.new} onChange={(e) => setPasswordForm((p) => ({ ...p, new: e.target.value }))} required />
+          <Input label={t('security.confirm_new_password')} type="password" autoComplete="new-password" minLength={12} value={passwordConfirmation} onChange={(e) => setPasswordConfirmation(e.target.value)} required />
+          {(passwordFormError || saveError) && (
+            <p role="alert" className="text-sm text-red-600 dark:text-red-400">{passwordFormError || saveError}</p>
+          )}
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setPasswordForm({ current: '', new: '' })}>{t('common.cancel')}</Button>
-            <Button type="submit" variant="primary">{t('security.change')}</Button>
+            <Button type="button" variant="secondary" onClick={() => { setPasswordForm({ current: '', new: '' }); setPasswordConfirmation(''); setPasswordFormError(null); }}>{t('common.cancel')}</Button>
+            <Button type="submit" variant="primary" disabled={saving}>{saving ? t('common.loading') : t('security.change')}</Button>
           </div>
         </form>
       </SectionCard>
@@ -356,14 +607,15 @@ export const SecurityTab: React.FC<SecurityTabProps> = ({ user, t, onMfaToggle, 
             <div key={s.id} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-[#0A292C] border border-slate-200 dark:border-teal-800/50">
               <div>
                 <p className="text-sm font-semibold">{s.deviceName || s.ipAddress}</p>
-                <p className="text-[11px] text-slate-500 font-mono">{s.ipAddress} • expire {formatDate(s.expiresAt)}</p>
+                <p className="text-[11px] text-slate-500 font-mono">{s.ipAddress} • {s.isCurrent ? t('security.current_session') : formatDate(s.expiresAt)}</p>
               </div>
               <button
                 type="button"
-                className="text-xs font-semibold text-red-600 dark:text-red-400 hover:underline"
+                className="text-xs font-semibold text-red-600 dark:text-red-400 hover:underline disabled:opacity-50 disabled:no-underline"
+                disabled={s.isCurrent || s.isRevoked}
                 onClick={() => setSessionToRevoke(s.id)}
               >
-                {s.isRevoked ? t('security.revoked') : t('common.revoke')}
+                {s.isCurrent ? t('security.current_session') : s.isRevoked ? t('security.revoked') : t('common.revoke')}
               </button>
             </div>
           ))}
@@ -372,7 +624,7 @@ export const SecurityTab: React.FC<SecurityTabProps> = ({ user, t, onMfaToggle, 
           <ConfirmDialog
             open
             onClose={() => setSessionToRevoke(null)}
-            onConfirm={() => { onSessionRevoke(sessionToRevoke, 'USER_REQUESTED_REVOCATION'); setSessionToRevoke(null); }}
+            onConfirm={() => { void onSessionRevoke(sessionToRevoke); setSessionToRevoke(null); }}
             title={t('security.confirm_revoke')}
             description={t('security.confirm_revoke_desc')}
           />
@@ -387,9 +639,9 @@ export const SecurityTab: React.FC<SecurityTabProps> = ({ user, t, onMfaToggle, 
 // ---------------------------------------------------------------------------
 
 interface ConnectionHistoryTabProps {
-  sessions: { id: string; deviceName: string; ipAddress: string; expiresAt: string; isRevoked: boolean }[];
-  devices: { id: string; fingerprint: string; deviceName: string; os: string; browser: string; isTrusted: boolean }[];
-  loginAttempts: { id: string; emailAttempted: string; ipAddress: string; isSuccess: boolean; failureReason: string; attemptedAt: string }[];
+  sessions: AuthSessionDetail[];
+  devices: SettingsDevice[];
+  loginAttempts: LoginAttemptRecord[];
   t: (key: string) => string;
 }
 
@@ -436,9 +688,9 @@ export const ConnectionHistoryTab: React.FC<ConnectionHistoryTabProps> = ({ sess
             <tbody>
               {devices.map((d) => (
                 <tr key={d.id} className="divide-y divide-slate-200/70 dark:divide-teal-800/40">
-                  <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">{d.deviceName || d.fingerprint}</td>
-                  <td className="px-4 py-2 text-slate-500">{d.os} / {d.browser}</td>
-                  <td className="px-4 py-2"><Badge variant={d.isTrusted ? 'success' : 'neutral'}>{d.isTrusted ? 'Fiable' : 'Parciel'}</Badge></td>
+                  <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">{d.deviceName || d.ipAddress}</td>
+                  <td className="px-4 py-2 text-slate-500">{d.userAgent || '—'}</td>
+                  <td className="px-4 py-2"><Badge variant={d.trusted && !d.revoked ? 'success' : 'neutral'}>{d.revoked ? t('security.revoked') : d.trusted ? t('security.trusted') : t('security.untrusted')}</Badge></td>
                 </tr>
               ))}
             </tbody>
@@ -482,11 +734,13 @@ export const ConnectionHistoryTab: React.FC<ConnectionHistoryTabProps> = ({ sess
 export const SettingsWorkspacePage: React.FC<{ section?: string }> = ({ section }) => {
   const { currentUser, notifyToast, locale, t } = useApp();
   const [activeTab, setActiveTab] = useState<string>(section ?? 'profile');
+  const [mfaEnabled, setMfaEnabled] = useState(currentUser.mfaEnabled);
+  const [mfaVerified, setMfaVerified] = useState(currentUser.mfaVerified);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [securityLoading, setSecurityLoading] = useState(true);
+  const [securityError, setSecurityError] = useState<string | null>(null);
 
-  // Données simulées de "notifications" / "sessions" / "devices" / "login" — correspondant
-  // à la couche back-end (notifiactiveHistory, userSessions, userDevices, loginAttemptService).
   const [notificationPrefs] = useState<NotificationPreferencesRecord>({
     id: currentUser.id,
     userId: currentUser.id,
@@ -499,18 +753,37 @@ export const SettingsWorkspacePage: React.FC<{ section?: string }> = ({ section 
     smsPhoneNumber: '+212',
     updatedAt: new Date().toISOString(),
   });
-  const [sessions, setSessions] = useState<any[]>([
-    { id: 'sess-001', deviceName: 'MacBook Pro (Chrome)', ipAddress: '192.168.1.42', expiresAt: '2026-11-25T09:00:00.000Z', isRevoked: false },
-    { id: 'sess-002', deviceName: 'Mobile - Safari', ipAddress: '10.0.0.9', expiresAt: '2026-11-26T09:00:00.000Z', isRevoked: true },
-  ]);
-  const [devices] = useState<any[]>([
-    { id: 'dev-001', fingerprint: 'sha256-abc123', deviceName: 'MacBook Pro', os: 'macOS 14', browser: 'Chrome 126', isTrusted: true },
-    { id: 'dev-002', fingerprint: 'sha256-def456', deviceName: 'iPhone 15', os: 'iOS 17', browser: 'Safari', isTrusted: false },
-  ]);
-  const [loginAttempts] = useState<any[]>([
-    { id: 'la-001', emailAttempted: 'user@atlas-import.ma', ipAddress: '192.168.1.42', isSuccess: true, failureReason: null, attemptedAt: '2026-11-24T08:12:00.000Z' },
-    { id: 'la-002', emailAttempted: 'user@atlas-import.ma', ipAddress: '10.0.0.9', isSuccess: false, failureReason: 'INVALID_PASSWORD', attemptedAt: '2026-11-23T21:05:00.000Z' },
-  ]);
+  const [sessions, setSessions] = useState<AuthSessionDetail[]>([]);
+  const [devices, setDevices] = useState<SettingsDevice[]>([]);
+  const [loginAttempts, setLoginAttempts] = useState<LoginAttemptRecord[]>([]);
+
+  const refreshSecurityData = useCallback(async () => {
+    setSecurityLoading(true);
+    setSecurityError(null);
+    try {
+      const [loadedSessions, loadedDevices, loadedAttempts] = await Promise.all([
+        requestAuthenticatedData<AuthSessionDetail[]>('/api/v1/auth/sessions'),
+        requestAuthenticatedData<SettingsDevice[]>('/api/v1/auth/devices'),
+        requestAuthenticatedData<LoginAttemptRecord[]>('/api/v1/auth/login-attempts'),
+      ]);
+      setSessions(loadedSessions);
+      setDevices(loadedDevices);
+      setLoginAttempts(loadedAttempts);
+    } catch (error) {
+      setSecurityError(error instanceof Error ? error.message : 'Impossible de charger les données de sécurité.');
+    } finally {
+      setSecurityLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSecurityData();
+  }, [currentUser.id, refreshSecurityData]);
+
+  useEffect(() => {
+    setMfaEnabled(currentUser.mfaEnabled);
+    setMfaVerified(currentUser.mfaVerified);
+  }, [currentUser.id, currentUser.mfaEnabled, currentUser.mfaVerified]);
 
   const handleSaveProfile = (_patch: Partial<UserProfile>) => {
     setSaveError(null);
@@ -528,17 +801,70 @@ export const SettingsWorkspacePage: React.FC<{ section?: string }> = ({ section 
       notifyToast('Préférences de notification enregistrées ✓', 'success');
     }, 600);
   };
-  const handlePasswordSubmit = (_p: { current: string; new: string }) => {
+  const handleMfaSetup = async () =>
+    requestAuthenticatedData<{ otpauthUri: string; secretBase32: string }>('/api/v1/auth/mfa/setup', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+
+  const handleMfaVerify = async (code: string) => {
+    await requestAuthenticatedData('/api/v1/auth/mfa/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    setMfaEnabled(true);
+    setMfaVerified(true);
+    notifyToast(t('security.mfa_enabled'), 'success');
+  };
+
+  const handleEmailChangeRequest = (newEmail: string, currentPassword: string) =>
+    requestAuthenticatedData<{ maskedEmail: string; sandboxOtpCode?: string }>('/api/v1/auth/change-email/request', {
+      method: 'POST',
+      body: JSON.stringify({ newEmail, currentPassword }),
+    });
+
+  const handleEmailChangeVerify = async (code: string) => {
+    const result = await requestAuthenticatedData<{ email: string; changed: boolean }>('/api/v1/auth/change-email/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    if (!result.changed) throw new Error(t('profile.email_change_error'));
+    notifyToast(t('profile.email_change_success'), 'success');
+  };
+
+  const handlePasswordSubmit = async (passwords: { current: string; new: string }): Promise<boolean> => {
     setSaveError(null);
     setSaving(true);
-    setTimeout(() => {
-      setSaving(false);
+    try {
+      await requestAuthenticatedData('/api/v1/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentPassword: passwords.current,
+          newPassword: passwords.new,
+        }),
+      });
       notifyToast('Mot de passe modifié ✓', 'success');
-    }, 600);
+      await refreshSecurityData();
+      return true;
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Impossible de modifier le mot de passe.');
+      return false;
+    } finally {
+      setSaving(false);
+    }
   };
-  const handleSessionRevoke = (_sessionId: string, _reason: string) => {
-    setSessions((s) => s.map((x) => (x.id === _sessionId ? { ...x, isRevoked: true } : x)));
-    notifyToast('Session révoquée ✓', 'info');
+  const handleSessionRevoke = async (sessionId: string) => {
+    try {
+      await requestAuthenticatedData(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+      });
+      notifyToast('Session révoquée ✓', 'info');
+      await refreshSecurityData();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Impossible de révoquer cette session.';
+      setSecurityError(message);
+      notifyToast(message, 'error');
+    }
   };
 
   const activeTabId = activeTab;
@@ -556,7 +882,7 @@ export const SettingsWorkspacePage: React.FC<{ section?: string }> = ({ section 
   return (
     <div className="space-y-5">
       <div className="flex items-center gap-3">
-        <Avatar initials={currentUser.avatarInitials} status="online" size="lg" />
+        <Avatar initials={currentUser.avatarInitials} size="lg" />
         <div>
           <h1 className="text-xl font-bold">{t('settings.title')}</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">{t('settings.subtitle')}</p>
@@ -577,21 +903,46 @@ export const SettingsWorkspacePage: React.FC<{ section?: string }> = ({ section 
         onChange={setActiveTab}
       />
 
+      {securityLoading && activeTabId !== 'profile' && activeTabId !== 'notifications' && (
+        <p role="status" aria-busy="true" className="text-sm text-slate-500">{t('common.loading')}</p>
+      )}
+      {securityError && (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-red-300 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/30 dark:text-red-200">
+          <span>{securityError}</span>
+          <Button type="button" variant="secondary" size="sm" onClick={() => void refreshSecurityData()}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      )}
+
       <div className="space-y-4">
         {activeTabId === 'profile' && (
-          <ProfileTab user={currentUser} canEdit onSave={handleSaveProfile} saving={saving} saveError={saveError} t={t} />
+          <ProfileTab
+            user={currentUser}
+            canEdit
+            onSave={handleSaveProfile}
+            onEmailChangeRequest={handleEmailChangeRequest}
+            onEmailChangeVerify={handleEmailChangeVerify}
+            saving={saving}
+            saveError={saveError}
+            t={t}
+          />
         )}
         {activeTabId === 'notifications' && (
           <NotificationTab prefs={notificationPrefs} onSave={handleSaveNotifications} saving={saving} saveError={saveError} t={t} locale={locale} />
         )}
         {activeTabId === 'security' && (
           <SecurityTab
-            user={currentUser}
+            mfaEnabled={mfaEnabled}
+            mfaVerified={mfaVerified}
             t={t}
-            onMfaToggle={() => {}}
+            onMfaSetup={handleMfaSetup}
+            onMfaVerify={handleMfaVerify}
             onPasswordChange={handlePasswordSubmit}
             onSessionRevoke={handleSessionRevoke}
             sessions={sessions}
+            saving={saving}
+            saveError={saveError}
           />
         )}
         {activeTabId === 'history' && (

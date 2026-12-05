@@ -834,74 +834,104 @@ export class AnalyticsEngine {
    */
   public static computeAdminDashboard(snapshot: DatasetRepositorySnapshot, period: AnalyticsPeriod = '30D'): RoleSpecificAnalytics {
     const { current } = this.resolvePeriodDates(period);
-
-    // Calculs financiers haute précision Decimal.js
-    let totalGMV = new Decimal(0);
-    snapshot.orders.forEach((o) => {
-      totalGMV = totalGMV.plus(o.totalAmount || 0);
+    const orders = snapshot.orders.filter((order) => {
+      const createdDate = order.createdAt?.slice(0, 10);
+      return Boolean(createdDate && createdDate >= current.from && createdDate <= current.to);
     });
+    const volumeByCurrency = new Map<string, Decimal>();
+    for (const order of orders) {
+      const currency = order.currency?.trim().toUpperCase() || 'UNKNOWN';
+      const amount = new Decimal(order.totalAmount || 0);
+      volumeByCurrency.set(currency, (volumeByCurrency.get(currency) ?? new Decimal(0)).plus(amount));
+    }
 
-    const activeUsers = snapshot.usersDirectory.length;
-    const totalOrders = snapshot.orders.length;
-    const avgOrderValue = totalOrders > 0 ? totalGMV.dividedBy(totalOrders).toFixed(2) : '0.00';
+    const currencies = Array.from(volumeByCurrency.keys()).sort();
+    const singleCurrencyTotal = currencies.length === 1 ? volumeByCurrency.get(currencies[0])! : null;
+    const volumeValue =
+      currencies.length === 0
+        ? 'Aucune donnée'
+        : currencies.length === 1
+          ? `${singleCurrencyTotal!.toFixed(2)} ${currencies[0]}`
+          : `${currencies.length} devises`;
+    const volumeDescription =
+      currencies.length > 1
+        ? `Volumes non additionnés : ${currencies.map((currency) => `${currency} ${volumeByCurrency.get(currency)!.toFixed(2)}`).join(', ')}`
+        : `Montant des commandes créées du ${current.from} au ${current.to}.`;
+    const totalOrders = orders.length;
+    const avgOrderValue =
+      singleCurrencyTotal && totalOrders > 0 ? singleCurrencyTotal.dividedBy(totalOrders).toFixed(2) : null;
 
     const kpis: AnalyticsMetricCard[] = [
       {
         id: 'kpi-gmv',
-        title: 'Volume d’Affaires Global (GMV)',
-        value: `${totalGMV.toFixed(2)} EUR`,
-        numericValue: totalGMV.toNumber(),
-        growthPct: 14.8,
-        trend: 'UP',
-        description: 'Chiffre d’affaires total négocié sur la plateforme',
+        title: 'Volume des commandes',
+        value: volumeValue,
+        numericValue: singleCurrencyTotal?.toNumber() ?? 0,
+        trend: 'STABLE',
+        description: volumeDescription,
       },
       {
         id: 'kpi-orders',
-        title: 'Commandes Exécutées',
+        title: 'Commandes créées sur la période',
         value: `${totalOrders}`,
         numericValue: totalOrders,
-        growthPct: 8.5,
-        trend: 'UP',
-        description: 'Commandes en cycle logistique et de paiement',
+        trend: 'STABLE',
+        description: `Du ${current.from} au ${current.to}.`,
       },
       {
         id: 'kpi-aov',
-        title: 'Panier Moyen B2B',
-        value: `${avgOrderValue} EUR`,
-        numericValue: Number(avgOrderValue),
-        growthPct: 5.2,
-        trend: 'UP',
-        description: 'Montant moyen par transaction commerciale',
+        title: 'Panier moyen',
+        value: avgOrderValue === null ? 'Non calculable' : `${avgOrderValue} ${currencies[0]}`,
+        numericValue: avgOrderValue === null ? 0 : Number(avgOrderValue),
+        trend: 'STABLE',
+        description:
+          avgOrderValue === null
+            ? 'Aucune commande ou plusieurs devises sont présentes sur la période.'
+            : 'Moyenne calculée uniquement lorsque les commandes partagent la même devise.',
       },
       {
         id: 'kpi-users',
-        title: 'Acteurs B2B Qualifiés',
-        value: `${activeUsers}`,
-        numericValue: activeUsers,
-        growthPct: 12.0,
-        trend: 'UP',
-        description: 'Entreprises inscrites avec KYC validé',
+        title: 'Comptes répertoriés',
+        value: `${snapshot.usersDirectory.length}`,
+        numericValue: snapshot.usersDirectory.length,
+        trend: 'STABLE',
+        description: 'Comptes présents dans le répertoire accessible à cette vue.',
       },
     ];
 
-    const timeSeries: AnalyticsTimeSeriesPoint[] = [
-      { date: '2026-11-01', label: 'Semaine 1', primaryValue: 125000, secondaryValue: 18 },
-      { date: '2026-11-08', label: 'Semaine 2', primaryValue: 148000, secondaryValue: 24 },
-      { date: '2026-11-15', label: 'Semaine 3', primaryValue: 182000, secondaryValue: 31 },
-    ];
+    const orderCountsByBucket = new Map<string, number>();
+    for (const order of orders) {
+      const createdDate = order.createdAt.slice(0, 10);
+      let bucket = createdDate;
+      if (period === '1Y') {
+        bucket = `${createdDate.slice(0, 7)}-01`;
+      } else if (period === '90D') {
+        const date = new Date(`${createdDate}T00:00:00Z`);
+        date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
+        bucket = date.toISOString().slice(0, 10);
+      }
+      orderCountsByBucket.set(bucket, (orderCountsByBucket.get(bucket) ?? 0) + 1);
+    }
+    const timeSeries: AnalyticsTimeSeriesPoint[] = Array.from(orderCountsByBucket, ([date, count]) => ({
+      date,
+      label: period === '1Y' ? date.slice(0, 7) : date,
+      primaryValue: count,
+    })).sort((left, right) => left.date.localeCompare(right.date));
 
-    const breakdowns = [
-      {
-        title: 'Répartition des Rôles Utilisateurs',
-        items: [
-          { category: 'CLIENT', label: 'Acheteurs & Distributeurs', count: 45, percentage: 45 },
-          { category: 'FOURNISSEUR', label: 'Industriels & Producteurs', count: 30, percentage: 30 },
-          { category: 'TRANSPORTEUR', label: 'Transporteurs & Flottes', count: 15, percentage: 15 },
-          { category: 'COMPTABLE', label: 'Comptables & DAF', count: 5, percentage: 5 },
-          { category: 'SUPPORT', label: 'Équipe Support', count: 5, percentage: 5 },
-        ],
-      },
-    ];
+    const roleCounts = new Map<string, number>();
+    for (const user of snapshot.usersDirectory) {
+      roleCounts.set(user.role, (roleCounts.get(user.role) ?? 0) + 1);
+    }
+    const userCount = snapshot.usersDirectory.length;
+    const breakdowns = [{
+      title: 'Répartition des rôles',
+      items: Array.from(roleCounts, ([role, count]) => ({
+        category: role,
+        label: role,
+        count,
+        percentage: userCount > 0 ? Number(((count / userCount) * 100).toFixed(1)) : 0,
+      })).sort((left, right) => left.category.localeCompare(right.category)),
+    }];
 
     return {
       role: 'ADMIN',
@@ -952,7 +982,7 @@ export class AnalyticsEngine {
         value: `${inTransitShipments}`,
         numericValue: inTransitShipments,
         trend: 'UP',
-        description: 'Expéditions suivies par capteurs IoT en temps réel',
+        description: 'Expéditions suivies par statuts et événements enregistrés',
       },
       {
         id: 'kpi-delivered',

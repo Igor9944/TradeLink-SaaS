@@ -2,7 +2,7 @@
 // TRADELINK V6.0 — SUITE DE TESTS DE SÉCURITÉ, AUTHENTIFICATION & AUTORISATIONS (PROMPT 5)
 // Vérifie de bout en bout :
 // 1. Inscription Visiteur (Argon2id) & Interdiction d'inscription publique ADMIN
-// 2. Vérification OTP (6 chiffres, quota 5 tentatives) & Promotion Visiteur -> Client
+// 2. Vérification OTP (6 chiffres, quota 5 tentatives) sans promotion avant KYC
 // 3. Protection Brute-Force (verrouillage du compte après 5 échecs Argon2id)
 // 4. MFA TOTP obligatoire pour l'Administrateur (RFC 6238 + QR Code URI + blocage sans MFA)
 // 5. Sessions uniques par utilisateur & Révocation immédiate de la session précédente
@@ -22,6 +22,7 @@ import {
   verifyJwtAccessToken,
   verifyPasswordArgon2id,
 } from '../../services/securityCrypto';
+import { registerSingleActiveSession } from '../middlewares/errorAndSecurity.middleware';
 import { loginWithMfa } from './helpers/authTestHelper';
 
 export interface SecurityTestAssertionResult {
@@ -159,6 +160,8 @@ export function runSecurityAndAuthTests(): {
         taxId: 'MA-ICE-009182736',
         country: 'Maroc',
         requestedRole: 'CLIENT',
+        termsAccepted: true,
+        privacyAccepted: true,
       },
       correlationId: 'sec-corr-01b',
       ipAddress: '196.200.141.10',
@@ -190,7 +193,7 @@ export function runSecurityAndAuthTests(): {
       assertionSummary: `Hash=${hash.slice(0, 31)}... ; Admin public rejeté (${adminAttempt.statusCode} ${adminAttempt.body.error?.code}) ; Visiteur créé avec rôle initial=${regData.role}`,
     });
 
-    // TEST 2 : Vérification OTP (tentative erronée puis code valide -> promotion VISITEUR vers CLIENT)
+    // TEST 2 : Vérification OTP (l’email est vérifié, le rôle métier reste bloqué avant le KYC)
     const badOtp = app.handleRequest({
       method: 'POST',
       path: '/api/v1/auth/verify-otp',
@@ -231,24 +234,37 @@ export function runSecurityAndAuthTests(): {
       badOtp.body.error?.code === 'OTP_INVALID_CODE' &&
       goodOtp.statusCode === 200 &&
       otpData.emailVerified === true &&
-      otpData.role === 'CLIENT' &&
+      otpData.role === 'VISITEUR' &&
       otpData.kycStatus === 'SUBMITTED';
 
     results.push({
       testId: 'SEC-02',
-      title: 'Vérification OTP à 6 chiffres & Promotion du Visiteur en Client après approbation',
+      title: 'Vérification OTP à 6 chiffres sans promotion avant validation KYC',
       passed: passedOtp,
       statusCode: goodOtp.statusCode,
       assertionSummary: `Mauvais OTP rejeté (${badOtp.statusCode}) ; Bon OTP validé -> emailVerified=${otpData.emailVerified}, nouveau rôle=${otpData.role}`,
     });
   }
 
-  // TEST 3 : Protection contre les tentatives répétées (Brute-Force Lockout après 5 échecs)
+  // TEST 3 : Gel du compte après trois erreurs de mot de passe consécutives
   {
-    let fifthFailureStatus = 0;
-    let fifthFailureCode = '';
+    const trustedLogin = app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      headers: {},
+      query: {},
+      params: {},
+      body: {
+        email: 'h.weber@eurotech-supply.de',
+        password: 'SupplierEuro!2026',
+      },
+      correlationId: 'sec-corr-03-trusted-login',
+      ipAddress: '198.51.100.77',
+    });
+    let thirdFailureStatus = 0;
+    let thirdFailureCode = '';
 
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= 3; i++) {
       const attempt = app.handleRequest({
         method: 'POST',
         path: '/api/v1/auth/login',
@@ -262,13 +278,13 @@ export function runSecurityAndAuthTests(): {
         correlationId: `sec-corr-03-${i}`,
         ipAddress: '198.51.100.77',
       });
-      if (i === 5) {
-        fifthFailureStatus = attempt.statusCode;
-        fifthFailureCode = attempt.body.error?.code ?? '';
+      if (i === 3) {
+        thirdFailureStatus = attempt.statusCode;
+        thirdFailureCode = attempt.body.error?.code ?? '';
       }
     }
 
-    // Même avec le BON mot de passe immédiatement après le 5e échec, le compte reste verrouillé
+    // Même avec le BON mot de passe immédiatement après le gel, le compte reste verrouillé
     const lockedEvenWithCorrectPass = app.handleRequest({
       method: 'POST',
       path: '/api/v1/auth/login',
@@ -284,16 +300,17 @@ export function runSecurityAndAuthTests(): {
     });
 
     const passed =
-      fifthFailureStatus === 429 &&
-      fifthFailureCode === 'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE' &&
-      lockedEvenWithCorrectPass.statusCode === 429;
+      trustedLogin.statusCode === 200 &&
+      thirdFailureStatus === 403 &&
+      thirdFailureCode === 'AUTH_ACCOUNT_FROZEN' &&
+      lockedEvenWithCorrectPass.statusCode === 403;
 
     results.push({
       testId: 'SEC-03',
-      title: 'Protection Brute-Force : Verrouillage automatique de 15 min après 5 tentatives infructueuses',
+      title: 'Protection Brute-Force : gel après trois erreurs de mot de passe',
       passed,
-      statusCode: fifthFailureStatus,
-      assertionSummary: `5e échec -> ${fifthFailureStatus} (${fifthFailureCode}) ; Connexion suivante bloquée (${lockedEvenWithCorrectPass.statusCode})`,
+      statusCode: thirdFailureStatus,
+      assertionSummary: `3e échec -> ${thirdFailureStatus} (${thirdFailureCode}) ; Connexion suivante bloquée (${lockedEvenWithCorrectPass.statusCode})`,
     });
   }
 
@@ -613,6 +630,8 @@ export function runSecurityAndAuthTests(): {
         password: 'ClientB!Strong2026',
         companyName: 'Concurrent SARL',
         requestedRole: 'CLIENT',
+        termsAccepted: true,
+        privacyAccepted: true,
       },
       correlationId: 'sec-corr-07-reg-cb',
       ipAddress: '41.214.0.99',
@@ -637,6 +656,13 @@ export function runSecurityAndAuthTests(): {
       correlationId: 'sec-corr-07-cb',
       ipAddress: '41.214.0.99',
     });
+    const clientBSessionId = 'sess-sec-07-client-b-approved';
+    registerSingleActiveSession(clientBAuth.user.id, clientBSessionId, true);
+    const approvedClientB = {
+      ...clientBAuth.user,
+      role: 'CLIENT' as const,
+      sessionId: clientBSessionId,
+    };
 
     // 7a. Client B tente de lire la commande ord-101 appartenant à Client A -> 403 RESOURCE_OWNERSHIP_VIOLATION
     const idorOrderAttempt = app.handleRequest({
@@ -648,7 +674,7 @@ export function runSecurityAndAuthTests(): {
       body: {},
       correlationId: 'sec-corr-07-idor-order',
       ipAddress: '41.214.0.99',
-      user: clientBAuth.user,
+      user: approvedClientB,
     });
 
     // 7b. Client B tente de révoquer l'appareil de Client A -> 403 RESOURCE_OWNERSHIP_VIOLATION
@@ -661,7 +687,7 @@ export function runSecurityAndAuthTests(): {
       body: {},
       correlationId: 'sec-corr-07-idor-device',
       ipAddress: '41.214.0.99',
-      user: clientBAuth.user,
+      user: approvedClientB,
     });
 
     // 7c. Fournisseur B tente de supprimer le produit prd-001 appartenant à Fournisseur A (usr-supp-01) -> 403 RESOURCE_OWNERSHIP_VIOLATION
@@ -676,6 +702,8 @@ export function runSecurityAndAuthTests(): {
         password: 'SupplierB!Strong2026',
         companyName: 'Other Supplier GmbH',
         requestedRole: 'FOURNISSEUR',
+        termsAccepted: true,
+        privacyAccepted: true,
       },
       correlationId: 'sec-corr-07-reg-sb',
       ipAddress: '192.0.2.99',
@@ -700,6 +728,13 @@ export function runSecurityAndAuthTests(): {
       correlationId: 'sec-corr-07-sb',
       ipAddress: '192.0.2.99',
     });
+    const supplierBSessionId = 'sess-sec-07-supplier-b-approved';
+    registerSingleActiveSession(suppBAuth.user.id, supplierBSessionId, true);
+    const approvedSupplierB = {
+      ...suppBAuth.user,
+      role: 'FOURNISSEUR' as const,
+      sessionId: supplierBSessionId,
+    };
 
     const idorProductDeleteAttempt = app.handleRequest({
       method: 'DELETE',
@@ -710,11 +745,11 @@ export function runSecurityAndAuthTests(): {
       body: {},
       correlationId: 'sec-corr-07-idor-prod',
       ipAddress: '192.0.2.99',
-      user: suppBAuth.user,
+      user: approvedSupplierB,
     });
 
     // 7d. Un compte encore à l'état VISITEUR (non validé par OTP) tente de passer une commande B2B -> 403 VISITOR_ACCOUNT_PENDING_APPROVAL
-    app.handleRequest({
+    const pendingRegistration = app.handleRequest({
       method: 'POST',
       path: '/api/v1/auth/register',
       headers: {},
@@ -725,8 +760,24 @@ export function runSecurityAndAuthTests(): {
         password: 'Visitor!Strong2026',
         companyName: 'Pending Visitor',
         requestedRole: 'CLIENT',
+        termsAccepted: true,
+        privacyAccepted: true,
       },
       correlationId: 'sec-corr-07-reg-vis',
+      ipAddress: '41.214.0.55',
+    });
+    const pendingRegistrationData = pendingRegistration.body.data as { sandboxOtpCode?: string };
+    app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/verify-otp',
+      headers: {},
+      query: {},
+      params: {},
+      body: {
+        email: 'pending@visitor.ma',
+        code: pendingRegistrationData.sandboxOtpCode ?? '',
+      },
+      correlationId: 'sec-corr-07-verify-vis',
       ipAddress: '41.214.0.55',
     });
     const loginVisitor = app.handleRequest({

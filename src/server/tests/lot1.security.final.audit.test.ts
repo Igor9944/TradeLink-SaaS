@@ -410,6 +410,7 @@ async function runLot1FinalSecurityAudit() {
     const prodCheck = validateProductionSecurityEnv({
       NODE_ENV: 'production',
       JWT_SECRET: strongHex,
+      AUTH_STATE_ENCRYPTION_KEY: strongHex,
       DATABASE_URL: `postgresql://tradelink_prod:${strongHex}@db.internal:5432/tradelink`,
       REDIS_URL: `redis://:${strongHex}@redis.internal:6379/0`,
       S3_SECRET_KEY: strongHex,
@@ -430,6 +431,7 @@ async function runLot1FinalSecurityAudit() {
         validateProductionSecurityEnv({
           NODE_ENV: 'production',
           JWT_SECRET: strongHex,
+          AUTH_STATE_ENCRYPTION_KEY: strongHex,
           DATABASE_URL: `postgresql://tradelink_prod:${strongHex}@db.internal:5432/tradelink`,
           REDIS_URL: `redis://:${strongHex}@redis.internal:6379/0`,
           S3_SECRET_KEY: strongHex,
@@ -451,6 +453,7 @@ async function runLot1FinalSecurityAudit() {
         validateProductionSecurityEnv({
           NODE_ENV: 'production',
           JWT_SECRET: strongHex,
+          AUTH_STATE_ENCRYPTION_KEY: strongHex,
           DATABASE_URL: `postgresql://tradelink_prod:${strongHex}@db.internal:5432/tradelink`,
           REDIS_URL: `redis://:${strongHex}@redis.internal:6379/0`,
           S3_SECRET_KEY: strongHex,

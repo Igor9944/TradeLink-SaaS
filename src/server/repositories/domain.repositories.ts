@@ -68,7 +68,7 @@ import {
   SupportTicketCategory,
   UserRoleCode,
 } from '../../types';
-import { defaultCatalogEngine } from '../../services/catalogEngine';
+import { CentralCatalogEngine, defaultCatalogEngine, INITIAL_CATALOG_CATEGORIES } from '../../services/catalogEngine';
 import { defaultStockEngine } from '../../services/stockEngine';
 import { BillingDocumentEngine } from '../../services/billingDocumentEngine';
 import { PaginationAndFilterParams } from '../validators/schema.validator';
@@ -87,6 +87,8 @@ import { KYC_JURISDICTION_REGISTRY } from '../../services/kycEngine';
 import { INITIAL_SUPPORT_TICKETS, KNOWLEDGE_BASE_ARTICLES } from '../../services/supportEngine';
 import { TradeLinkPostgresManager } from '../database/prisma.client';
 import { TradeLinkRedisManager } from '../database/redis.client';
+import { sanitizeAuditLogForStorage } from '../../services/auditLogEngine';
+import type { CompanyB2BRecord } from '../../services/companyAndAccountEngine';
 
 export interface SoftDeletableEntity {
   id: string;
@@ -150,6 +152,9 @@ export const DEFAULT_ORGANIZATIONS: OrganizationRecord[] = [
 
 export interface DatabaseStateSnapshot {
   organizations?: OrganizationRecord[];
+  companyProfiles?: CompanyB2BRecord[];
+  catalogCategories?: ProductCategoryRecord[];
+  catalogFavorites?: { userId: string; productId: string; createdAt: string }[];
   products: (ProductItem & { deletedAt?: string | null; organizationId?: string })[];
   orders: (OrderRecord & { deletedAt?: string | null; organizationId?: string; supplierOrganizationId?: string })[];
   kycDossiers: (KYCDossier & { organizationId?: string })[];
@@ -191,6 +196,15 @@ export interface DatabaseStateSnapshot {
   knowledgeArticles?: KnowledgeArticleRecord[];
 }
 
+export interface AuthRepositoryPersistenceState {
+  loginAttempts: LoginAttemptRecord[];
+  refreshTokens: RefreshTokenRecord[];
+  mfaConfigurations: MFAConfigurationRecord[];
+  sessions: AuthSessionDetail[];
+  auditLogs: (AuditLogRecord & { organizationId?: string })[];
+  organizations: OrganizationRecord[];
+}
+
 export interface RepositoryPersistenceOptions {
   persistenceFilePath?: string;
   autoLoadFromDisk?: boolean;
@@ -228,10 +242,19 @@ export class TradeLinkRepositoryStore {
 
     this.state = structuredClone({
       ...sourceState,
+      catalogCategories:
+        sourceState.catalogCategories && sourceState.catalogCategories.length > 0
+          ? sourceState.catalogCategories
+          : INITIAL_CATALOG_CATEGORIES.flatMap((category) => [
+              { ...category, subcategories: undefined },
+              ...(category.subcategories || []).map((subcategory) => ({ ...subcategory, subcategories: undefined })),
+            ]),
+      catalogFavorites: sourceState.catalogFavorites ?? [],
       organizations:
         sourceState.organizations && sourceState.organizations.length > 0
           ? sourceState.organizations
           : structuredClone(DEFAULT_ORGANIZATIONS),
+      companyProfiles: sourceState.companyProfiles ?? [],
       quotes: sourceState.quotes ?? [],
       invoices: sourceState.invoices ?? [],
       payments: sourceState.payments ?? [],
@@ -387,6 +410,7 @@ export class TradeLinkRepositoryStore {
   public executeTransaction<R>(work: (tx: Required<DatabaseStateSnapshot>) => R): R {
     TradeLinkPostgresManager.assertDatabaseAvailable();
     const snapshotBefore = structuredClone(this.state);
+    const existingAuditIds = new Set(snapshotBefore.auditLogs.map((entry) => entry.id));
     let lockAcquired = false;
 
     if (TradeLinkRedisManager.isRedisAvailable()) {
@@ -396,6 +420,11 @@ export class TradeLinkRepositoryStore {
 
     try {
       const result = work(this.state);
+      for (const entry of this.state.auditLogs) {
+        if (!existingAuditIds.has(entry.id)) {
+          Object.assign(entry, sanitizeAuditLogForStorage(entry));
+        }
+      }
       if (this.persistenceFilePath) {
         TradeLinkPostgresManager.savePersistentStateToDisk(this.state, this.persistenceFilePath);
       }
@@ -429,6 +458,14 @@ export class TradeLinkRepositoryStore {
     const loaded = await TradeLinkPostgresManager.loadDomainSnapshotFromPostgres();
     if (loaded) {
       this.state = structuredClone(loaded);
+      this.state.companyProfiles = this.state.companyProfiles ?? [];
+      this.state.catalogFavorites = this.state.catalogFavorites ?? [];
+      this.state.catalogCategories = this.state.catalogCategories?.length
+        ? this.state.catalogCategories
+        : INITIAL_CATALOG_CATEGORIES.flatMap((category) => [
+            { ...category, subcategories: undefined },
+            ...(category.subcategories || []).map((subcategory) => ({ ...subcategory, subcategories: undefined })),
+          ]);
       defaultCatalogEngine.syncProducts(this.state.products.filter((p) => !p.deletedAt));
       return true;
     }
@@ -436,6 +473,14 @@ export class TradeLinkRepositoryStore {
       const diskLoaded = TradeLinkPostgresManager.loadPersistentStateFromDisk(this.persistenceFilePath);
       if (diskLoaded) {
         this.state = structuredClone(diskLoaded);
+        this.state.companyProfiles = this.state.companyProfiles ?? [];
+        this.state.catalogFavorites = this.state.catalogFavorites ?? [];
+        this.state.catalogCategories = this.state.catalogCategories?.length
+          ? this.state.catalogCategories
+          : INITIAL_CATALOG_CATEGORIES.flatMap((category) => [
+              { ...category, subcategories: undefined },
+              ...(category.subcategories || []).map((subcategory) => ({ ...subcategory, subcategories: undefined })),
+            ]);
         defaultCatalogEngine.syncProducts(this.state.products.filter((p) => !p.deletedAt));
         return true;
       }
@@ -637,6 +682,48 @@ export class TradeLinkRepositoryStore {
     );
   }
 
+  public exportAuthPersistenceState(): AuthRepositoryPersistenceState {
+    return structuredClone({
+      loginAttempts: this.loginAttemptsList,
+      refreshTokens: Array.from(this.refreshTokensStore.values()),
+      mfaConfigurations: Array.from(this.mfaConfigurationsStore.values()),
+      sessions: Array.from(this.authSessionsStore.values()),
+      auditLogs: this.state.auditLogs.filter((log) => log.action.startsWith('AUTH_')),
+      organizations: this.state.organizations,
+    });
+  }
+
+  public restoreAuthPersistenceState(snapshot: AuthRepositoryPersistenceState): void {
+    this.loginAttemptsList = structuredClone(snapshot.loginAttempts).slice(0, 500);
+    this.refreshTokensStore.clear();
+    for (const token of snapshot.refreshTokens) {
+      this.refreshTokensStore.set(token.tokenHash, structuredClone(token));
+    }
+    this.mfaConfigurationsStore.clear();
+    for (const configuration of snapshot.mfaConfigurations) {
+      this.mfaConfigurationsStore.set(configuration.userId, structuredClone(configuration));
+    }
+    this.authSessionsStore.clear();
+    for (const session of snapshot.sessions) {
+      this.authSessionsStore.set(session.id, structuredClone(session));
+    }
+    const auditLogsById = new Map(this.state.auditLogs.map((log) => [log.id, log]));
+    for (const log of snapshot.auditLogs) {
+      auditLogsById.set(log.id, structuredClone(log));
+    }
+    this.state.auditLogs = Array.from(auditLogsById.values());
+
+    const organizationsById = new Map(
+      this.state.organizations.map((organization) => [organization.id, organization])
+    );
+    for (const organization of snapshot.organizations) {
+      if (!organizationsById.has(organization.id)) {
+        organizationsById.set(organization.id, structuredClone(organization));
+      }
+    }
+    this.state.organizations = Array.from(organizationsById.values());
+  }
+
   public saveRefreshToken(record: RefreshTokenRecord): RefreshTokenRecord {
     this.refreshTokensStore.set(record.tokenHash, structuredClone(record));
     return structuredClone(record);
@@ -764,8 +851,9 @@ export class TradeLinkRepositoryStore {
   }
 
   public addAuditLog(entry: AuditLogRecord): AuditLogRecord {
-    this.state.auditLogs.unshift(structuredClone(entry));
-    return structuredClone(entry);
+    const safeEntry = sanitizeAuditLogForStorage(entry);
+    this.state.auditLogs.unshift(structuredClone(safeEntry));
+    return structuredClone(safeEntry);
   }
 
   public listAuditLogs(): AuditLogRecord[] {
@@ -881,6 +969,16 @@ export class TradeLinkRepositoryStore {
 
   public getSnapshot(): Readonly<Required<DatabaseStateSnapshot>> {
     return this.state;
+  }
+
+  public getCompanyProfiles(): CompanyB2BRecord[] {
+    return this.state.companyProfiles.map((company) => structuredClone(company));
+  }
+
+  public saveCompanyProfiles(companies: CompanyB2BRecord[]): void {
+    this.executeTransaction((tx) => {
+      tx.companyProfiles = structuredClone(companies);
+    });
   }
 
   // ============================================================================
@@ -1012,17 +1110,10 @@ export class TradeLinkRepositoryStore {
     return conv ? structuredClone(conv) : null;
   }
 
-  public listConversationsForUser(userId: string, userRole?: string): ConversationRecord[] {
-    let list = Array.from(this.conversationsStore.values());
-    if (userRole === 'ADMIN') {
-      // Admin audit visibility across platform threads
-    } else if (userRole === 'SUPPORT') {
-      list = list.filter(
-        (c) => c.participantIds.includes(userId) || c.relatedEntityType === 'TICKET'
-      );
-    } else {
-      list = list.filter((c) => c.participantIds.includes(userId));
-    }
+  public listConversationsForUser(userId: string): ConversationRecord[] {
+    const list = Array.from(this.conversationsStore.values()).filter((c) =>
+      c.participantIds.includes(userId)
+    );
     return list
       .sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime())
       .map((c) => structuredClone(c));
@@ -1060,34 +1151,92 @@ export class TradeLinkRepositoryStore {
   // ============================================================================
 
   public listCatalogCategories(includeInactive = false): ProductCategoryRecord[] {
-    return defaultCatalogEngine.listCategories(includeInactive);
+    return new CentralCatalogEngine(this.state.catalogCategories, []).listCategories(includeInactive);
   }
 
   public getCatalogCategoryById(id: string): ProductCategoryRecord | null {
-    return defaultCatalogEngine.getCategoryById(id);
+    const category = this.state.catalogCategories.find((entry) => entry.id === id);
+    return category ? structuredClone(category) : null;
   }
 
-  public createCatalogCategory(params: Parameters<typeof defaultCatalogEngine.createCategory>[0]): ProductCategoryRecord {
-    return defaultCatalogEngine.createCategory(params);
+  public createCatalogCategory(params: Parameters<typeof CentralCatalogEngine.prototype.createCategory>[0]): ProductCategoryRecord {
+    const engine = new CentralCatalogEngine(this.state.catalogCategories, this.state.products.filter((product) => !product.deletedAt));
+    const category = engine.createCategory(params);
+    this.executeTransaction((tx) => {
+      tx.catalogCategories.push(category);
+    });
+    return category;
   }
 
   public updateCatalogCategory(
     id: string,
     updates: Partial<ProductCategoryRecord>
   ): ProductCategoryRecord {
-    return defaultCatalogEngine.updateCategory(id, updates);
+    const engine = new CentralCatalogEngine(this.state.catalogCategories, this.state.products.filter((product) => !product.deletedAt));
+    const category = engine.updateCategory(id, updates);
+    this.executeTransaction((tx) => {
+      tx.catalogCategories = tx.catalogCategories.map((entry) => entry.id === id ? category : entry);
+    });
+    return category;
   }
 
   public deleteCatalogCategory(id: string): { success: boolean; message: string } {
-    return defaultCatalogEngine.deleteCategory(id);
+    const category = this.archiveCatalogCategory(id);
+    return { success: true, message: `Catégorie ${category.code} désactivée.` };
+  }
+
+  public archiveCatalogCategory(id: string): ProductCategoryRecord {
+    const engine = new CentralCatalogEngine(this.state.catalogCategories, this.state.products.filter((product) => !product.deletedAt));
+    const category = engine.archiveCategory(id);
+    this.executeTransaction((tx) => {
+      tx.catalogCategories = tx.catalogCategories.map((entry) => entry.id === id ? category : entry);
+    });
+    return category;
+  }
+
+  public restoreCatalogCategory(id: string): ProductCategoryRecord {
+    const engine = new CentralCatalogEngine(this.state.catalogCategories, this.state.products.filter((product) => !product.deletedAt));
+    const category = engine.restoreCategory(id);
+    this.executeTransaction((tx) => {
+      tx.catalogCategories = tx.catalogCategories.map((entry) => entry.id === id ? category : entry);
+    });
+    return category;
   }
 
   public toggleCatalogFavorite(userId: string, productId: string) {
-    return defaultCatalogEngine.toggleFavorite(userId, productId);
+    const existing = this.state.catalogFavorites.find(
+      (favorite) => favorite.userId === userId && favorite.productId === productId
+    );
+    this.executeTransaction((tx) => {
+      if (existing) {
+        tx.catalogFavorites = tx.catalogFavorites.filter(
+          (favorite) => favorite.userId !== userId || favorite.productId !== productId
+        );
+      } else {
+        tx.catalogFavorites.push({ userId, productId, createdAt: new Date().toISOString() });
+      }
+    });
+    const favoritesCount = this.state.catalogFavorites.filter((favorite) => favorite.userId === userId).length;
+    return { isFavorite: !existing, totalFavorites: favoritesCount };
   }
 
   public listCatalogFavorites(userId: string): ProductItem[] {
-    return defaultCatalogEngine.listFavorites(userId);
+    const favoriteIds = new Set(
+      this.state.catalogFavorites
+        .filter((favorite) => favorite.userId === userId)
+        .map((favorite) => favorite.productId)
+    );
+    return this.state.products
+      .filter((product) => {
+        const status = product.status || (product.isPublished ? 'PUBLISHED' : 'DRAFT');
+        return favoriteIds.has(product.id) &&
+          !product.deletedAt &&
+          status === 'PUBLISHED' &&
+          product.isPublished &&
+          product.visibility !== 'PRIVATE' &&
+          (!product.expiresAt || Date.parse(product.expiresAt) > Date.now());
+      })
+      .map((product) => structuredClone(product));
   }
 
   // ============================================================================

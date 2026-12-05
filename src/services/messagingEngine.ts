@@ -10,6 +10,7 @@ import type {
   SupportedLocale,
   UserRoleCode,
   TypingIndicatorEvent,
+  NotificationRecord,
 } from '../types';
 import { CentralTranslationService } from './translationEngine';
 import { defaultNotificationDispatcher } from './notificationEngine';
@@ -34,6 +35,10 @@ export interface AttachmentUploadRequest {
   deferAntivirusScan?: boolean;
   simulateScannerUnavailable?: boolean;
 }
+
+export type MessageAttachmentWithSignedUrl = MessageAttachment & {
+  signedUrl?: string;
+};
 
 export interface AntivirusScanResult {
   status: 'CLEAN' | 'QUARANTINED' | 'INFECTED' | 'SCAN_ERROR';
@@ -87,6 +92,10 @@ const MALICIOUS_PAYLOAD_PATTERNS = [
  * Envoie les flux binaires en chunks préfixés sur 4 octets Big-Endian et parse la réponse clamd.
  */
 export class ClamAvDaemonClient {
+  public static isConfigured(): boolean {
+    return Boolean(typeof process !== 'undefined' && process.env?.CLAMAV_HOST?.trim());
+  }
+
   public static getDefaultConfig(): ClamAvDaemonConfig {
     const host = (typeof process !== 'undefined' && process.env?.CLAMAV_HOST) || '127.0.0.1';
     const port = Number((typeof process !== 'undefined' && process.env?.CLAMAV_PORT) || 3310);
@@ -160,6 +169,9 @@ export class ClamAvDaemonClient {
 
       socket.on('data', (chunk: Buffer) => {
         responseText += chunk.toString('utf-8');
+        if (responseText.includes('\0')) {
+          socket.end();
+        }
       });
 
       socket.on('end', () => {
@@ -327,10 +339,12 @@ export class ClamAvDaemonClient {
 }
 
 export class SecureAttachmentManager {
-  private static readonly MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 Mo
+  public static readonly MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 Mo (52,428,800 octets)
+  public static readonly MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024;
   private static customScanner: ExternalAntivirusScannerFn | null = null;
   private static scannerForceUnavailable = false;
-  private static readonly attachmentRegistry = new Map<string, MessageAttachment>();
+  private static readonly attachmentRegistry = new Map<string, MessageAttachmentWithSignedUrl>();
+  private static readonly attachmentPayloadStore = new Map<string, Buffer>();
   private static readonly scanAuditTrail: AntivirusScanAuditEntry[] = [];
 
   private static readonly ALLOWED_MIME_TYPES = new Set([
@@ -368,6 +382,19 @@ export class SecureAttachmentManager {
     this.scannerForceUnavailable = !available;
   }
 
+  public static getAttachmentById(attachmentId: string): MessageAttachmentWithSignedUrl | undefined {
+    return this.attachmentRegistry.get(attachmentId);
+  }
+
+  public static getAttachmentContentBuffer(attachmentId: string): Buffer | null {
+    return this.attachmentPayloadStore.get(attachmentId) ?? null;
+  }
+
+  public static discardAttachment(attachmentId: string): void {
+    this.attachmentRegistry.delete(attachmentId);
+    this.attachmentPayloadStore.delete(attachmentId);
+  }
+
   public static getScanAuditTrail(attachmentId?: string): AntivirusScanAuditEntry[] {
     if (attachmentId) {
       return this.scanAuditTrail.filter((e) => e.attachmentId === attachmentId);
@@ -392,7 +419,7 @@ export class SecureAttachmentManager {
     attachmentId: string,
     fileBuffer: Buffer,
     clamConfig?: Partial<ClamAvDaemonConfig>
-  ): Promise<{ attachment: MessageAttachment; scanResult: AntivirusScanResult }> {
+  ): Promise<{ attachment: MessageAttachmentWithSignedUrl; scanResult: AntivirusScanResult }> {
     const existing = this.attachmentRegistry.get(attachmentId);
     if (!existing) {
       const err = new Error('ATTACHMENT_NOT_FOUND');
@@ -412,6 +439,7 @@ export class SecureAttachmentManager {
     if (localPrecheck.status === 'INFECTED') {
       existing.virusScanStatus = 'QUARANTINED';
       existing.presignedDownloadUrl = '';
+      existing.signedUrl = '';
       this.attachmentRegistry.set(attachmentId, existing);
       this.recordScanAudit({
         attachmentId,
@@ -433,17 +461,20 @@ export class SecureAttachmentManager {
       const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
       const tokenPayload = `${existing.id}:${newStorageKey}:${expiresAt}`;
       const token = hmacSha256Hex(this.getHmacSecret(), tokenPayload);
+      const downloadUrl = `/api/v1/messaging/attachments/${existing.id}/download?expires=${encodeURIComponent(
+        expiresAt
+      )}&token=${token}`;
 
-      const promoted: MessageAttachment = {
+      const promoted: MessageAttachmentWithSignedUrl = {
         ...existing,
         storageKey: newStorageKey,
         expiresAt,
         virusScanStatus: 'CLEAN',
-        presignedDownloadUrl: `/api/v1/messaging/attachments/${existing.id}/download?expires=${encodeURIComponent(
-          expiresAt
-        )}&token=${token}`,
+        presignedDownloadUrl: downloadUrl,
+        signedUrl: downloadUrl,
       };
       this.attachmentRegistry.set(attachmentId, promoted);
+      this.attachmentPayloadStore.set(attachmentId, fileBuffer);
       this.recordScanAudit({
         attachmentId,
         fileName: existing.fileName,
@@ -459,6 +490,7 @@ export class SecureAttachmentManager {
     // le fichier ne passe JAMAIS en CLEAN et son téléchargement reste bloqué.
     existing.virusScanStatus = 'QUARANTINED';
     existing.presignedDownloadUrl = '';
+    existing.signedUrl = '';
     this.attachmentRegistry.set(attachmentId, existing);
     this.recordScanAudit({
       attachmentId,
@@ -559,7 +591,7 @@ export class SecureAttachmentManager {
     };
   }
 
-  public static validateAndProcess(request: AttachmentUploadRequest): MessageAttachment {
+  public static validateAndProcess(request: AttachmentUploadRequest): MessageAttachmentWithSignedUrl {
     const {
       fileName,
       fileSizeBytes,
@@ -579,11 +611,37 @@ export class SecureAttachmentManager {
       throw err;
     }
 
-    // 2. Validation de la taille maximale (10 Mo)
-    if (fileSizeBytes <= 0 || fileSizeBytes > this.MAX_FILE_SIZE) {
-      const err = new Error('FILE_SIZE_EXCEEDS_10MB_LIMIT');
+    // 2. Validation de la taille déclarée et du payload décodé (50 Mo max = 52 428 800 octets)
+    if (!Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0) {
+      const err = new Error('INVALID_FILE_SIZE');
       (err as any).statusCode = 400;
       throw err;
+    }
+    if (fileSizeBytes > this.MAX_FILE_SIZE) {
+      const err = new Error('FILE_SIZE_EXCEEDS_50MB_LIMIT');
+      (err as any).statusCode = 413;
+      throw err;
+    }
+
+    let decodedBuffer: Buffer | null = null;
+    if (base64Data !== undefined) {
+      const trimmedBase64 = typeof base64Data === 'string' ? base64Data.trim() : '';
+      if (!trimmedBase64) {
+        const err = new Error('INVALID_FILE_SIZE');
+        (err as any).statusCode = 400;
+        throw err;
+      }
+      decodedBuffer = Buffer.from(trimmedBase64, 'base64');
+      if (decodedBuffer.length <= 0) {
+        const err = new Error('INVALID_FILE_SIZE');
+        (err as any).statusCode = 400;
+        throw err;
+      }
+      if (decodedBuffer.length > this.MAX_FILE_SIZE) {
+        const err = new Error('FILE_SIZE_EXCEEDS_50MB_LIMIT');
+        (err as any).statusCode = 413;
+        throw err;
+      }
     }
 
     // 3. Validation MIME
@@ -595,15 +653,8 @@ export class SecureAttachmentManager {
 
     // 4. Extraction et validation stricte des Magic Bytes (Protection complémentaire)
     let resolvedMagicHex = magicBytesHeaderHex ? magicBytesHeaderHex.toUpperCase() : '';
-    if (!resolvedMagicHex && base64Data) {
-      try {
-        const buf = Buffer.from(base64Data, 'base64');
-        if (buf.length >= 4) {
-          resolvedMagicHex = buf.subarray(0, 12).toString('hex').toUpperCase();
-        }
-      } catch {
-        // Ignore base64 decode failure if not valid base64
-      }
+    if (!resolvedMagicHex && decodedBuffer && decodedBuffer.length >= 4) {
+      resolvedMagicHex = decodedBuffer.subarray(0, 12).toString('hex').toUpperCase();
     }
 
     if (resolvedMagicHex) {
@@ -622,24 +673,30 @@ export class SecureAttachmentManager {
 
     // 5. Calcul de l'empreinte SHA-256 réelle via Node.js crypto
     const attachmentId = `att-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-    const sha256 = generateSha256Hash(base64Data || `${fileName}:${fileSizeBytes}:${resolvedMagicHex}:${Date.now()}`);
+    const sha256 = decodedBuffer
+      ? crypto.createHash('sha256').update(decodedBuffer).digest('hex')
+      : generateSha256Hash(`${fileName}:${fileSizeBytes}:${resolvedMagicHex}:${Date.now()}`);
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
     const year = new Date().getFullYear();
 
     // 6. QUARANTAINE SYSTÉMATIQUE AVANT VALIDATION (Traçabilité d'ingestion)
     const quarantineKey = `quarantine/b2b/${year}/${attachmentId}-${fileName}`;
-    const initialQuarantinedRecord: MessageAttachment = {
+    const initialQuarantinedRecord: MessageAttachmentWithSignedUrl = {
       id: attachmentId,
       fileName,
       fileSizeBytes,
       mimeType,
       storageKey: quarantineKey,
       presignedDownloadUrl: '',
+      signedUrl: '',
       expiresAt,
       sha256,
       virusScanStatus: 'QUARANTINED',
     };
     this.attachmentRegistry.set(attachmentId, initialQuarantinedRecord);
+    if (decodedBuffer) {
+      this.attachmentPayloadStore.set(attachmentId, decodedBuffer);
+    }
     this.recordScanAudit({
       attachmentId,
       fileName,
@@ -668,6 +725,7 @@ export class SecureAttachmentManager {
     });
 
     if (scanResult.status === 'INFECTED') {
+      this.attachmentPayloadStore.delete(attachmentId);
       this.recordScanAudit({
         attachmentId,
         fileName,
@@ -704,10 +762,11 @@ export class SecureAttachmentManager {
       expiresAt
     )}&token=${token}`;
 
-    const cleanAttachment: MessageAttachment = {
+    const cleanAttachment: MessageAttachmentWithSignedUrl = {
       ...initialQuarantinedRecord,
       storageKey: cleanStorageKey,
       presignedDownloadUrl,
+      signedUrl: presignedDownloadUrl,
       virusScanStatus: 'CLEAN',
     };
 
@@ -730,7 +789,7 @@ export class SecureAttachmentManager {
   public static completeQuarantineScan(
     attachmentId: string,
     payloadToScan?: { base64Data?: string; magicBytesHex?: string }
-  ): MessageAttachment {
+  ): MessageAttachmentWithSignedUrl {
     const existing = this.attachmentRegistry.get(attachmentId);
     if (!existing) {
       const err = new Error('ATTACHMENT_NOT_FOUND');
@@ -748,6 +807,7 @@ export class SecureAttachmentManager {
     if (scanResult.status !== 'CLEAN') {
       existing.virusScanStatus = 'QUARANTINED';
       existing.presignedDownloadUrl = '';
+      existing.signedUrl = '';
       this.attachmentRegistry.set(attachmentId, existing);
       const err = new Error(`ANTIVIRUS_SCAN_FAILED_QUARANTINED:${scanResult.threatName || 'THREAT'}`);
       (err as any).statusCode = 403;
@@ -758,15 +818,17 @@ export class SecureAttachmentManager {
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
     const tokenPayload = `${existing.id}:${newStorageKey}:${expiresAt}`;
     const token = hmacSha256Hex(this.getHmacSecret(), tokenPayload);
+    const downloadUrl = `/api/v1/messaging/attachments/${existing.id}/download?expires=${encodeURIComponent(
+      expiresAt
+    )}&token=${token}`;
 
-    const promoted: MessageAttachment = {
+    const promoted: MessageAttachmentWithSignedUrl = {
       ...existing,
       storageKey: newStorageKey,
       expiresAt,
       virusScanStatus: 'CLEAN',
-      presignedDownloadUrl: `/api/v1/messaging/attachments/${existing.id}/download?expires=${encodeURIComponent(
-        expiresAt
-      )}&token=${token}`,
+      presignedDownloadUrl: downloadUrl,
+      signedUrl: downloadUrl,
     };
 
     this.attachmentRegistry.set(attachmentId, promoted);
@@ -807,13 +869,32 @@ export class SecureAttachmentManager {
       return false;
     }
 
-    const expTime = new Date(expiresAt).getTime();
-    if (Number.isNaN(expTime) || expTime < Date.now()) {
-      return false; // Expiré
+    const trimmedExpires = String(expiresAt).trim();
+    const expTime = /^\d+$/.test(trimmedExpires)
+      ? Number(trimmedExpires)
+      : new Date(trimmedExpires).getTime();
+    if (!Number.isFinite(expTime) || Number.isNaN(expTime) || expTime < Date.now()) {
+      return false; // Expiré ou format d'expiration invalide
     }
-    const tokenPayload = `${attachmentId}:${storageKey}:${expiresAt}`;
+
+    const tokenPayload = `${attachmentId}:${storageKey}:${trimmedExpires}`;
     const expected = hmacSha256Hex(this.getHmacSecret(), tokenPayload);
-    return constantTimeEqual(token, expected);
+    return constantTimeEqual(String(token).trim(), expected);
+  }
+
+  /**
+   * Validation combinée des paramètres query (supporte token ou sig, et expires ISO-8601 ou epoch-ms)
+   */
+  public static verifySignedDownloadRequest(
+    attachment: MessageAttachment,
+    query: { expires?: string; token?: string; sig?: string }
+  ): boolean {
+    if (!attachment || attachment.virusScanStatus !== 'CLEAN' || attachment.storageKey.startsWith('quarantine/')) {
+      return false;
+    }
+    const providedToken = query.token ?? query.sig ?? '';
+    const providedExpires = query.expires ?? '';
+    return this.verifyDownloadToken(attachment.id, attachment.storageKey, providedExpires, providedToken);
   }
 }
 
@@ -826,17 +907,16 @@ export class B2BMessagingEngine {
 
   /**
    * Vérifie les droits d'accès d'un utilisateur à une conversation (Anti-IDOR).
-   * Seuls les participants ou les rôles ADMIN/SUPPORT ont accès.
+   * Seuls les participants peuvent accéder au contenu privé.
    */
   public verifyAccess(
     conversation: ConversationRecord,
     userId: string,
-    userRole: UserRoleCode
+    _userRole: UserRoleCode
   ): void {
     const isParticipant = conversation.participantIds.includes(userId);
-    const isAuditorOrSupport = userRole === 'ADMIN' || userRole === 'SUPPORT';
 
-    if (!isParticipant && !isAuditorOrSupport) {
+    if (!isParticipant) {
       const err = new Error('FORBIDDEN_CONVERSATION_ACCESS_IDOR');
       (err as any).statusCode = 403;
       throw err;
@@ -915,11 +995,19 @@ export class B2BMessagingEngine {
     text: string;
     attachments?: MessageAttachment[];
     recipientLocalePreference?: SupportedLocale;
+    onNotification?: (notification: NotificationRecord) => void;
   }): {
     message: ConversationMessageRecord;
     conversation: ConversationRecord;
   } {
-    const { conversation, sender, text, attachments = [], recipientLocalePreference } = params;
+    const {
+      conversation,
+      sender,
+      text,
+      attachments = [],
+      recipientLocalePreference,
+      onNotification,
+    } = params;
 
     if (!text.trim() && attachments.length === 0) {
       const err = new Error('MESSAGE_EMPTY_PAYLOAD');
@@ -1004,11 +1092,14 @@ export class B2BMessagingEngine {
           snippet,
         });
 
-        // Envoi au dispatcher central
-        defaultNotificationDispatcher.dispatch({
-          notification: notif,
-          recipientName: conversation.participantDetails.find((p) => p.id === pid)?.name,
-        });
+        if (onNotification) {
+          onNotification(notif);
+        } else {
+          defaultNotificationDispatcher.dispatch({
+            notification: notif,
+            recipientName: conversation.participantDetails.find((p) => p.id === pid)?.name,
+          });
+        }
       }
     }
 

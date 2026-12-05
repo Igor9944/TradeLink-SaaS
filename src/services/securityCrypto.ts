@@ -296,6 +296,49 @@ export function getServiceHmacSecret(envVarName: string): string {
   return ephemeral;
 }
 
+export interface EncryptedAuthState {
+  ciphertext: string;
+  nonce: string;
+  authTag: string;
+}
+
+function getAuthStateEncryptionKey(): Buffer {
+  const configuredKey = process.env.AUTH_STATE_ENCRYPTION_KEY?.trim();
+  if (process.env.NODE_ENV === 'production' && !configuredKey) {
+    throw new Error('FATAL_SECURITY_CONFIG_ERROR: AUTH_STATE_ENCRYPTION_KEY is required in production.');
+  }
+
+  const keyMaterial = configuredKey || getServiceHmacSecret('JWT_SECRET');
+  if (/^[a-f0-9]{64}$/i.test(keyMaterial)) {
+    return Buffer.from(keyMaterial, 'hex');
+  }
+  return nodeCrypto.createHash('sha256').update(keyMaterial, 'utf8').digest();
+}
+
+export function encryptAuthState(plaintext: string): EncryptedAuthState {
+  const nonce = nodeCrypto.randomBytes(12);
+  const cipher = nodeCrypto.createCipheriv('aes-256-gcm', getAuthStateEncryptionKey(), nonce);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return {
+    ciphertext: ciphertext.toString('base64'),
+    nonce: nonce.toString('base64'),
+    authTag: cipher.getAuthTag().toString('base64'),
+  };
+}
+
+export function decryptAuthState(encrypted: EncryptedAuthState): string {
+  const decipher = nodeCrypto.createDecipheriv(
+    'aes-256-gcm',
+    getAuthStateEncryptionKey(),
+    Buffer.from(encrypted.nonce, 'base64')
+  );
+  decipher.setAuthTag(Buffer.from(encrypted.authTag, 'base64'));
+  return Buffer.concat([
+    decipher.update(Buffer.from(encrypted.ciphertext, 'base64')),
+    decipher.final(),
+  ]).toString('utf8');
+}
+
 /**
  * Contrôle strict de la configuration de sécurité au démarrage du serveur.
  * Refuse le démarrage en production si des secrets requis sont absents/faibles ou si Vault est en mode dev.
@@ -317,6 +360,13 @@ export function validateProductionSecurityEnv(
     const jwtSecret = env.JWT_SECRET || env.JWT_ACCESS_SECRET || env.SERVER_JWT_SECRET;
     if (isWeakOrExposedSecret(jwtSecret, 32)) {
       errors.push('JWT_SECRET_MISSING_OR_WEAK: Secret JWT absent, < 32 caractères ou valeur exposée.');
+    }
+
+    if (
+      isWeakOrExposedSecret(env.AUTH_STATE_ENCRYPTION_KEY, 64) ||
+      !/^[a-f0-9]{64}$/i.test(env.AUTH_STATE_ENCRYPTION_KEY || '')
+    ) {
+      errors.push('AUTH_STATE_ENCRYPTION_KEY_MISSING_OR_WEAK: Clé AES-256-GCM requise, 64 caractères hexadécimaux.');
     }
 
     if (isWeakOrExposedSecret(env.DATABASE_URL, 24) || !env.DATABASE_URL?.startsWith('postgresql://')) {
@@ -1054,7 +1104,7 @@ export const PERMISSION_CATALOG: Record<string, PermissionDefinition> = {
     resource: 'products',
     action: 'publish',
     scope: 'TENANT',
-    condition: 'product.supplierId == user.id || role == ADMIN',
+    condition: 'role == ADMIN',
     sensitivityLevel: 'MEDIUM',
   },
   'orders.create': {
@@ -1153,6 +1203,22 @@ export const PERMISSION_CATALOG: Record<string, PermissionDefinition> = {
     condition: 'role == ADMIN && mfaVerified == true',
     sensitivityLevel: 'CRITICAL',
   },
+  'admin.audit.export': {
+    id: 'admin.audit.export',
+    resource: 'admin.audit',
+    action: 'export',
+    scope: 'GLOBAL',
+    condition: 'role == ADMIN && mfaVerified == true',
+    sensitivityLevel: 'CRITICAL',
+  },
+  'admin.audit.alerts.manage': {
+    id: 'admin.audit.alerts.manage',
+    resource: 'admin.audit.alerts',
+    action: 'manage',
+    scope: 'GLOBAL',
+    condition: 'role == ADMIN && mfaVerified == true',
+    sensitivityLevel: 'CRITICAL',
+  },
 };
 
 export const ROLE_GRANULAR_PERMISSIONS: Record<UserRoleCode, string[]> = {
@@ -1188,7 +1254,6 @@ export const ROLE_GRANULAR_PERMISSIONS: Record<UserRoleCode, string[]> = {
     'products:crud:own',
     'products:write',
     'products.create',
-    'products.publish',
     'stocks:manage:own',
     'stocks:write',
     'orders:read:assigned',
@@ -1270,6 +1335,7 @@ export const ROLE_GRANULAR_PERMISSIONS: Record<UserRoleCode, string[]> = {
     'users.manage',
     'users:manage',
     'sessions:revoke',
+    'auth:accounts:unfreeze',
     'kyc:validate',
     'kyc:refuse',
     'kyc:decide',
@@ -1296,6 +1362,8 @@ export const ROLE_GRANULAR_PERMISSIONS: Record<UserRoleCode, string[]> = {
     'backup:restore:approve',
     'audit:read',
     'admin.audit.read',
+    'admin.audit.export',
+    'admin.audit.alerts.manage',
     'ai:config',
     'floating_buttons:manage',
   ],

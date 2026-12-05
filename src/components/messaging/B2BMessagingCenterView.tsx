@@ -1,10 +1,12 @@
 // Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 
 import React, { useState, useRef, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   ConversationRecord,
   ConversationMessageRecord,
   MessageAttachment,
+  SupportedLocale,
   UserProfile,
 } from '../../types';
 import { Badge, Button } from '../ui/DesignSystem';
@@ -14,8 +16,10 @@ interface B2BMessagingCenterViewProps {
   conversations: ConversationRecord[];
   activeConversation?: ConversationRecord;
   messages: ConversationMessageRecord[];
+  messagesLoading?: boolean;
   onSelectConversation: (conversationId: string) => void;
   onSendMessage: (text: string, attachments?: MessageAttachment[]) => Promise<void>;
+  onTranslateMessage?: (messageId: string, targetLang: SupportedLocale) => Promise<void>;
   onUploadAttachment?: (file: File) => Promise<MessageAttachment | null>;
   onMarkConversationRead?: (conversationId: string) => void;
   onStartRoomLive?: (conversation: ConversationRecord) => void;
@@ -28,19 +32,24 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
   conversations,
   activeConversation,
   messages,
+  messagesLoading = false,
   onSelectConversation,
   onSendMessage,
+  onTranslateMessage,
   onUploadAttachment,
   onMarkConversationRead,
   onStartRoomLive,
   onTriggerVoiceDictation,
   dictatedText,
 }) => {
+  const { t } = useTranslation();
   const [inputText, setInputText] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<MessageAttachment[]>([]);
   const [toggledOriginals, setToggledOriginals] = useState<Record<string, boolean>>({});
+  const [translatingMessages, setTranslatingMessages] = useState<Record<string, boolean>>({});
+  const [translationErrors, setTranslationErrors] = useState<Record<string, boolean>>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -57,11 +66,12 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
   }, [messages]);
 
   // Marquer comme lu à l'ouverture de la conversation
+  const activeConversationId = activeConversation?.id;
   useEffect(() => {
-    if (activeConversation && onMarkConversationRead) {
-      onMarkConversationRead(activeConversation.id);
+    if (activeConversationId && onMarkConversationRead) {
+      onMarkConversationRead(activeConversationId);
     }
-  }, [activeConversation?.id]);
+  }, [activeConversationId, onMarkConversationRead]);
 
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -70,10 +80,13 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
     const textToSend = inputText;
     const attachmentsToSend = [...pendingAttachments];
 
-    setInputText('');
-    setPendingAttachments([]);
-
-    await onSendMessage(textToSend, attachmentsToSend);
+    try {
+      await onSendMessage(textToSend, attachmentsToSend);
+      setInputText('');
+      setPendingAttachments([]);
+    } catch {
+      // The parent surfaces the API error; keep the draft available for retry.
+    }
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -99,6 +112,21 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
     }));
   };
 
+  const handleTranslateMessage = async (messageId: string) => {
+    if (!onTranslateMessage) return;
+
+    setTranslatingMessages((previous) => ({ ...previous, [messageId]: true }));
+    setTranslationErrors((previous) => ({ ...previous, [messageId]: false }));
+    try {
+      await onTranslateMessage(messageId, currentUser.locale);
+      setToggledOriginals((previous) => ({ ...previous, [messageId]: false }));
+    } catch {
+      setTranslationErrors((previous) => ({ ...previous, [messageId]: true }));
+    } finally {
+      setTranslatingMessages((previous) => ({ ...previous, [messageId]: false }));
+    }
+  };
+
   const filteredConversations = conversations.filter((c) => {
     const q = searchQuery.toLowerCase();
     const matchTitle = c.title.toLowerCase().includes(q);
@@ -110,14 +138,14 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
   });
 
   return (
-    <div className="flex h-[750px] bg-white dark:bg-[#0A2540] rounded-2xl border border-slate-200 dark:border-teal-800 shadow-xl overflow-hidden">
+    <div dir={currentUser.locale === 'ar' ? 'rtl' : 'ltr'} className="flex h-[640px] sm:h-[750px] min-w-0 bg-white dark:bg-[#0A2540] rounded-2xl border border-slate-200 dark:border-teal-800 shadow-xl overflow-hidden">
       {/* 1. Colonne de gauche : Liste des conversations */}
-      <div className="w-80 border-r border-slate-200 dark:border-teal-900/60 flex flex-col bg-slate-50/50 dark:bg-[#071d33]">
+      <div className={`w-full sm:w-80 shrink-0 border-r rtl:border-r-0 rtl:border-l border-slate-200 dark:border-teal-900/60 flex-col bg-slate-50/50 dark:bg-[#071d33] ${activeConversation ? 'hidden sm:flex' : 'flex'}`}>
         {/* En-tête filtre */}
         <div className="p-4 border-b border-slate-200 dark:border-teal-900/60">
           <div className="flex items-center justify-between mb-3">
             <h3 className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
-              <span>💬 Messagerie B2B</span>
+              <span>💬 {t('buyer_workspace.messaging_title')}</span>
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold">
                 {conversations.length}
               </span>
@@ -129,10 +157,11 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Rechercher conversation, commande..."
-              className="w-full text-xs pl-8 pr-3 py-2 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-[#E85D22]"
+              placeholder={t('buyer_workspace.conversation_search')}
+              aria-label={t('buyer_workspace.conversation_search')}
+              className="w-full text-start text-xs ps-8 pe-3 py-2 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-[#E85D22]"
             />
-            <span className="absolute left-2.5 top-2.5 text-slate-400 text-xs">🔍</span>
+            <span className="absolute start-2.5 top-2.5 text-slate-400 text-xs" aria-hidden="true">🔍</span>
           </div>
         </div>
 
@@ -140,7 +169,7 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
         <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-teal-900/30">
           {filteredConversations.length === 0 ? (
             <div className="p-8 text-center text-slate-400 dark:text-slate-500 text-xs">
-              Aucune conversation trouvée.
+              {t('buyer_workspace.no_conversations')}
             </div>
           ) : (
             filteredConversations.map((conv) => {
@@ -156,7 +185,7 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                   onClick={() => onSelectConversation(conv.id)}
                   className={`p-3.5 cursor-pointer transition-colors ${
                     isActive
-                      ? 'bg-[#E85D22]/10 dark:bg-[#E85D22]/20 border-l-4 border-l-[#E85D22]'
+                      ? 'bg-[#E85D22]/10 dark:bg-[#E85D22]/20 border-l-4 border-l-[#E85D22] rtl:border-l-0 rtl:border-r-4 rtl:border-r-[#E85D22]'
                       : 'hover:bg-slate-100/70 dark:hover:bg-slate-800/40'
                   }`}
                 >
@@ -206,10 +235,18 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
 
       {/* 2. Zone principale de chat */}
       {activeConversation ? (
-        <div className="flex-1 flex flex-col bg-white dark:bg-[#0A2540]">
+        <div className="flex-1 min-w-0 flex flex-col bg-white dark:bg-[#0A2540]">
           {/* En-tête de conversation */}
-          <div className="p-4 border-b border-slate-200 dark:border-teal-900/60 flex items-center justify-between bg-slate-50/70 dark:bg-[#071d33]">
+          <div className="p-3 sm:p-4 border-b border-slate-200 dark:border-teal-900/60 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-[#071d33]">
             <div>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="mb-2 sm:hidden"
+                onClick={() => onSelectConversation('')}
+              >
+                {t('buyer_workspace.return_conversations')}
+              </Button>
               <div className="flex items-center gap-2">
                 <h2 className="font-bold text-sm text-slate-900 dark:text-white">
                   {activeConversation.title}
@@ -219,7 +256,7 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                 )}
               </div>
               <div className="flex items-center gap-2 mt-1 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
-                <span>Interlocuteurs :</span>
+                <span>{t('buyer_workspace.participants')}</span>
                 {activeConversation.participantDetails.map((p) => (
                   <span
                     key={p.id}
@@ -239,22 +276,26 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                   variant="secondary"
                   onClick={() => onStartRoomLive(activeConversation)}
                 >
-                  <span className="mr-1">🎥</span> Lancer Room Live
+                  <span className="me-1">🎥</span> {t('buyer_workspace.start_room_live')}
                 </Button>
               )}
             </div>
           </div>
 
           {/* Liste des messages */}
-          <div className="flex-1 p-4 overflow-y-auto space-y-4 bg-slate-50/30 dark:bg-slate-900/20">
-            {messages.length === 0 ? (
+          <div className="flex-1 min-w-0 p-3 sm:p-4 overflow-y-auto space-y-4 bg-slate-50/30 dark:bg-slate-900/20">
+            {messagesLoading ? (
+              <div role="status" className="flex h-full items-center justify-center text-sm text-slate-500">
+                {t('buyer_workspace.loading_messages')}
+              </div>
+            ) : messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 text-xs">
                 <div className="text-3xl mb-2">💬</div>
                 <p className="font-medium text-slate-600 dark:text-slate-300">
-                  Début de la conversation sécurisée
+                  {t('buyer_workspace.no_messages')}
                 </p>
                 <p className="text-slate-400 mt-1 max-w-sm">
-                  Les messages et documents échangés sont chiffrés et traduits en temps réel avec conservation de l'original.
+                  {t('buyer_workspace.translation_note')}
                 </p>
               </div>
             ) : (
@@ -290,8 +331,8 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                     <div
                       className={`max-w-xl rounded-2xl p-3.5 shadow-xs ${
                         isMe
-                          ? 'bg-[#E85D22] text-white rounded-tr-xs'
-                          : 'bg-white dark:bg-[#071d33] border border-slate-200 dark:border-teal-800 text-slate-900 dark:text-white rounded-tl-xs'
+                          ? 'bg-[#E85D22] text-white rounded-tr-xs rtl:rounded-tr-none rtl:rounded-tl-xs'
+                          : 'bg-white dark:bg-[#071d33] border border-slate-200 dark:border-teal-800 text-slate-900 dark:text-white rounded-tl-xs rtl:rounded-tl-none rtl:rounded-tr-xs'
                       }`}
                     >
                       <p className="text-xs leading-relaxed whitespace-pre-wrap">{displayText}</p>
@@ -309,8 +350,8 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                             <span>🌐</span>
                             <span>
                               {isShowingOrig
-                                ? `Texte original (${msg.sourceLang.toUpperCase()})`
-                                : `Traduit automatiquement (${msg.sourceLang.toUpperCase()} &rarr; ${msg.targetLang?.toUpperCase()})`}
+                                ? `${t('buyer_workspace.show_original')} (${msg.sourceLang.toUpperCase()})`
+                                : `${t('common.translated')} (${msg.sourceLang.toUpperCase()} → ${msg.targetLang?.toUpperCase()})`}
                             </span>
                           </span>
                           <button
@@ -318,10 +359,31 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                             onClick={() => toggleShowOriginal(msg.id)}
                             className="underline hover:opacity-100 cursor-pointer font-medium ml-2"
                           >
-                            {isShowingOrig ? 'Voir la traduction' : 'Voir l’original'}
+                            {isShowingOrig ? t('buyer_workspace.show_translation') : t('buyer_workspace.show_original')}
                           </button>
                         </div>
                       )}
+
+                      {onTranslateMessage &&
+                        msg.sourceLang !== currentUser.locale &&
+                        (!msg.isTranslated || msg.targetLang !== currentUser.locale) && (
+                          <div className="mt-2">
+                            <button
+                              type="button"
+                              disabled={translatingMessages[msg.id]}
+                              aria-busy={translatingMessages[msg.id] || undefined}
+                              onClick={() => void handleTranslateMessage(msg.id)}
+                              className="text-[10px] underline font-medium disabled:opacity-60"
+                            >
+                              {translatingMessages[msg.id] ? '…' : t('common.translate')}
+                            </button>
+                            {translationErrors[msg.id] && (
+                              <p role="alert" className="mt-1 text-[10px] text-red-600 dark:text-red-400">
+                                {t('buyer_workspace.feedback.errors.translation_failed')}
+                              </p>
+                            )}
+                          </div>
+                        )}
 
                       {/* Pièces jointes */}
                       {msg.attachments && msg.attachments.length > 0 && (
@@ -342,7 +404,7 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                                   <div className="text-[10px] opacity-75">
                                     {(att.fileSizeBytes / 1024).toFixed(1)} Ko •{' '}
                                     <span className="text-emerald-500 font-semibold">
-                                      🛡️ Scan Antivirus Net
+                                      🛡️ {t('buyer_workspace.antivirus_scan')}
                                     </span>
                                   </div>
                                 </div>
@@ -359,7 +421,7 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                                     : 'bg-[#E85D22] text-white hover:bg-[#E85D22]/90'
                                 }`}
                               >
-                                Télécharger
+                                {t('buyer_workspace.download')}
                               </a>
                             </div>
                           ))}
@@ -371,7 +433,7 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
                     <div className="text-[9px] text-slate-400 mt-0.5 px-1">
                       {isMe && (
                         <span>
-                          {msg.status === 'READ' ? '✓✓ Lu' : '✓ Envoyé'}
+                          {msg.status === 'READ' ? t('buyer_workspace.read') : t('buyer_workspace.sent')}
                         </span>
                       )}
                     </div>
@@ -385,7 +447,7 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
           {/* Pièces jointes en attente d'envoi */}
           {pendingAttachments.length > 0 && (
             <div className="px-4 py-2 border-t border-slate-200 dark:border-teal-900/60 bg-slate-50 dark:bg-slate-900/40 flex items-center gap-2 overflow-x-auto">
-              <span className="text-[11px] font-semibold text-slate-500">Prêt à envoyer :</span>
+              <span className="text-[11px] font-semibold text-slate-500">{t('buyer_workspace.ready_to_send')}</span>
               {pendingAttachments.map((att, idx) => (
                 <div
                   key={idx}
@@ -425,7 +487,8 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
               type="button"
               disabled={isUploading}
               onClick={() => fileInputRef.current?.click()}
-              title="Joindre un document sécurisé (PDF, JPG, PNG - max 10 Mo)"
+              title={t('buyer_workspace.attachment_title')}
+              aria-label={t('buyer_workspace.attachment_title')}
               className="p-2 rounded-xl text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
             >
               📎
@@ -436,7 +499,8 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
               <button
                 type="button"
                 onClick={onTriggerVoiceDictation}
-                title="Dictée vocale intelligente (STT)"
+                title={t('buyer_workspace.voice_title')}
+                aria-label={t('buyer_workspace.voice_title')}
                 className="p-2 rounded-xl text-slate-500 hover:text-[#E85D22] dark:text-slate-400 dark:hover:text-[#E85D22] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
               >
                 🎙️
@@ -448,8 +512,9 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
               type="text"
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
-              placeholder="Écrivez un message (traduction instantanée multilingue)..."
-              className="flex-1 text-xs px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-[#E85D22]"
+              placeholder={t('buyer_workspace.message_placeholder')}
+              aria-label={t('buyer_workspace.message_placeholder')}
+              className="flex-1 min-w-0 text-start text-xs px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-[#E85D22]"
             />
 
             {/* Bouton Envoyer */}
@@ -457,20 +522,20 @@ export const B2BMessagingCenterView: React.FC<B2BMessagingCenterViewProps> = ({
               type="submit"
               variant="primary"
               size="sm"
-              disabled={!inputText.trim() && pendingAttachments.length === 0}
+              disabled={messagesLoading || (!inputText.trim() && pendingAttachments.length === 0)}
             >
-              Envoyer
+              {t('buyer_workspace.send')}
             </Button>
           </form>
         </div>
       ) : (
-        <div className="flex-1 flex flex-col items-center justify-center text-center p-8 text-slate-400 text-xs">
+        <div className="hidden sm:flex flex-1 flex-col items-center justify-center text-center p-8 text-slate-400 text-xs">
           <div className="text-4xl mb-3">💬</div>
           <h3 className="font-bold text-sm text-slate-700 dark:text-slate-200">
-            Sélectionnez une conversation
+            {t('buyer_workspace.select_conversation')}
           </h3>
           <p className="text-slate-400 mt-1 max-w-sm">
-            Choisissez un fil de discussion dans la colonne de gauche ou démarrez un échange depuis une commande, une expédition ou un devis.
+            {t('buyer_workspace.choose_conversation')}
           </p>
         </div>
       )}

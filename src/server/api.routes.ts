@@ -18,6 +18,9 @@ export const TRADELINK_API_INVENTORY: ApiEndpointSpec[] = [
   // 9.1 Authentification
   { group: 'Auth', method: 'POST', path: '/api/v1/auth/register', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: true },
   { group: 'Auth', method: 'POST', path: '/api/v1/auth/verify-otp', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: true },
+  { group: 'Auth', method: 'POST', path: '/api/v1/auth/resend-otp', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: true },
+  { group: 'Auth', method: 'POST', path: '/api/v1/auth/forgot-password-otp', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: true },
+  { group: 'Auth', method: 'POST', path: '/api/v1/auth/verify-reset-otp', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: true },
   { group: 'Auth', method: 'POST', path: '/api/v1/auth/login', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: true },
   { group: 'Auth', method: 'POST', path: '/api/v1/auth/refresh', rolesAllowed: ['AUTH'], ownershipCheck: true, audited: true },
   { group: 'Auth', method: 'POST', path: '/api/v1/auth/logout', rolesAllowed: ['AUTH'], ownershipCheck: true, audited: true },
@@ -25,6 +28,7 @@ export const TRADELINK_API_INVENTORY: ApiEndpointSpec[] = [
   { group: 'Auth', method: 'POST', path: '/api/v1/auth/mfa/verify', rolesAllowed: ['AUTH'], ownershipCheck: true, audited: true },
 
   // 9.2 KYC (Délai 7 jours J+1/J+3/J+5/J+6/J+7)
+  { group: 'KYC', method: 'POST', path: '/api/v1/kyc/:id/submit', rolesAllowed: ['VISITEUR', 'CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR'], ownershipCheck: true, audited: true },
   { group: 'KYC', method: 'POST', path: '/api/v1/kyc/submit', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR'], ownershipCheck: true, audited: true },
   { group: 'KYC', method: 'GET', path: '/api/v1/kyc/status', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: false },
   { group: 'KYC', method: 'GET', path: '/api/v1/kyc/documents', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
@@ -94,6 +98,11 @@ export const TRADELINK_API_INVENTORY: ApiEndpointSpec[] = [
 
   // Prompt 16 : Administration Avancée, Sécurité, Sessions, Audit, KMS & APM
   { group: 'AdminSecurity', method: 'GET', path: '/api/v1/admin/security/alerts', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'AdminDashboard', method: 'GET', path: '/api/v1/admin/dashboard', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'AdminDashboard', method: 'GET', path: '/api/v1/admin/dashboard/registrations', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'AdminSettings', method: 'GET', path: '/api/v1/admin/settings', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'AdminSettings', method: 'PUT', path: '/api/v1/admin/settings', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: true },
+  { group: 'AdminUsers', method: 'GET', path: '/api/v1/admin/users-list', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
   { group: 'AdminSecurity', method: 'POST', path: '/api/v1/admin/security/alerts/:id/resolve', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: true },
   { group: 'AdminSecurity', method: 'GET', path: '/api/v1/admin/security/sessions', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
   { group: 'AdminSecurity', method: 'POST', path: '/api/v1/admin/security/sessions/:id/revoke', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: true },
@@ -142,4 +151,90 @@ export const TRADELINK_API_INVENTORY: ApiEndpointSpec[] = [
   { group: 'Companies', method: 'PUT', path: '/api/v1/companies/:id', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
   { group: 'Companies', method: 'POST', path: '/api/v1/companies/:id/invitations', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
   { group: 'Companies', method: 'POST', path: '/api/v1/companies/:id/invitations/:inviteId/accept', rolesAllowed: ['AUTH'], ownershipCheck: true, audited: true },
+
+  // ============================================================================
+  // ROOM LIVE V2 — GOOGLE MEET REST API V2 (Lots 7-13)
+  // ============================================================================
+
+  // Dashboard Room Live
+  { group: 'RoomLiveV2', method: 'GET', path: '/api/v1/room-live/dashboard', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+
+  // Réunions
+  { group: 'RoomLiveV2', method: 'GET', path: '/api/v1/room-live/meetings', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, idempotent: true, audited: true },
+  { group: 'RoomLiveV2', method: 'GET', path: '/api/v1/room-live/meetings/:id', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'RoomLiveV2', method: 'PATCH', path: '/api/v1/room-live/meetings/:id', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings/:id/cancel', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings/:id/start', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings/:id/end', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings/:id/join', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings/:id/setup-google', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+
+  // Participants
+  { group: 'RoomLiveV2', method: 'GET', path: '/api/v1/room-live/meetings/:id/participants', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings/:id/participants', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings/:id/participants/:userId/sync-google', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+
+  // Invitations
+  { group: 'RoomLiveV2', method: 'GET', path: '/api/v1/room-live/invitations', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/meetings/:id/invitations', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/invitations/:id/accept', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'RoomLiveV2', method: 'POST', path: '/api/v1/room-live/invitations/:id/decline', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: true },
+
+  // Historique et artefacts
+  { group: 'RoomLiveV2', method: 'GET', path: '/api/v1/room-live/history', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'RoomLiveV2', method: 'GET', path: '/api/v1/room-live/meetings/:id/artifacts', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+
+  // Connexion Google OAuth 2.0 par utilisateur
+  { group: 'GoogleOAuth', method: 'GET', path: '/api/v1/room-live/google/status', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'GoogleOAuth', method: 'POST', path: '/api/v1/room-live/google/connect', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+  { group: 'GoogleOAuth', method: 'POST', path: '/api/v1/room-live/google/disconnect', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'GoogleOAuth', method: 'POST', path: '/api/v1/room-live/google/request-additional-consent', rolesAllowed: ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT'], ownershipCheck: true, audited: true },
+
+  // Callback OAuth Google (PUBLIC — reçoit le code d'autorisation)
+  { group: 'GoogleOAuth', method: 'GET', path: '/api/v1/integrations/google/callback', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: true },
+
+  // Administration Room Live V2
+  { group: 'AdminRoomLiveV2', method: 'GET', path: '/api/v1/admin/room-live/overview', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'AdminRoomLiveV2', method: 'GET', path: '/api/v1/admin/room-live/meetings', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'AdminRoomLiveV2', method: 'GET', path: '/api/v1/admin/room-live/google-connections', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
+  // Notifications persistées Prisma
+  { group: 'NotificationsPersisted', method: 'GET', path: '/api/v1/notifications/persisted', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'NotificationsPersisted', method: 'PUT', path: '/api/v1/notifications/persisted/read', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  // Facturation centrale — vérification QR publique
+  { group: 'InvoiceVerification', method: 'GET', path: '/api/v1/invoices/verify/:token', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: false },
+  // Facturation centrale — espace client
+  { group: 'Invoices', method: 'GET', path: '/api/v1/invoices/my', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'Invoices', method: 'GET', path: '/api/v1/invoices/:id', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'Invoices', method: 'GET', path: '/api/v1/invoices/:id/pdf', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Invoices', method: 'GET', path: '/api/v1/invoices/:id/integrity', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'ADMIN'], ownershipCheck: true, audited: false },
+  // Facturation centrale — administration
+  { group: 'AdminInvoices', method: 'GET', path: '/api/v1/admin/invoices', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'AdminInvoices', method: 'POST', path: '/api/v1/admin/invoices/:id/cancel', rolesAllowed: ['ADMIN'], ownershipCheck: false, audited: true },
+  { group: 'FinanceCenter', method: 'GET', path: '/api/v1/finance-center/dashboard', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: false },
+  // LOT 48 — CRM B2B
+  { group: 'CRM', method: 'GET', path: '/api/v1/crm/relations', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'CRM', method: 'POST', path: '/api/v1/crm/relations', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'CRM', method: 'PUT', path: '/api/v1/crm/relations/:id/status', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'CRM', method: 'POST', path: '/api/v1/crm/relations/:id/notes', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'CRM', method: 'POST', path: '/api/v1/crm/relations/:id/reminders', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'InternationalTrade', method: 'GET', path: '/api/v1/international/operations', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'InternationalTrade', method: 'GET', path: '/api/v1/international/dashboard', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'InternationalTrade', method: 'POST', path: '/api/v1/international/operations', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'InternationalTrade', method: 'PUT', path: '/api/v1/international/operations/:id/status', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'InternationalTrade', method: 'POST', path: '/api/v1/international/operations/:id/events', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Recommendations', method: 'GET', path: '/api/v1/recommendations', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'Recommendations', method: 'PUT', path: '/api/v1/recommendations/preferences', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Recommendations', method: 'PUT', path: '/api/v1/recommendations/:id/status', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Governance', method: 'GET', path: '/api/v1/governance/units', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'Governance', method: 'POST', path: '/api/v1/governance/units', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Governance', method: 'PUT', path: '/api/v1/governance/units/:id/move', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Governance', method: 'POST', path: '/api/v1/governance/change-requests', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Governance', method: 'PUT', path: '/api/v1/governance/change-requests/:id/review', rolesAllowed: ['ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Production', method: 'GET', path: '/api/v1/production/lines', rolesAllowed: ['FOURNISSEUR', 'ADMIN', 'COMPTABLE'], ownershipCheck: true, audited: false },
+  { group: 'Production', method: 'POST', path: '/api/v1/production/lines', rolesAllowed: ['FOURNISSEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Production', method: 'GET', path: '/api/v1/production/orders', rolesAllowed: ['FOURNISSEUR', 'ADMIN', 'COMPTABLE'], ownershipCheck: true, audited: false },
+  { group: 'Production', method: 'POST', path: '/api/v1/production/orders', rolesAllowed: ['FOURNISSEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Production', method: 'PUT', path: '/api/v1/production/orders/:id/status', rolesAllowed: ['FOURNISSEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'Production', method: 'POST', path: '/api/v1/production/orders/:id/updates', rolesAllowed: ['FOURNISSEUR', 'ADMIN'], ownershipCheck: true, audited: true },
 ];

@@ -34,11 +34,13 @@ export function createInitialTestDatabase() {
         fr: 'Palette Euro Certifiée Chaîne du Froid',
         en: 'Certified Cold Chain Euro Pallet',
         ar: 'منصة شحن معتمدة لسلسلة التبريد',
+        es: 'certificado cadena de frío euro palé',
       },
       description: {
         fr: 'Palette de manutention traitée NIMP15 pour transport sous température dirigée',
         en: 'ISPM15 treated handling pallet for temperature-controlled logistics',
         ar: 'منصة مناولة معالجة لمعايير الشحن الدولي والمبرد',
+        es: 'ispm15 tratado manipulación palé para control de temperatura logística',
       },
       unitPrice: '145.50',
       currency: 'EUR',
@@ -139,7 +141,7 @@ export function runCommercialWorkflowTests(): { passed: number; results: string[
     user: accountantUser,
     body: {
       sku: 'ILLEGAL-PRODUCT',
-      name: { fr: 'Tentative Comptable', en: 'Attempt', ar: 'محاولة' },
+      name: { fr: 'Tentative Comptable', en: 'Attempt', ar: 'محاولة', es: 'attempt' },
     },
   });
   assert(
@@ -165,24 +167,24 @@ export function runCommercialWorkflowTests(): { passed: number; results: string[
         fr: 'Conteneur Maritime 40ft Frigorifique High Cube (-25°C)',
         en: '40ft High Cube Refrigerated Sea Container (-25°C)',
         ar: 'حاوية بحرية مبردة 40 قدماً عالية السعة',
+        es: '40ft high cube refrigerated sea contenedor (-25°c)',
       },
       description: {
         fr: 'Conteneur maritime certifié CSC avec groupe frigorifique Carrier Transicold',
         en: 'CSC certified sea container with Carrier Transicold cooling system',
         ar: 'حاوية شحن بحري مبردة معتمدة لمعايير السلامة الدولية',
+        es: 'csc certified sea container with carrier transicold cooling system',
       },
       unitPrice: '18500.00',
       currency: 'EUR',
       taxRate: '20.00',
       unit: 'CONT',
       stockAvailable: 15,
-      stockReserved: 0,
       minStockAlert: 3,
       icon3d: 'container',
       originCountry: 'Allemagne',
       incoterm: 'FOB',
       leadTimeDays: 7,
-      isPublished: true,
     },
   });
   assert(createProdRes.statusCode === 201, 'Création produit par Fournisseur doit renvoyer 201');

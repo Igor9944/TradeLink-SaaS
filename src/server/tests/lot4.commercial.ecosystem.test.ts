@@ -117,8 +117,8 @@ async function runLot4CommercialEcosystemTests() {
     actor: supplierActor,
     body: {
       code: 'SUPP_ILLEGAL_CAT',
-      name: { fr: 'Catégorie Illégale', en: 'Illegal Cat', ar: 'فئة غير مصرح بها' },
-      description: { fr: 'Test blocage', en: 'Block test', ar: 'اختبار' },
+      name: { fr: 'Catégorie Illégale', en: 'Illegal Cat', ar: 'فئة غير مصرح بها', es: 'illegal cat' },
+      description: { fr: 'Test blocage', en: 'Block test', ar: 'اختبار', es: 'block test' },
     },
   });
   assert.strictEqual(forbiddenSuppCat1.statusCode, 403, 'Un FOURNISSEUR ne peut pas créer une catégorie globale (/api/v1/catalog/categories)');
@@ -129,8 +129,8 @@ async function runLot4CommercialEcosystemTests() {
     actor: supplierActor,
     body: {
       code: 'SUPP_ILLEGAL_CAT_2',
-      name: { fr: 'Catégorie Illégale 2', en: 'Illegal Cat 2', ar: 'فئة غير مصرح بها' },
-      description: { fr: 'Test blocage', en: 'Block test', ar: 'اختبار' },
+      name: { fr: 'Catégorie Illégale 2', en: 'Illegal Cat 2', ar: 'فئة غير مصرح بها', es: 'illegal cat 2' },
+      description: { fr: 'Test blocage', en: 'Block test', ar: 'اختبار', es: 'block test' },
     },
   });
   assert.strictEqual(forbiddenSuppCat2.statusCode, 403, 'Un FOURNISSEUR ne peut pas créer une catégorie globale (/api/v1/categories)');
@@ -142,8 +142,8 @@ async function runLot4CommercialEcosystemTests() {
     actor: adminActor,
     body: {
       code: 'SOLAR_ENERGY_B2B',
-      name: { fr: 'Énergie Solaire & Stockage', en: 'Solar Energy & Storage', ar: 'الطاقة الشمسية والتخزين' },
-      description: { fr: 'Panneaux photovoltaïques et onduleurs', en: 'PV panels and inverters', ar: 'الألواح الشمسية' },
+      name: { fr: 'Énergie Solaire & Stockage', en: 'Solar Energy & Storage', ar: 'الطاقة الشمسية والتخزين', es: 'solar energy & storage' },
+      description: { fr: 'Panneaux photovoltaïques et onduleurs', en: 'PV panels and inverters', ar: 'الألواح الشمسية', es: 'pv panels and inverters' },
       displayOrder: 10,
     },
   });
@@ -157,8 +157,8 @@ async function runLot4CommercialEcosystemTests() {
     body: {
       code: 'SOLAR_INVERTERS',
       parentCategoryId,
-      name: { fr: 'Onduleurs Hybrides Triphasés', en: 'Three-Phase Hybrid Inverters', ar: 'محولات هجينة ثلاثية الطور' },
-      description: { fr: 'Onduleurs industriels haute puissance', en: 'High power industrial inverters', ar: 'محولات صناعية' },
+      name: { fr: 'Onduleurs Hybrides Triphasés', en: 'Three-Phase Hybrid Inverters', ar: 'محولات هجينة ثلاثية الطور', es: 'three-phase hybrid inverters' },
+      description: { fr: 'Onduleurs industriels haute puissance', en: 'High power industrial inverters', ar: 'محولات صناعية', es: 'high power industrial inverters' },
       displayOrder: 1,
     },
   });
@@ -180,11 +180,13 @@ async function runLot4CommercialEcosystemTests() {
         fr: 'Onduleur Hybride Industriel 50kW IP65',
         en: 'Industrial Hybrid Inverter 50kW IP65',
         ar: 'محول هجين صناعي 50 كيلوواط',
+        es: 'industrial hybrid inverter 50kw ip65',
       },
       description: {
         fr: 'Onduleur triphasé haut rendement 98.6% avec télémétrie Modbus TCP',
         en: 'High efficiency 98.6% three-phase inverter with Modbus TCP telemetry',
         ar: 'محول ثلاثي الطور عالي الكفاءة',
+        es: 'high efficiency 98.6% three-phase inverter with modbus tcp telemetry',
       },
       unitPrice: '4200.00',
       currency: 'EUR',
@@ -240,20 +242,48 @@ async function runLot4CommercialEcosystemTests() {
   // ============================================================================
   console.log('[LOT4-03] Vérification de la recherche commerciale multicritère, tri et pagination...');
 
+  const searchQuery = {
+    search: 'INV-HYBRID-50KW-LOT4',
+    categoryId: parentCategoryId,
+    minPrice: '3000',
+    maxPrice: '5000',
+    inStockOnly: 'true',
+    sortBy: 'PRICE_ASC',
+    page: '1',
+    limit: '10',
+  };
+  const draftSearchRes = invoke({
+    method: 'GET',
+    path: '/api/v1/catalog/products',
+    actor: clientActor,
+    query: searchQuery,
+  });
+  assert.strictEqual(draftSearchRes.statusCode, 200, 'La recherche catalogue reste disponible avant publication');
+  assert.strictEqual(draftSearchRes.body.data.total, 0, 'Un brouillon ne doit pas être visible dans le catalogue acheteur');
+
+  const productSubmission = invoke({
+    method: 'POST',
+    path: `/api/v1/catalog/products/${productId}/submit`,
+    actor: supplierActor,
+  });
+  assert.strictEqual(productSubmission.statusCode, 200, 'Le fournisseur peut soumettre le produit complet');
+  assert.strictEqual(productSubmission.body.data.product.status, 'PENDING_REVIEW', 'Le produit soumis entre en revue admin');
+  assert.deepStrictEqual(productSubmission.body.data.missingFields, [], 'Le produit de test satisfait les exigences de soumission');
+
+  const productApproval = invoke({
+    method: 'PUT',
+    path: `/api/v1/catalog/products/${productId}/moderate`,
+    actor: adminActor,
+    body: { action: 'APPROVE' },
+  });
+  assert.strictEqual(productApproval.statusCode, 200, 'L’administrateur peut approuver le produit soumis');
+  assert.strictEqual(productApproval.body.data.status, 'PUBLISHED', 'Le produit approuvé est publié');
+
   const searchRes = invoke({
     method: 'GET',
     path: '/api/v1/catalog/products',
     actor: clientActor,
-    query: {
-      search: 'INV-HYBRID-50KW-LOT4',
-      categoryId: parentCategoryId,
-      minPrice: '3000',
-      maxPrice: '5000',
-      inStockOnly: 'true',
-      sortBy: 'PRICE_ASC',
-      page: '1',
-      limit: '10',
-    },
+    query: searchQuery,
   });
   assert.strictEqual(searchRes.statusCode, 200, 'Recherche catalogue réussie');
   assert.strictEqual(searchRes.body.data.total, 1, 'Le produit créé est trouvé via recherche multicritère');

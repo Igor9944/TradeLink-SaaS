@@ -14,7 +14,7 @@
 //    - P2  : Fournisseur -> Création Produit -> Publication -> Indexation Catalogue
 //    - P3  : Client -> Consultation Produit -> Validation Panier Serveur -> Commande & Stock
 //    - P4  : Client -> Demande de Devis (RFQ) -> Fournisseur Chiffrage -> Acceptation & Commande
-//    - P5  : Commande -> Préparation -> Expédition -> Transporteur Suivi GPS -> Livraison POD
+//    - P5  : Commande -> Préparation -> Expédition -> Suivi événementiel -> Livraison POD
 //    - P6  : Commande -> Facture Fiscale -> Paiement Séquestre Stripe -> Quittance SHA-256
 //    - P7  : Comptable -> Consultation -> Moteur Financier Decimal.js -> Export FEC
 //    - P8  : Utilisateur -> Assistant IA Copilot RAG -> Réponse Contextuelle Calibrée
@@ -74,11 +74,13 @@ function createGlobalTestDatabase(): DatabaseStateSnapshot {
         fr: 'Unité Frigorifique Industrielle 400L ATP/GDP',
         en: 'Industrial Refrigeration Unit 400L ATP/GDP',
         ar: 'وحدة تبريد صناعية 400 لتر معتمدة للمختبرات',
+        es: 'industrial refrigeration unit 400l atp/gdp',
       },
       description: {
         fr: 'Groupe frigorifique renforcé classe FRC avec télémétrie IoT intégrée',
         en: 'Reinforced class FRC cooling group with integrated IoT telemetry',
         ar: 'مجموعة تبريد معززة من فئة FRC مع نظام تتبع عن بعد',
+        es: 'reinparaced class frc cooling group with integrated iot telemetry',
       },
       unitPrice: '2500.00',
       currency: 'EUR',
@@ -103,11 +105,13 @@ function createGlobalTestDatabase(): DatabaseStateSnapshot {
         fr: 'Huile d Olive Vierge Extra Bio 5L',
         en: 'Organic Extra Virgin Olive Oil 5L',
         ar: 'زيت زيتون بكر ممتاز عضوي 5 لتر',
+        es: 'organic extra virgin olive oil 5l',
       },
       description: {
         fr: 'Première pression à froid acidité inférieure à 0.2%',
         en: 'First cold pressed acidity below 0.2%',
         ar: 'عصرة أولى على البارد بنسبة حموضة أقل من 0.2%',
+        es: 'first cold pressed acidity below 0.2%',
       },
       unitPrice: '45.00',
       currency: 'EUR',
@@ -271,6 +275,7 @@ export async function runGlobalIntegrationValidationSuite(): Promise<{ passedTes
   let activeInvoiceId = '';
   let activeShipmentId = '';
   let activeQuoteId = '';
+  let registeredClientUserId = '';
 
   // ==========================================================================
   // PARCOURS 1 : Inscription -> KYC -> Validation Admin -> Accès Espace Client
@@ -287,12 +292,15 @@ export async function runGlobalIntegrationValidationSuite(): Promise<{ passedTes
         companyName: 'Casablanca Import-Export Distributeur',
         requestedRole: 'CLIENT',
         country: 'Maroc',
+        termsAccepted: true,
+        privacyAccepted: true,
       },
     });
     assert(regRes.statusCode === 201, `Inscription réussie code 201 (reçu ${regRes.statusCode})`);
     assert(regRes.body.data.role === 'VISITEUR', 'Rôle initial de sécurité VISITEUR');
     assert(regRes.body.data.sandboxOtpCode !== undefined, 'Code OTP émis');
     const otpCode = regRes.body.data.sandboxOtpCode;
+    registeredClientUserId = regRes.body.data.userId;
 
     // B. Validation OTP Email
     const otpRes = await apiCall({
@@ -326,7 +334,7 @@ export async function runGlobalIntegrationValidationSuite(): Promise<{ passedTes
 
   // Acteur Client pleinement certifié pour les parcours suivants
   const CLIENT_ACTOR: NonNullable<ServerRequestContext['user']> = {
-    id: 'usr-client-yassine',
+    id: registeredClientUserId,
     email: 'yassine.idrissi@casablanca-import.ma',
     role: 'CLIENT',
     sessionId: `sess-client-yassine-${Date.now()}`,
@@ -350,11 +358,13 @@ export async function runGlobalIntegrationValidationSuite(): Promise<{ passedTes
         fr: 'Sonde de Température IoT Sans-Fil -40°C / +85°C',
         en: 'Wireless IoT Temperature Sensor -40C / +85C',
         ar: 'مستشعر حرارة لاسلكي لإنترنت الأشياء فائق الدقة',
+        es: 'wireless iot temperature sensor -40c / +85c',
       },
       description: {
         fr: 'Enregistreur conforme EN12830 pour chaîne du froid certifiée',
         en: 'EN12830 compliant data logger for certified cold chain',
         ar: 'مسجل بيانات متوافق مع معايير سلاسل التبريد المعتمدة',
+        es: 'en12830 compliant data logger para certified cold chain',
       },
       unitPrice: '120.00',
       currency: 'EUR',
@@ -418,7 +428,7 @@ export async function runGlobalIntegrationValidationSuite(): Promise<{ passedTes
         ],
       },
     });
-    assert(orderRes.statusCode === 201, `Commande créée avec code 201 (reçu ${orderRes.statusCode})`);
+    assert(orderRes.statusCode === 201, `Commande créée avec code 201 (reçu ${orderRes.statusCode}: ${JSON.stringify(orderRes.body)})`);
     const createdOrder: OrderRecord = orderRes.body.data;
     activeOrderId = createdOrder.id;
     activeOrderNumber = createdOrder.orderNumber;
@@ -507,9 +517,9 @@ export async function runGlobalIntegrationValidationSuite(): Promise<{ passedTes
   }
 
   // ==========================================================================
-  // PARCOURS 5 : Commande -> Préparation -> Expédition -> Télémétrie GPS -> POD
+  // PARCOURS 5 : Commande -> Préparation -> Expédition -> Suivi événementiel -> POD
   // ==========================================================================
-  console.log('PARCOURS 5 : Commande -> Mission Logistique -> Transit IoT -> Preuve POD...');
+  console.log('PARCOURS 5 : Commande -> Mission Logistique -> Suivi événementiel -> Preuve POD...');
   {
     // A. Fournisseur prépare la mission logistique pour la commande
     const missionRes = await apiCall({
@@ -574,15 +584,13 @@ export async function runGlobalIntegrationValidationSuite(): Promise<{ passedTes
         recipientIdNumber: 'CNI-MA-889922',
         signedAt: '2026-11-24 14:30',
         digitalSignatureSvg: '<svg viewBox="0 0 100 50"><path d="M10 20 Q 30 5, 50 25 T 90 20" stroke="blue"/></svg>',
-        deliveryLatitude: 33.5731,
-        deliveryLongitude: -7.5898,
         deliveryNotes: 'Marchandises réceptionnées sous température dirigée conforme ATP.',
       },
     });
     assert(podRes.statusCode === 201, 'Enregistrement de la Preuve de Livraison (POD) réussi');
     assert(podRes.body.data.updatedShipment.status === 'DELIVERED', 'Expédition passée en DELIVERED');
     assert(podRes.body.data.updatedOrder.status === 'DELIVERED', 'Commande synchronisée en DELIVERED');
-    console.log('  -> [PASS] Parcours 5 : Logistique -> Transit IoT -> Preuve POD signée validé.\n');
+    console.log('  -> [PASS] Parcours 5 : Logistique -> Suivi événementiel -> Preuve POD signée validé.\n');
     passedTests++;
   }
 

@@ -52,8 +52,8 @@ function createRegressionSnapshot(): DatabaseStateSnapshot {
         supplierId: 'usr-supp-01',
         supplierName: 'EuroTech Supply GmbH',
         category: 'COLD_CHAIN',
-        name: { fr: 'Compresseur Froid', en: 'Cold Compressor', ar: 'ضاغط تبريد' },
-        description: { fr: 'Unité industrielle', en: 'Industrial unit', ar: 'وحدة صناعية' },
+        name: { fr: 'Compresseur Froid', en: 'Cold Compressor', ar: 'ضاغط تبريد', es: 'cold compressor' },
+        description: { fr: 'Unité industrielle', en: 'Industrial unit', ar: 'وحدة صناعية', es: 'industrial unidad' },
         unitPrice: '1200.00',
         currency: 'EUR',
         taxRate: '0.20',
@@ -536,6 +536,7 @@ async function runLot9SecurityRegressionTests() {
       'DOCUMENT_DOWNLOAD_SECRET',
       'STRIPE_SECRET_KEY',
       'METRICS_SCRAPE_TOKEN',
+      'AUTH_STATE_ENCRYPTION_KEY',
     ] as const;
     const savedEnv: Record<string, string | undefined> = {};
     for (const k of prodEnvKeys) savedEnv[k] = process.env[k];
@@ -563,6 +564,7 @@ async function runLot9SecurityRegressionTests() {
       process.env.DOCUMENT_DOWNLOAD_SECRET = strongProdHex;
       process.env.STRIPE_SECRET_KEY = `sk_live_${strongProdHex.slice(0, 32)}`;
       process.env.METRICS_SCRAPE_TOKEN = strongProdHex;
+      process.env.AUTH_STATE_ENCRYPTION_KEY = strongProdHex;
 
       const prodApp = createApp({ repositoryStore: repo });
       const prodServer = http.createServer(prodApp);
@@ -1019,6 +1021,7 @@ async function runLot9SecurityRegressionTests() {
       'STRIPE_SECRET_KEY',
       'METRICS_SCRAPE_TOKEN',
       'KONNECT_WEBHOOK_SECRET',
+      'AUTH_STATE_ENCRYPTION_KEY',
     ] as const;
     const prevEnv: Record<string, string | undefined> = {};
     for (const k of m3EnvKeys) prevEnv[k] = process.env[k];
@@ -1066,6 +1069,7 @@ async function runLot9SecurityRegressionTests() {
     process.env.DOCUMENT_DOWNLOAD_SECRET = strongProdHex;
     process.env.STRIPE_SECRET_KEY = `sk_live_${strongProdHex.slice(0, 32)}`;
     process.env.METRICS_SCRAPE_TOKEN = strongProdHex;
+    process.env.AUTH_STATE_ENCRYPTION_KEY = strongProdHex;
 
     const prodAppM3 = createApp({ repositoryStore: repo });
     const srvM3 = http.createServer(prodAppM3);
@@ -1343,13 +1347,15 @@ async function runLot9SecurityRegressionTests() {
     registerSingleActiveSession(supplierUser.id, supplierUser.sessionId, true);
     registerSingleActiveSession(clientUser.id, clientUser.sessionId, true);
 
+    const prevMeetSimulation = process.env.GOOGLE_MEET_SIMULATE_IN_DEV;
+    process.env.GOOGLE_MEET_SIMULATE_IN_DEV = 'true';
     const createMeetRoom = req({
       method: 'POST',
       path: '/api/v1/rooms/google-meet/create',
       user: supplierUser,
       body: { title: 'Réunion Officielle Google Meet v2', allowedUserIds: [clientUser.id] },
     });
-    assert.strictEqual(createMeetRoom.statusCode, 201);
+    assert.strictEqual(createMeetRoom.statusCode, 201, 'Simulation locale Google Meet doit créer une salle sandbox');
     const meetRoomId = (createMeetRoom.body.data as any).id;
 
     // Client forbidden from OAuth URL, Patch, Lobby Admit/Reject, Moderate, Recording
@@ -1359,6 +1365,8 @@ async function runLot9SecurityRegressionTests() {
     assert.strictEqual(req({ method: 'POST', path: `/api/v1/rooms/${meetRoomId}/lobby/reject`, user: clientUser, body: { participantId: 'p-1' } }).statusCode, 403);
     assert.strictEqual(req({ method: 'POST', path: `/api/v1/rooms/${meetRoomId}/moderate`, user: clientUser, body: { participantId: 'p-1', action: 'MUTE_MIC' } }).statusCode, 403);
     assert.strictEqual(req({ method: 'POST', path: `/api/v1/rooms/${meetRoomId}/recording/start`, user: clientUser }).statusCode, 403);
+    if (prevMeetSimulation === undefined) delete process.env.GOOGLE_MEET_SIMULATE_IN_DEV;
+    else process.env.GOOGLE_MEET_SIMULATE_IN_DEV = prevMeetSimulation;
 
     // Host fails closed (503) when GOOGLE_MEET_CLIENT_ID is absent, and returns 200 when configured
     const prevMeetClientId = process.env.GOOGLE_MEET_CLIENT_ID;
@@ -1372,7 +1380,11 @@ async function runLot9SecurityRegressionTests() {
 
       process.env.GOOGLE_MEET_CLIENT_ID = '1234567890-lot9test.apps.googleusercontent.com';
       const configuredOAuth = req({ method: 'GET', path: '/api/v1/rooms/google-meet/oauth-url', user: supplierUser });
-      assert.strictEqual(configuredOAuth.statusCode, 200);
+      assert.strictEqual(
+        configuredOAuth.statusCode,
+        200,
+        `OAuth URL configurée doit retourner 200 (reçu ${configuredOAuth.statusCode}: ${JSON.stringify(configuredOAuth.body)})`
+      );
       assert.ok(
         String((configuredOAuth.body.data as any).authorizationUrl).includes('1234567890-lot9test.apps.googleusercontent.com')
       );
@@ -1430,6 +1442,7 @@ async function runLot9SecurityRegressionTests() {
               DOCUMENT_DOWNLOAD_SECRET: strongHex,
               STRIPE_SECRET_KEY: `sk_live_${strongHex.slice(0, 32)}`,
               METRICS_SCRAPE_TOKEN: strongHex,
+              AUTH_STATE_ENCRYPTION_KEY: strongHex,
               KMS_MASTER_KEY: 'tradelink-oauth-token-encryption-key-v6',
             }),
           (err: any) => String(err.message).includes('KMS_MASTER_KEY_WEAK_OR_EXPOSED'),
@@ -1444,11 +1457,18 @@ async function runLot9SecurityRegressionTests() {
         else process.env.KMS_MASTER_KEY = savedKms;
       }
     }
-    const patchRes = req({ method: 'PATCH', path: `/api/v1/rooms/${meetRoomId}/google-meet`, user: supplierUser, body: { accessType: 'RESTRICTED' } });
-    assert.strictEqual(patchRes.statusCode, 200);
-    const confRecRes = req({ method: 'GET', path: `/api/v1/rooms/${meetRoomId}/google-meet/conference-records`, user: supplierUser });
-    assert.strictEqual(confRecRes.statusCode, 200);
-    assert.ok(Array.isArray((confRecRes.body.data as any).conferenceRecords));
+    const prevFinalMeetSimulation = process.env.GOOGLE_MEET_SIMULATE_IN_DEV;
+    process.env.GOOGLE_MEET_SIMULATE_IN_DEV = 'true';
+    try {
+      const patchRes = req({ method: 'PATCH', path: `/api/v1/rooms/${meetRoomId}/google-meet`, user: supplierUser, body: { accessType: 'RESTRICTED' } });
+      assert.strictEqual(patchRes.statusCode, 200);
+      const confRecRes = req({ method: 'GET', path: `/api/v1/rooms/${meetRoomId}/google-meet/conference-records`, user: supplierUser });
+      assert.strictEqual(confRecRes.statusCode, 200);
+      assert.ok(Array.isArray((confRecRes.body.data as any).conferenceRecords));
+    } finally {
+      if (prevFinalMeetSimulation === undefined) delete process.env.GOOGLE_MEET_SIMULATE_IN_DEV;
+      else process.env.GOOGLE_MEET_SIMULATE_IN_DEV = prevFinalMeetSimulation;
+    }
 
     // 10E. Translation FR/EN/AR/ES & Legal Certification Metadata + CWE-1236 Trial Balance CSV
     const esTrans = CentralTranslationService.translateTextSync({

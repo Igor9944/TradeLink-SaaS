@@ -14,7 +14,9 @@ import {
   ServerRequestContext,
 } from '../middlewares/errorAndSecurity.middleware';
 import { TradeLinkRepositoryStore } from '../repositories/domain.repositories';
+import type { AuthRepositoryPersistenceState } from '../repositories/domain.repositories';
 import { TradeLinkRedisManager } from '../database/redis.client';
+import { TradeLinkPostgresManager } from '../database/prisma.client';
 import {
   calculateFinancialInterest,
   canCreateRoomLiveGeneral,
@@ -38,17 +40,27 @@ import {
   CompanyB2BRecord,
   CompanyInternalPermission,
   CompanyInternalRole,
+  CompanyMemberRecord,
+  CompanyResource,
+  CompanyResourceIds,
+  CompanyResourceScopes,
   CompanyStatus,
+  INTERNAL_ROLE_DEFAULT_PERMISSIONS,
   TRADELINK_ACTOR_SPECIFICATIONS,
 } from '../../services/companyAndAccountEngine';
 import {
+  computeKycCountdown7Days,
   checkMandatoryKycCompletion,
-  encryptAndStoreKycDocument,
   executeKycCronBatch,
-  generateKycPresignedDocumentUrl,
+  getRequiredDocsForDossier,
+  KYC_JURISDICTION_REGISTRY,
   KYC_REQUIRED_DOCUMENTS_BY_PROFILE,
   KycActorProfile,
 } from '../../services/kycEngine';
+import {
+  KycDocumentStorageError,
+  kycDocumentStorageService,
+} from '../../services/integrations/kycDocumentStorage.service';
 import {
   analyzeFileInIsolatedSandbox,
   buildAuditChainFromLogs,
@@ -67,6 +79,9 @@ import {
 } from '../../services/adminAdvancedEngine';
 import {
   AuditLogRecord,
+  AuditLogFilters,
+  AdminAuditEvent,
+  AuditLogSummary,
   BackupRecord,
   SecurityAlertRecord,
   SystemSupervisionMetrics,
@@ -80,10 +95,10 @@ import {
   DayCountBasis,
   IncidentRecord,
   InvoiceRecord,
+  KYCDossier,
   KMSKeyRecord,
   KYCDecisionHistoryRecord,
   KYCJurisdictionConfigRecord,
-  KYCPresignedUrlResponse,
   LoginAttemptRecord,
   OrderRecord,
   ProductItem,
@@ -96,7 +111,6 @@ import {
   ShipmentStatus,
   ShipmentPackageDetail,
   ShipmentAddressDetail,
-  ShipmentGpsLocationRecord,
   IncidentCategory,
   SmartRedirectInfo,
   SupportedLocale,
@@ -173,6 +187,7 @@ import {
   AnalyticsPeriod,
   RoleSpecificAnalytics,
 } from '../../types';
+import { filterAuditEvents, summarizeAuditEvents } from '../../services/auditLogEngine';
 import { SupportEngine } from '../../services/supportEngine';
 import {
   GlobalSearchEngine,
@@ -190,6 +205,7 @@ import {
   StockError,
 } from '../../services/stockEngine';
 import {
+  CentralCatalogEngine,
   defaultCatalogEngine,
   CatalogFilterCriteria,
   CatalogSearchResult,
@@ -229,11 +245,9 @@ import {
   defaultIdempotencyStore,
 } from '../../services/commercialEngine';
 import {
-  INITIAL_SHIPMENT_WAYPOINTS,
   LogisticsEngine,
   LogisticsMissionRecord,
   ProofOfDeliveryData,
-  RouteWaypoint,
   TransportDocumentRecord,
   TransportMode,
   VehicleRecord,
@@ -280,6 +294,11 @@ import {
   defaultB2BMessagingEngine,
   SecureAttachmentManager,
 } from '../../services/messagingEngine';
+import {
+  defaultMessagingAttachmentObjectStore,
+  MessagingAttachmentObjectStore,
+  MessagingAttachmentStorageError,
+} from '../../services/integrations/messagingAttachmentStorage.service';
 
 export interface RegisteredAccountRecord {
   userId: string;
@@ -297,6 +316,8 @@ export interface RegisteredAccountRecord {
   mfaSecretBase32?: string;
   failedLoginAttempts: number;
   lockedUntilMs?: number;
+  lockedAt?: string;             // ISO — set when account is permanently locked (3 failures)
+  lockedPermanently?: boolean;   // true = requires admin unlock, false/undefined = temp lockout
   createdAt: string;
   firstName?: string;
   lastName?: string;
@@ -305,9 +326,15 @@ export interface RegisteredAccountRecord {
   businessAddress?: string;
   city?: string;
   postalCode?: string;
+  sector?: string;
+  website?: string;
+  commercialDescription?: string;
   termsAcceptedAt?: string;
+  termsVersion?: string;
   privacyAcceptedAt?: string;
+  privacyVersion?: string;
   emailVerifiedAt?: string;
+  pendingEmailChange?: { email: string; requestedAt: string };
   phoneVerifiedAt?: string;
   isSuspended?: boolean;
   suspensionReason?: string;
@@ -320,9 +347,74 @@ export interface RegisteredAccountRecord {
   organizationId?: string;
 }
 
+const ONBOARDING_BUSINESS_ROLES = new Set<UserRoleCode>([
+  'CLIENT',
+  'FOURNISSEUR',
+  'TRANSPORTEUR',
+]);
+
+const KYC_REVIEWABLE_STATUSES = new Set<KYCDossier['status']>([
+  'SUBMITTED_IN_TIME_PENDING_REVIEW',
+  'DOCUMENTS_SUBMITTED',
+  'DOCUMENTS_SOUMIS',
+  'UNDER_REVIEW',
+  'EN_VERIFICATION',
+  'COMPLEMENT_REQUESTED',
+  'COMPLEMENT_DEMANDE',
+]);
+
+const KYC_SUSPENDED_STATUSES = new Set<KYCDossier['status']>([
+  'SUSPENDED',
+  'SUSPENDU',
+  'SUSPENDED_J7',
+  'SUSPENDED_J7_UNSUBMITTED',
+]);
+
+function assertKycDecisionTransition(
+  dossier: KYCDossier,
+  decision: 'VALIDATED' | 'REJECTED' | 'COMPLEMENT_REQUESTED' | 'REACTIVATE'
+): void {
+  const allowed =
+    decision === 'REACTIVATE'
+      ? KYC_SUSPENDED_STATUSES.has(dossier.status) || dossier.status === 'COMPLEMENT_REQUESTED'
+      : decision === 'COMPLEMENT_REQUESTED'
+        ? KYC_REVIEWABLE_STATUSES.has(dossier.status) || KYC_SUSPENDED_STATUSES.has(dossier.status)
+        : KYC_REVIEWABLE_STATUSES.has(dossier.status);
+  if (!allowed) {
+    throw new AppError(
+      409,
+      'KYC_INVALID_STATE_TRANSITION',
+      `La décision ${decision} n'est pas autorisée depuis l'état ${dossier.status}.`
+    );
+  }
+}
+
+const KYC_JURISDICTION_ALIASES: Record<string, string> = {
+  ALLEMAGNE: 'DE',
+  EMIRATSARABESUNIS: 'AE',
+  FRANCE: 'FR',
+  GERMANY: 'DE',
+  MAROC: 'MA',
+  MOROCCO: 'MA',
+  SPAIN: 'ES',
+  ESPAGNE: 'ES',
+  UNITEDARABEMIRATES: 'AE',
+};
+
+function resolveKycJurisdiction(country: string): string {
+  const normalizedCountry = country
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z]/g, '')
+    .toUpperCase();
+  const jurisdiction = KYC_JURISDICTION_ALIASES[normalizedCountry] ?? normalizedCountry;
+  return KYC_JURISDICTION_REGISTRY[jurisdiction] ? jurisdiction : 'INTL';
+}
+
 export interface PhoneOtpChallengeRecord {
   phone: string;
-  code: string;
+  codeHash: string;
   purpose: 'REGISTRATION_PHONE_VERIFICATION';
   expiresAtMs: number;
   attemptsRemaining: number;
@@ -331,11 +423,14 @@ export interface PhoneOtpChallengeRecord {
 
 export interface OtpChallengeRecord {
   email: string;
-  code: string;
-  purpose: 'REGISTRATION_VERIFICATION' | 'LOGIN_VERIFICATION';
+  userId?: string;
+  codeHash: string;
+  purpose: 'REGISTRATION_VERIFICATION' | 'PASSWORD_RESET' | 'LOGIN_VERIFICATION' | 'EMAIL_CHANGE_VERIFICATION';
   expiresAtMs: number;
   attemptsRemaining: number;
   consumed: boolean;
+  resendCount: number;
+  lastResendAtMs: number;
 }
 
 export interface RefreshTokenRecord {
@@ -354,6 +449,11 @@ export interface PasswordResetTokenRecord {
   userId: string;
   expiresAtMs: number;
   used: boolean;
+  // OTP-based reset (6 digits) replaces bare token when present
+  otpCode?: string;
+  otpExpiresAtMs?: number;
+  otpConsumed?: boolean;
+  otpAttempts?: number;
 }
 
 export interface UserDeviceRecord {
@@ -368,6 +468,34 @@ export interface UserDeviceRecord {
   lastActiveAt: string;
 }
 
+export interface AuthServicePersistenceState {
+  accounts: RegisteredAccountRecord[];
+  otpChallenges: OtpChallengeRecord[];
+  phoneOtpChallenges: PhoneOtpChallengeRecord[];
+  refreshTokens: RefreshTokenRecord[];
+  resetTokens: PasswordResetTokenRecord[];
+  devices: UserDeviceRecord[];
+}
+
+export interface TradeLinkAuthPersistenceSnapshot {
+  version: 1;
+  service: AuthServicePersistenceState;
+  repository: AuthRepositoryPersistenceState;
+}
+
+type CatalogProductCreateInput = Omit<
+  Partial<ProductItem>,
+  'id' | 'supplierId' | 'supplierName' | 'organizationId' | 'status' | 'isPublished' | 'createdAt' | 'updatedAt' | 'publishedAt'
+> &
+  Pick<
+    ProductItem,
+    'sku' | 'category' | 'name' | 'description' | 'unitPrice' | 'currency' | 'unit' |
+    'stockAvailable' | 'originCountry' | 'incoterm' | 'leadTimeDays'
+  > & {
+    supplierId?: string;
+    supplierName?: string;
+  };
+
 export class TradeLinkDomainServices {
   private readonly accountsByEmail = new Map<string, RegisteredAccountRecord>();
   private readonly otpChallenges = new Map<string, OtpChallengeRecord>();
@@ -376,9 +504,15 @@ export class TradeLinkDomainServices {
   private readonly resetTokens = new Map<string, PasswordResetTokenRecord>();
   private readonly devicesById = new Map<string, UserDeviceRecord>();
   private readonly processedStripeEventIds = new Set<string>();
-  private readonly companyEngine = new B2BCompanyManagementEngine();
+  private readonly companyEngine: B2BCompanyManagementEngine;
 
-  constructor(private readonly repo: TradeLinkRepositoryStore) {
+  constructor(
+    private readonly repo: TradeLinkRepositoryStore,
+    private readonly messagingAttachmentObjectStore: MessagingAttachmentObjectStore =
+      defaultMessagingAttachmentObjectStore
+  ) {
+    this.companyEngine = new B2BCompanyManagementEngine(this.repo.getCompanyProfiles());
+
     // Provisionnement initial des comptes de démonstration/test uniquement hors production
     if (process.env.NODE_ENV !== 'production') {
       this.seedProvisionedAccounts();
@@ -398,6 +532,262 @@ export class TradeLinkDomainServices {
       if (!existing) {
         this.repo.saveNotification(notif);
       }
+    });
+  }
+
+  private dispatchKycNotification(params: {
+    userId: string;
+    milestone:
+      | 'DOCUMENT_UPLOADED'
+      | 'SUBMITTED'
+      | 'VALIDATED'
+      | 'REJECTED'
+      | 'COMPLEMENT_REQUESTED'
+      | 'REACTIVATED'
+      | 'J+1'
+      | 'J+3'
+      | 'J+5'
+      | 'J+6'
+      | 'J+7';
+    reason?: string;
+    daysRemaining?: number;
+  }): boolean {
+    const notification = defaultNotificationDispatcher.createKycNotification(params);
+    notification.channels = ['IN_APP'];
+    const result = defaultNotificationDispatcher.dispatch({
+      notification,
+      preferences: this.repo.getNotificationPreferences(params.userId),
+    });
+    return result.dispatchedChannels.some(
+      (channel) => channel.channel === 'IN_APP' && channel.status === 'DELIVERED'
+    );
+  }
+
+  private dispatchAccountUnfrozenNotification(params: { userId: string; email: string }): void {
+    const notification: NotificationRecord = {
+    id: `auth-account-unfrozen-${crypto.randomBytes(12).toString('hex')}`,
+    userId: params.userId,
+    category: 'SÉCURITÉ',
+    priority: 'HIGH',
+    title: 'Votre compte TradeLink a été débloqué',
+    body: 'Un administrateur a rétabli l’accès à votre compte. Si vous n’êtes pas à l’origine de cette demande, contactez l’administration.',
+    channels: ['IN_APP'],
+    isRead: false,
+    createdAt: new Date().toISOString(),
+    };
+
+    this.repo.saveNotification(notification);
+    if (process.env.NODE_ENV !== 'production') return;
+
+    void defaultNotificationDispatcher
+    .dispatchAsync({
+      notification: { ...notification, channels: ['EMAIL'] },
+      recipientEmail: params.email,
+    })
+    .then((result) => {
+      if (result.dispatchedChannels.some((channel) => channel.channel === 'EMAIL' && channel.status === 'FAILED')) {
+        console.error('[auth-email] Account unlock notification delivery failed', { userId: params.userId });
+      }
+    })
+    .catch(() => {
+      console.error('[auth-email] Account unlock notification delivery failed', { userId: params.userId });
+    });
+  }
+
+  private persistCompanyProfiles(): void {
+    this.repo.saveCompanyProfiles(this.companyEngine.exportCompanyRecords());
+  }
+
+  public exportAuthPersistenceSnapshot(): TradeLinkAuthPersistenceSnapshot {
+    const accounts = Array.from(this.accountsByEmail.values());
+    const accountOrganizationIds = new Set(
+      accounts.map((account) => account.organizationId).filter((organizationId): organizationId is string => Boolean(organizationId))
+    );
+    const repository = this.repo.exportAuthPersistenceState();
+    return structuredClone({
+      version: 1 as const,
+      service: {
+        accounts,
+        otpChallenges: Array.from(this.otpChallenges.values()),
+        phoneOtpChallenges: Array.from(this.phoneOtpChallenges.values()),
+        refreshTokens: Array.from(this.refreshTokens.values()),
+        resetTokens: Array.from(this.resetTokens.values()),
+        devices: Array.from(this.devicesById.values()),
+      },
+      repository: {
+        ...repository,
+        organizations: repository.organizations.filter((organization) =>
+          accountOrganizationIds.has(organization.id)
+        ),
+      },
+    });
+  }
+
+  public restoreAuthPersistenceSnapshot(snapshot: TradeLinkAuthPersistenceSnapshot): void {
+    if (snapshot.version !== 1) {
+      throw new AppError(500, 'AUTH_STATE_VERSION_UNSUPPORTED', 'Version de persistance auth non prise en charge.');
+    }
+
+    this.accountsByEmail.clear();
+    for (const account of snapshot.service.accounts) {
+      this.accountsByEmail.set(account.email.trim().toLowerCase(), structuredClone(account));
+    }
+    this.otpChallenges.clear();
+    for (const challenge of snapshot.service.otpChallenges) {
+      this.otpChallenges.set(`${challenge.email}:${challenge.purpose}`, structuredClone(challenge));
+    }
+    this.phoneOtpChallenges.clear();
+    for (const challenge of snapshot.service.phoneOtpChallenges) {
+      this.phoneOtpChallenges.set(challenge.phone, structuredClone(challenge));
+    }
+    this.refreshTokens.clear();
+    for (const token of snapshot.service.refreshTokens) {
+      this.refreshTokens.set(token.token, structuredClone(token));
+    }
+    this.resetTokens.clear();
+    for (const token of snapshot.service.resetTokens) {
+      this.resetTokens.set(token.token, structuredClone(token));
+    }
+    this.devicesById.clear();
+    for (const device of snapshot.service.devices) {
+      this.devicesById.set(device.id, structuredClone(device));
+    }
+    this.repo.restoreAuthPersistenceState(snapshot.repository);
+  }
+
+  private hashOtpCode(
+    subject: string,
+    purpose: OtpChallengeRecord['purpose'] | PhoneOtpChallengeRecord['purpose'],
+    code: string
+  ): string {
+    return crypto
+      .createHmac('sha256', getServiceHmacSecret('JWT_SECRET'))
+      .update(`${subject}:${purpose}:${code.trim()}`)
+      .digest('hex');
+  }
+
+  private isOtpCodeHashValid(
+    subject: string,
+    purpose: OtpChallengeRecord['purpose'] | PhoneOtpChallengeRecord['purpose'],
+    codeHash: string,
+    code: string
+  ): boolean {
+    const expected = Buffer.from(codeHash, 'hex');
+    const actual = Buffer.from(this.hashOtpCode(subject, purpose, code), 'hex');
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  }
+
+  private isOtpCodeValid(challenge: OtpChallengeRecord, code: string): boolean {
+    return this.isOtpCodeHashValid(challenge.email, challenge.purpose, challenge.codeHash, code);
+  }
+
+  private ensureAuthEmailDeliveryConfigured(): void {
+    if (
+      process.env.NODE_ENV === 'production' &&
+      !defaultNotificationDispatcher.getEmailTransport().isConfigured()
+    ) {
+      throw new AppError(
+        503,
+        'AUTH_EMAIL_DELIVERY_UNAVAILABLE',
+        'Le service de vérification par e-mail est momentanément indisponible.'
+      );
+    }
+  }
+
+  private dispatchAuthOtpEmail(params: {
+    userId: string;
+    email: string;
+    purpose: 'REGISTRATION_VERIFICATION' | 'PASSWORD_RESET' | 'EMAIL_CHANGE_VERIFICATION';
+    code: string;
+  }): void {
+    if (process.env.NODE_ENV !== 'production') return;
+
+    const isRegistration = params.purpose === 'REGISTRATION_VERIFICATION';
+    const isEmailChange = params.purpose === 'EMAIL_CHANGE_VERIFICATION';
+    const notification: NotificationRecord = {
+      id: `auth-otp-${crypto.randomBytes(12).toString('hex')}`,
+      userId: params.userId,
+      category: 'SÉCURITÉ',
+      priority: 'HIGH',
+      title: isRegistration
+        ? 'Vérification de votre adresse e-mail'
+        : isEmailChange
+          ? 'Confirmation de votre nouvelle adresse e-mail'
+          : 'Code de réinitialisation du mot de passe',
+      body: isRegistration
+        ? `Votre code de vérification TradeLink est : ${params.code}. Il expire dans 10 minutes.`
+        : isEmailChange
+          ? `Votre code de confirmation TradeLink est : ${params.code}. Il expire dans 10 minutes.`
+          : `Votre code de réinitialisation TradeLink est : ${params.code}. Il expire dans 10 minutes.`,
+      channels: ['EMAIL'],
+      isRead: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    void defaultNotificationDispatcher
+      .dispatchAsync({ notification, recipientEmail: params.email })
+      .then((result) => {
+        if (result.dispatchedChannels.some((channel) => channel.channel === 'EMAIL' && channel.status === 'FAILED')) {
+          console.error('[auth-email] OTP delivery failed', { userId: params.userId, purpose: params.purpose });
+        }
+      })
+      .catch(() => {
+        console.error('[auth-email] OTP delivery failed', { userId: params.userId, purpose: params.purpose });
+      });
+  }
+
+  private createScopedCatalogEngine(): CentralCatalogEngine {
+    const snapshot = this.repo.getSnapshot();
+    return new CentralCatalogEngine(
+      this.repo.listCatalogCategories(true),
+      snapshot.products.filter((product) => !product.deletedAt)
+    );
+  }
+
+  private recordCatalogAudit(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    action: string;
+    targetType: 'CATALOG_PRODUCT' | 'CATALOG_CATEGORY';
+    targetId: string;
+    details: string;
+    correlationId: string;
+    ipAddress: string;
+    beforeState?: Record<string, unknown>;
+    afterState?: Record<string, unknown>;
+    metadata?: Record<string, unknown>;
+    result?: 'SUCCESS' | 'DENIED' | 'WARNING' | 'FAILURE' | 'PARTIAL';
+  }): void {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `audit-catalog-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: new Date().toISOString(),
+        actorName: params.actor.companyName || params.actor.email,
+        actorRole: params.actor.role,
+        actorId: params.actor.id,
+        actorType: params.actor.role === 'ADMIN' ? 'ADMIN' : 'USER',
+        organizationId,
+        action: params.action,
+        targetType: params.targetType,
+        targetId: params.targetId,
+        result: params.result || 'SUCCESS',
+        correlationId: params.correlationId,
+        ipAddress: params.ipAddress || 'NOT_COLLECTED',
+        category: 'MARKETPLACE',
+        severity: params.result === 'FAILURE' || params.result === 'DENIED' ? 'WARNING' : 'INFO',
+        details: params.details,
+        beforeState: params.beforeState,
+        afterState: params.afterState,
+        metadata: params.metadata,
+      });
+    });
+  }
+
+  private persistCatalogProduct(product: ProductItem): void {
+    this.repo.executeTransaction((tx) => {
+      const index = tx.products.findIndex((entry) => entry.id === product.id && !entry.deletedAt);
+      if (index < 0) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${product.id}" introuvable.`);
+      tx.products[index] = { ...tx.products[index], ...product };
     });
   }
 
@@ -444,6 +834,35 @@ export class TradeLinkDomainServices {
     }
     const comp = this.companyEngine.findCompanyByUserId(actor.id, actor.email);
     return comp?.id;
+  }
+
+  private promoteKycApprovedAccount(account: RegisteredAccountRecord): boolean {
+    if (
+      !account.emailVerified ||
+      account.kycStatus !== 'VALIDATED' ||
+      !ONBOARDING_BUSINESS_ROLES.has(account.requestedRole) ||
+      (account.role !== 'VISITEUR' && account.role !== account.requestedRole)
+    ) {
+      return false;
+    }
+
+    const roleChanged = account.role !== account.requestedRole;
+    if (account.organizationId) {
+      const organization = this.repo.findOrganizationById(account.organizationId);
+      if (organization && organization.status !== 'ACTIVE') {
+        this.repo.upsertOrganization({
+          ...organization,
+          status: 'ACTIVE',
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    account.role = account.requestedRole;
+    if (roleChanged) {
+      revokeUserActiveSession(account.userId);
+    }
+    return roleChanged;
   }
 
   private seedProvisionedAccounts(): void {
@@ -607,31 +1026,26 @@ export class TradeLinkDomainServices {
     fullName?: string;
     firstName?: string;
     lastName?: string;
-    companyName: string;
+    companyName?: string;
     taxId?: string;
     country: string;
     phone?: string;
     businessAddress?: string;
     city?: string;
     postalCode?: string;
+    sector?: string;
+    website?: string;
+    commercialDescription?: string;
     requestedRole?: string;
     termsAccepted?: boolean;
     privacyAccepted?: boolean;
     correlationId: string;
     ipAddress: string;
   }) {
+    this.ensureAuthEmailDeliveryConfigured();
     const normalizedEmail = params.email.trim().toLowerCase();
     if (!normalizedEmail.includes('@')) {
       throw new AppError(400, 'VALIDATION_INVALID_EMAIL', 'Adresse email professionnelle invalide.');
-    }
-
-    // Règle stricte : Acceptation obligatoire des conditions générales et de la politique de confidentialité
-    if (params.termsAccepted === false || params.privacyAccepted === false) {
-      throw new AppError(
-        400,
-        'TERMS_ACCEPTANCE_REQUIRED',
-        'L’acceptation expresse des Conditions Générales d’Utilisation et de la Politique de Confidentialité est obligatoire pour créer un compte TRADELINK.'
-      );
     }
 
     // Règle stricte : L'Administrateur est provisionné manuellement uniquement
@@ -682,6 +1096,15 @@ export class TradeLinkDomainServices {
       );
     }
 
+    // Règle stricte : Acceptation obligatoire des conditions générales et de la politique de confidentialité
+    if (params.termsAccepted !== true || params.privacyAccepted !== true) {
+      throw new AppError(
+        400,
+        'TERMS_ACCEPTANCE_REQUIRED',
+        'L’acceptation expresse des Conditions Générales d’Utilisation et de la Politique de Confidentialité est obligatoire pour créer un compte TRADELINK.'
+      );
+    }
+
     if (!params.password || params.password.length < 10) {
       throw new AppError(
         400,
@@ -695,8 +1118,6 @@ export class TradeLinkDomainServices {
     }
 
     const userId = `usr-vis-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
-    const orgId = `org-${userId}`;
-    const passwordHashArgon2id = hashPasswordArgon2id(params.password);
     const targetRole: UserRoleCode =
       params.requestedRole === 'FOURNISSEUR'
         ? 'FOURNISSEUR'
@@ -704,23 +1125,34 @@ export class TradeLinkDomainServices {
         ? 'TRANSPORTEUR'
         : 'CLIENT';
 
+    const organizationName = params.companyName?.trim() || null;
+    if (targetRole !== 'CLIENT' && !organizationName) {
+      throw new AppError(400, 'ORGANIZATION_NAME_REQUIRED', 'Une raison sociale est obligatoire pour ce type de compte.');
+    }
+    const passwordHashArgon2id = hashPasswordArgon2id(params.password);
+
     const resolvedFullName = (
       params.fullName ?? `${params.firstName ?? ''} ${params.lastName ?? ''}`
-    ).trim() || params.companyName.trim();
+    ).trim() || organizationName || params.email.trim();
 
     const nowIso = new Date().toISOString();
+    const termsVersion = process.env.TERMS_VERSION?.trim() || 'v1';
+    const privacyVersion = process.env.PRIVACY_VERSION?.trim() || 'v1';
+    const orgId = organizationName ? `org-${userId}` : undefined;
 
-    this.repo.upsertOrganization({
-      id: orgId,
-      name: params.companyName.trim(),
-      slug: `${params.companyName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'org'}-${userId}`,
-      type: targetRole === 'FOURNISSEUR' ? 'SUPPLIER' : targetRole === 'TRANSPORTEUR' ? 'CARRIER' : 'BUYER',
-      status: 'PENDING_KYC',
-      country: params.country.trim().slice(0, 8) || 'MA',
-      taxId: params.taxId?.trim() ?? null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    });
+    if (orgId && organizationName) {
+      this.repo.upsertOrganization({
+        id: orgId,
+        name: organizationName,
+        slug: `${organizationName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'org'}-${userId}`,
+        type: targetRole === 'FOURNISSEUR' ? 'SUPPLIER' : targetRole === 'TRANSPORTEUR' ? 'CARRIER' : 'BUYER',
+        status: 'PENDING_KYC',
+        country: params.country.trim().slice(0, 8) || 'MA',
+        taxId: params.taxId?.trim() || null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
 
     // Le demandeur démarre à l'état pré-client VISITEUR jusqu'à vérification OTP et approbation
     const record: RegisteredAccountRecord = {
@@ -729,14 +1161,17 @@ export class TradeLinkDomainServices {
       fullName: resolvedFullName,
       firstName: params.firstName?.trim(),
       lastName: params.lastName?.trim(),
-      companyName: params.companyName.trim(),
-      taxId: params.taxId?.trim() ?? 'ICE-EN-ATTENTE',
+      companyName: organizationName ?? '',
+      taxId: params.taxId?.trim() ?? '',
       country: params.country.trim(),
       phone: params.phone?.trim(),
       phoneVerified: false,
       businessAddress: params.businessAddress?.trim(),
       city: params.city?.trim(),
       postalCode: params.postalCode?.trim(),
+      sector: params.sector?.trim(),
+      website: params.website?.trim(),
+      commercialDescription: params.commercialDescription?.trim(),
       role: 'VISITEUR',
       requestedRole: targetRole,
       passwordHashArgon2id,
@@ -747,20 +1182,31 @@ export class TradeLinkDomainServices {
       companyId: orgId,
       organizationId: orgId,
       termsAcceptedAt: nowIso,
+      termsVersion,
       privacyAcceptedAt: nowIso,
+      privacyVersion,
       createdAt: nowIso,
     };
 
     this.accountsByEmail.set(normalizedEmail, record);
 
     const otpCode = String(crypto.randomInt(100000, 1000000));
-    this.otpChallenges.set(normalizedEmail, {
+    const otpKey = `${normalizedEmail}:REGISTRATION_VERIFICATION`;
+    this.otpChallenges.set(otpKey, {
       email: normalizedEmail,
-      code: otpCode,
+      codeHash: this.hashOtpCode(normalizedEmail, 'REGISTRATION_VERIFICATION', otpCode),
       purpose: 'REGISTRATION_VERIFICATION',
       expiresAtMs: Date.now() + 10 * 60 * 1000, // 10 minutes
       attemptsRemaining: 5,
       consumed: false,
+      resendCount: 0,
+      lastResendAtMs: 0,
+    });
+    this.dispatchAuthOtpEmail({
+      userId,
+      email: normalizedEmail,
+      purpose: 'REGISTRATION_VERIFICATION',
+      code: otpCode,
     });
 
     let phoneOtpCode: string | undefined;
@@ -769,7 +1215,7 @@ export class TradeLinkDomainServices {
       phoneOtpCode = String(crypto.randomInt(100000, 1000000));
       this.phoneOtpChallenges.set(normalizedPhone, {
         phone: normalizedPhone,
-        code: phoneOtpCode,
+        codeHash: this.hashOtpCode(normalizedPhone, 'REGISTRATION_PHONE_VERIFICATION', phoneOtpCode),
         purpose: 'REGISTRATION_PHONE_VERIFICATION',
         expiresAtMs: Date.now() + 10 * 60 * 1000,
         attemptsRemaining: 5,
@@ -777,10 +1223,53 @@ export class TradeLinkDomainServices {
       });
     }
 
+    const kycActorType: KycActorProfile =
+      targetRole === 'FOURNISSEUR'
+        ? 'FOURNISSEUR'
+        : targetRole === 'TRANSPORTEUR'
+        ? 'TRANSPORTEUR'
+        : 'CLIENT';
+    const kycDeadline = new Date(nowIso);
+    kycDeadline.setUTCDate(kycDeadline.getUTCDate() + 7);
+    const initialKycDossier: KYCDossier = {
+      id: `kyc-${userId}`,
+      userId,
+      organizationId: orgId,
+      userName: resolvedFullName,
+      companyName: organizationName ?? resolvedFullName,
+      actorType: kycActorType,
+      jurisdiction: resolveKycJurisdiction(params.country),
+      status: 'PENDING_SUBMISSION',
+      startedAt: nowIso,
+      deadlineAt: kycDeadline.toISOString(),
+      daysElapsed: 0,
+      daysRemaining: 7,
+      remindersSent: [],
+      businessAddress: record.businessAddress,
+      city: record.city,
+      postalCode: record.postalCode,
+      documents: [],
+      adminComments: [],
+      history: [
+        {
+          id: `khist-${userId}-registered`,
+          timestamp: nowIso,
+          actorName: normalizedEmail,
+          actorRole: 'VISITEUR',
+          action: 'DOSSIER_INITIALIZED',
+          summary: 'Dossier KYC initialisé lors de l’inscription.',
+        },
+      ],
+    };
+
     this.repo.executeTransaction((tx) => {
+      tx.kycDossiers.unshift({
+        ...initialKycDossier,
+        ...(orgId ? { organizationId: orgId } : {}),
+      });
       tx.auditLogs.unshift({
         id: `aud-${Date.now()}`,
-        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        timestamp: nowIso.replace('T', ' ').slice(0, 19),
         actorName: normalizedEmail,
         actorRole: 'VISITEUR',
         action: 'AUTH_VISITOR_REGISTERED_ARGON2ID',
@@ -789,7 +1278,7 @@ export class TradeLinkDomainServices {
         result: 'SUCCESS',
         correlationId: params.correlationId,
         ipAddress: params.ipAddress,
-        details: `Demande de compte Visiteur créée (${record.companyName}) avec hash Argon2id et OTP émis. Orientation KYC J+7.`,
+        details: `Demande de compte Visiteur créée (${organizationName ?? resolvedFullName}) avec hash Argon2id et OTP émis. Versions acceptées : CGU ${termsVersion}, Confidentialité ${privacyVersion}. Orientation KYC J+7.`,
       });
     });
 
@@ -805,7 +1294,9 @@ export class TradeLinkDomainServices {
       kycStatus: record.kycStatus,
       kycDaysRemaining: 7,
       termsAcceptedAt: record.termsAcceptedAt,
+      termsVersion: record.termsVersion,
       privacyAcceptedAt: record.privacyAcceptedAt,
+      privacyVersion: record.privacyVersion,
       passwordHashAlgorithm: 'Argon2id (v=19, m=65536, t=3, p=4)',
       otpIssued: true,
       otpExpiresInSeconds: 600,
@@ -819,12 +1310,12 @@ export class TradeLinkDomainServices {
   public verifyOtpChallenge(params: {
     email: string;
     code: string;
-    approveClientOnboarding?: boolean;
     correlationId: string;
     ipAddress: string;
   }) {
     const normalizedEmail = params.email.trim().toLowerCase();
-    const challenge = this.otpChallenges.get(normalizedEmail);
+    const challengeKey = `${normalizedEmail}:REGISTRATION_VERIFICATION`;
+    const challenge = this.otpChallenges.get(challengeKey);
     if (!challenge || challenge.consumed) {
       throw new AppError(400, 'OTP_CHALLENGE_NOT_FOUND', 'Aucun code OTP actif pour cet email.');
     }
@@ -841,7 +1332,7 @@ export class TradeLinkDomainServices {
       );
     }
 
-    if (challenge.code !== params.code.trim()) {
+    if (!this.isOtpCodeValid(challenge, params.code)) {
       challenge.attemptsRemaining -= 1;
       if (challenge.attemptsRemaining <= 0) {
         throw new AppError(
@@ -863,22 +1354,13 @@ export class TradeLinkDomainServices {
       throw new AppError(404, 'USER_NOT_FOUND', 'Compte utilisateur introuvable.');
     }
 
-    account.emailVerified = true;
-    account.emailVerifiedAt = new Date().toISOString();
-    if (params.approveClientOnboarding !== false) {
-      account.role = account.requestedRole;
-      account.kycStatus = 'SUBMITTED';
-      if (account.organizationId) {
-        const existingOrg = this.repo.findOrganizationById(account.organizationId);
-        if (existingOrg) {
-          this.repo.upsertOrganization({
-            ...existingOrg,
-            status: 'ACTIVE',
-            updatedAt: new Date().toISOString(),
-          });
-        }
-      }
-    }
+    const emailVerifiedAt = new Date().toISOString();
+    const nextKycStatus =
+      account.kycStatus === 'PENDING_OTP' ? 'SUBMITTED' : account.kycStatus;
+    const willPromote =
+      account.kycStatus === 'VALIDATED' &&
+      ONBOARDING_BUSINESS_ROLES.has(account.requestedRole) &&
+      account.role === 'VISITEUR';
 
     this.repo.executeTransaction((tx) => {
       tx.auditLogs.unshift({
@@ -892,8 +1374,42 @@ export class TradeLinkDomainServices {
         result: 'SUCCESS',
         correlationId: params.correlationId,
         ipAddress: params.ipAddress,
-        details: `OTP vérifié ; statut du compte promu vers ${account.role} (KYC: ${account.kycStatus}).`,
+        details:
+          !willPromote
+            ? `Email vérifié par OTP ; rôle métier maintenu en attente de validation KYC (${nextKycStatus}).`
+            : `Email vérifié par OTP ; rôle métier actif après validation KYC (${account.requestedRole}).`,
       });
+      if (willPromote) {
+        tx.auditLogs.unshift({
+          id: `aud-role-${Date.now()}`,
+          timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+          actorName: normalizedEmail,
+          actorRole: account.requestedRole,
+          action: 'AUTH_ROLE_ASSIGNED_AFTER_KYC_APPROVAL',
+          targetType: 'User',
+          targetId: account.userId,
+          result: 'SUCCESS',
+          correlationId: params.correlationId,
+          ipAddress: params.ipAddress,
+          details: `Rôle ${account.requestedRole} attribué après vérification e-mail et validation KYC.`,
+        });
+      }
+    });
+    account.emailVerified = true;
+    account.emailVerifiedAt = emailVerifiedAt;
+    account.kycStatus = nextKycStatus;
+    this.promoteKycApprovedAccount(account);
+
+    // Persist activation notification to Prisma (fire-and-forget)
+    this.persistNotificationAsync({
+      userId: account.userId,
+      category: 'AUTH',
+      priority: 'NORMAL',
+      title: 'Email vérifié — Compte activé',
+      message: `Votre email ${account.email} a été vérifié avec succès. Votre compte TradeLink est maintenant actif.`,
+      actionUrl: `/${(account.role || 'CLIENT').toLowerCase()}/dashboard`,
+      channels: ['IN_APP', 'EMAIL'],
+      dedupeKey: `otp-verified:${account.userId}`,
     });
 
     return {
@@ -931,7 +1447,12 @@ export class TradeLinkDomainServices {
       );
     }
 
-    if (challenge.code !== params.code.trim()) {
+    if (!this.isOtpCodeHashValid(
+      challenge.phone,
+      challenge.purpose,
+      challenge.codeHash,
+      params.code
+    )) {
       challenge.attemptsRemaining -= 1;
       throw new AppError(
         400,
@@ -992,18 +1513,37 @@ export class TradeLinkDomainServices {
 
     const normalizedEmail = params.email.trim().toLowerCase();
     const account = this.accountsByEmail.get(normalizedEmail);
+    const userAgent = params.userAgent ?? 'Mozilla/5.0 TradeLink-Client/6.0';
 
     if (!account) {
       this.repo.recordLoginAttempt({
         userId: 'UNKNOWN',
         emailAttempted: normalizedEmail,
         ipAddress: params.ipAddress,
-        userAgent: params.userAgent ?? 'Mozilla/5.0 TradeLink-Client/6.0',
+        userAgent,
         isSuccess: false,
         failureReason: 'AUTH_INVALID_CREDENTIALS',
         correlationId: params.correlationId,
       });
       throw new AppError(401, 'AUTH_INVALID_CREDENTIALS', 'Identifiants invalides.');
+    }
+
+    // Vérification email non confirmée (kycStatus PENDING_OTP = email non vérifié)
+    if (!account.emailVerified || account.kycStatus === 'PENDING_OTP') {
+      this.repo.recordLoginAttempt({
+        userId: account.userId,
+        emailAttempted: normalizedEmail,
+        ipAddress: params.ipAddress,
+        userAgent,
+        isSuccess: false,
+        failureReason: 'AUTH_EMAIL_NOT_VERIFIED',
+        correlationId: params.correlationId,
+      });
+      throw new AppError(
+        403,
+        'AUTH_EMAIL_NOT_VERIFIED',
+        'Votre adresse e-mail n\'est pas encore vérifiée. Vérifiez votre boîte de réception et saisissez le code OTP reçu.'
+      );
     }
 
     // Vérification compte suspendu
@@ -1012,7 +1552,7 @@ export class TradeLinkDomainServices {
         userId: account.userId,
         emailAttempted: normalizedEmail,
         ipAddress: params.ipAddress,
-        userAgent: params.userAgent ?? 'Mozilla/5.0 TradeLink-Client/6.0',
+        userAgent,
         isSuccess: false,
         failureReason: 'AUTH_ACCOUNT_SUSPENDED',
         correlationId: params.correlationId,
@@ -1024,14 +1564,67 @@ export class TradeLinkDomainServices {
       );
     }
 
-    // Contrôle Brute-Force + Migration ancien hash + Argon2id obligatoire
+    const sourceAttempts = this.repo.getLoginAttempts(account.userId).filter(
+      (attempt) => attempt.ipAddress === params.ipAddress && attempt.userAgent === userAgent
+    );
+    const sourceFailureCutoff = Date.now() - 15 * 60 * 1000;
+    const latestSourceSuccessIndex = sourceAttempts.findIndex((attempt) => attempt.isSuccess);
+    const consecutiveSourceFailures = sourceAttempts
+      .slice(0, latestSourceSuccessIndex < 0 ? undefined : latestSourceSuccessIndex)
+      .filter(
+        (attempt) =>
+          !attempt.isSuccess &&
+          ['AUTH_INVALID_CREDENTIALS', 'AUTH_SOURCE_RATE_LIMITED'].includes(attempt.failureReason ?? '') &&
+          new Date(attempt.attemptedAt).getTime() >= sourceFailureCutoff
+      ).length;
+    const trustedLoginSource = sourceAttempts.some(
+      (attempt) =>
+        attempt.isSuccess &&
+        Date.now() - new Date(attempt.attemptedAt).getTime() <= 90 * 24 * 60 * 60 * 1000
+    );
+
+    // Contrôle Brute-Force + Gel permanent (3 erreurs) + Migration ancien hash + Argon2id obligatoire
     {
+      // Gel permanent (lockedPermanently) — nécessite déblocage admin
+      if (account.lockedPermanently) {
+        this.repo.recordLoginAttempt({
+          userId: account.userId,
+          emailAttempted: normalizedEmail,
+          ipAddress: params.ipAddress,
+          userAgent,
+          isSuccess: false,
+          failureReason: 'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE',
+          correlationId: params.correlationId,
+        });
+        this.repo.executeTransaction((tx) => {
+          tx.auditLogs.unshift({
+            id: `aud-${Date.now()}`,
+            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+            actorName: normalizedEmail,
+            actorRole: account.role,
+            action: 'AUTH_LOGIN_BLOCKED_FROZEN',
+            targetType: 'User',
+            targetId: account.userId,
+            result: 'DENIED',
+            correlationId: params.correlationId,
+            ipAddress: params.ipAddress,
+            details: `Tentative de connexion sur compte gelé (${account.failedLoginAttempts} erreurs). Déblocage admin requis.`,
+          });
+        });
+        throw new AppError(
+          403,
+          'AUTH_ACCOUNT_FROZEN',
+          'Votre compte a été temporairement gelé pour des raisons de sécurité. Contactez l\'administrateur TradeLink pour le déblocage.'
+        );
+      }
+
+      // Lockout temporaire résiduel (ne devrait pas rester si lockedPermanently=true, garde de sécurité)
       if (account.lockedUntilMs && Date.now() < account.lockedUntilMs) {
         this.repo.recordLoginAttempt({
           userId: account.userId,
           emailAttempted: normalizedEmail,
           ipAddress: params.ipAddress,
-          userAgent: params.userAgent ?? 'Mozilla/5.0 TradeLink-Client/6.0',
+          userAgent,
           isSuccess: false,
           failureReason: 'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE',
           correlationId: params.correlationId,
@@ -1052,9 +1645,26 @@ export class TradeLinkDomainServices {
           });
         });
         throw new AppError(
+          403,
+          'AUTH_ACCOUNT_FROZEN',
+          'Votre compte a été temporairement gelé pour des raisons de sécurité. Contactez l\'administrateur TradeLink pour le déblocage.'
+        );
+      }
+
+      if (!trustedLoginSource && consecutiveSourceFailures >= 3) {
+        this.repo.recordLoginAttempt({
+          userId: account.userId,
+          emailAttempted: normalizedEmail,
+          ipAddress: params.ipAddress,
+          userAgent,
+          isSuccess: false,
+          failureReason: 'AUTH_SOURCE_RATE_LIMITED',
+          correlationId: params.correlationId,
+        });
+        throw new AppError(
           429,
-          'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE',
-          'Compte temporairement verrouillé suite à 5 tentatives de connexion infructueuses (15 minutes).'
+          'AUTH_SOURCE_RATE_LIMITED',
+          'Trop de tentatives depuis cet appareil. Réessayez plus tard ou utilisez un appareil déjà associé à votre compte.'
         );
       }
 
@@ -1102,40 +1712,83 @@ export class TradeLinkDomainServices {
 
       const validPassword = verifyPasswordArgon2id(params.password, account.passwordHashArgon2id);
       if (!validPassword) {
-        account.failedLoginAttempts += 1;
-        const willLock = account.failedLoginAttempts >= 5;
+        if (trustedLoginSource) {
+          account.failedLoginAttempts += 1;
+        }
+        const nextSourceFailures = consecutiveSourceFailures + 1;
+        const willFreeze = trustedLoginSource && account.failedLoginAttempts >= 3;
+        const willThrottleSource = !trustedLoginSource && nextSourceFailures >= 3;
 
         this.repo.recordLoginAttempt({
           userId: account.userId,
           emailAttempted: normalizedEmail,
           ipAddress: params.ipAddress,
-          userAgent: params.userAgent ?? 'Mozilla/5.0 TradeLink-Client/6.0',
+          userAgent,
           isSuccess: false,
-          failureReason: willLock ? 'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE' : 'AUTH_INVALID_CREDENTIALS',
+          failureReason: willFreeze
+            ? 'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE'
+            : willThrottleSource
+            ? 'AUTH_SOURCE_RATE_LIMITED'
+            : 'AUTH_INVALID_CREDENTIALS',
           correlationId: params.correlationId,
         });
 
-        if (willLock) {
-          account.lockedUntilMs = Date.now() + 15 * 60 * 1000;
+        if (willThrottleSource) {
           this.repo.executeTransaction((tx) => {
             tx.auditLogs.unshift({
               id: `aud-${Date.now()}`,
               timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
               actorName: normalizedEmail,
               actorRole: account.role,
-              action: 'AUTH_BRUTE_FORCE_LOCKOUT',
+              action: 'AUTH_LOGIN_SOURCE_THROTTLED',
               targetType: 'User',
               targetId: account.userId,
               result: 'DENIED',
               correlationId: params.correlationId,
               ipAddress: params.ipAddress,
-              details: `Verrouillage de sécurité déclenché après ${account.failedLoginAttempts} échecs consécutifs.`,
+              details: 'Source de connexion temporairement limitée après trois mots de passe incorrects; le compte reste accessible depuis une source déjà vérifiée.',
             });
           });
           throw new AppError(
             429,
-            'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE',
-            'Sécurité TRADELINK : Votre compte est verrouillé pendant 15 minutes après 5 tentatives infructueuses.'
+            'AUTH_SOURCE_RATE_LIMITED',
+            'Trop de tentatives depuis cet appareil. Réessayez plus tard ou utilisez un appareil déjà associé à votre compte.'
+          );
+        }
+
+        if (willFreeze) {
+          account.lockedPermanently = true;
+          account.lockedAt = new Date().toISOString();
+          this.repo.executeTransaction((tx) => {
+            tx.auditLogs.unshift({
+              id: `aud-${Date.now()}`,
+              timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+              actorName: normalizedEmail,
+              actorRole: account.role,
+              action: 'AUTH_ACCOUNT_FROZEN_BRUTE_FORCE',
+              targetType: 'User',
+              targetId: account.userId,
+              result: 'DENIED',
+              correlationId: params.correlationId,
+              ipAddress: params.ipAddress,
+              details: `Compte gelé définitivement après ${account.failedLoginAttempts} erreurs consécutives. Déblocage par administrateur requis.`,
+            });
+          });
+          // Persist security notification (fire-and-forget)
+          this.persistNotificationAsync({
+            userId: account.userId,
+            category: 'SECURITY',
+            priority: 'HIGH',
+            title: 'Compte gelé — Action requise',
+            message: `Votre compte a été gelé après ${account.failedLoginAttempts} tentatives incorrectes. Contactez l'administrateur TradeLink pour le déblocage.`,
+            actionUrl: '/support/tickets',
+            channels: ['IN_APP', 'EMAIL'],
+            dedupeKey: `account-frozen:${account.userId}`,
+          });
+          throw new AppError(
+            403,
+            'AUTH_ACCOUNT_FROZEN',
+            'Votre compte a été temporairement gelé pour des raisons de sécurité après 3 tentatives incorrectes. Contactez l\'administrateur TradeLink pour le déblocage.'
           );
         }
 
@@ -1151,20 +1804,26 @@ export class TradeLinkDomainServices {
             result: 'DENIED',
             correlationId: params.correlationId,
             ipAddress: params.ipAddress,
-            details: `Échec de mot de passe Argon2id (${account.failedLoginAttempts}/5).`,
+            details: trustedLoginSource
+              ? `Échec de mot de passe Argon2id (${account.failedLoginAttempts}/3) depuis une source déjà vérifiée.`
+              : `Échec de mot de passe Argon2id (${nextSourceFailures}/3) depuis une source non vérifiée.`,
           });
         });
 
         throw new AppError(
           401,
           'AUTH_INVALID_CREDENTIALS',
-          `Identifiants invalides. Tentatives restantes avant verrouillage : ${5 - account.failedLoginAttempts}.`
+          trustedLoginSource
+            ? `Identifiants invalides. ${3 - account.failedLoginAttempts} tentative(s) restante(s) avant gel du compte.`
+            : `Identifiants invalides. ${3 - nextSourceFailures} tentative(s) restante(s) avant la limitation de cet appareil.`
         );
       }
 
-      // Réinitialisation du compteur d'échecs après authentification réussie
+      // Réinitialisation des compteurs d'échecs après authentification réussie
       account.failedLoginAttempts = 0;
       account.lockedUntilMs = undefined;
+      account.lockedPermanently = undefined;
+      account.lockedAt = undefined;
     }
 
     const resolvedUserId = account.userId;
@@ -1177,7 +1836,7 @@ export class TradeLinkDomainServices {
       userId: resolvedUserId,
       emailAttempted: normalizedEmail,
       ipAddress: params.ipAddress,
-      userAgent: params.userAgent ?? 'Mozilla/5.0 TradeLink-Client/6.0',
+      userAgent,
       isSuccess: true,
       correlationId: params.correlationId,
     });
@@ -1222,7 +1881,7 @@ export class TradeLinkDomainServices {
       userId: resolvedUserId,
       sessionId: newSessionId,
       deviceName: params.deviceName ?? 'Poste de travail B2B (Chrome/Windows)',
-      userAgent: params.userAgent ?? 'Mozilla/5.0 TradeLink-Client/6.0',
+      userAgent,
       ipAddress: params.ipAddress,
       trusted: true,
       revoked: false,
@@ -1235,7 +1894,7 @@ export class TradeLinkDomainServices {
       id: newSessionId,
       userId: resolvedUserId,
       ipAddress: params.ipAddress,
-      userAgent: params.userAgent ?? 'Mozilla/5.0 TradeLink-Client/6.0',
+      userAgent,
       deviceName: params.deviceName ?? 'Poste de travail B2B (Chrome/Windows)',
       isCurrent: true,
       isRevoked: false,
@@ -1573,7 +2232,465 @@ export class TradeLinkDomainServices {
     };
   }
 
-  // 1D. Configuration & Vérification TOTP MFA Administrateur (RFC 6238 + QR Code URI)
+  // ============================================================================
+  // GESTION DES COMPTES GELÉS — LOT 3 (admin unlock + frozen accounts list)
+  // ============================================================================
+
+  /**
+   * Liste tous les comptes gelés (lockedPermanently) pour l'interface admin.
+   */
+  public listFrozenAccounts(): Array<{
+    userId: string;
+    email: string;
+    fullName: string;
+    companyName: string;
+    role: string;
+    requestedRole: string;
+    failedLoginAttempts: number;
+    lockedAt: string | undefined;
+    isFrozen: boolean;
+  }> {
+    return Array.from(this.accountsByEmail.values())
+      .filter((a) => a.lockedPermanently === true)
+      .map((a) => ({
+        userId: a.userId,
+        email: a.email,
+        fullName: a.fullName,
+        companyName: a.companyName,
+        role: a.role,
+        requestedRole: a.requestedRole,
+        failedLoginAttempts: a.failedLoginAttempts,
+        lockedAt: a.lockedAt,
+        isFrozen: true,
+      }));
+  }
+
+  /**
+   * Débloque un compte gelé — action réservée aux administrateurs.
+   * Ne crée PAS de session. L'utilisateur doit se reconnecter manuellement.
+   */
+  public unfreezeUserAccount(params: {
+    targetEmailOrId: string;
+    adminUserId: string;
+    reason: string;
+    correlationId: string;
+    ipAddress: string;
+  }) {
+    const target = Array.from(this.accountsByEmail.values()).find(
+      (a) => a.email === params.targetEmailOrId.toLowerCase() || a.userId === params.targetEmailOrId
+    );
+    if (!target) {
+      throw new AppError(404, 'USER_NOT_FOUND', 'Utilisateur introuvable.');
+    }
+    if (!target.lockedPermanently) {
+      throw new AppError(400, 'ACCOUNT_NOT_FROZEN', 'Ce compte n\'est pas gelé.');
+    }
+
+    target.lockedPermanently = false;
+    target.lockedAt = undefined;
+    target.lockedUntilMs = undefined;
+    target.failedLoginAttempts = 0;
+
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        actorName: params.adminUserId,
+        actorRole: 'ADMIN',
+        action: 'AUTH_ACCOUNT_UNFROZEN_BY_ADMIN',
+        targetType: 'User',
+        targetId: target.userId,
+        result: 'SUCCESS',
+        correlationId: params.correlationId,
+        ipAddress: params.ipAddress,
+        details: `Compte ${target.email} dégelé par l'admin ${params.adminUserId}. Motif : ${params.reason}`,
+      });
+    });
+    this.dispatchAccountUnfrozenNotification({ userId: target.userId, email: target.email });
+
+    return {
+      userId: target.userId,
+      email: target.email,
+      isFrozen: false,
+      unlockedAt: new Date().toISOString(),
+    };
+  }
+
+  // ============================================================================
+  // RENVOI OTP — LOT 1 (resend for registration and password reset)
+  // ============================================================================
+
+  public requestAuthenticatedEmailChange(params: {
+    userId: string;
+    currentPassword: string;
+    newEmail: string;
+    correlationId: string;
+    ipAddress: string;
+  }): { accepted: true; maskedEmail: string; expiresInSeconds: number; sandboxOtpCode?: string } {
+    this.ensureAuthEmailDeliveryConfigured();
+    const account = this.findAccountByIdOrEmail(params.userId);
+    if (!account || account.deletedAt || account.isSuspended || account.isDeactivated) {
+      throw new AppError(404, 'USER_NOT_FOUND', 'Utilisateur introuvable.');
+    }
+    if (!verifyPasswordArgon2id(params.currentPassword, account.passwordHashArgon2id)) {
+      throw new AppError(401, 'AUTH_INVALID_CURRENT_PASSWORD', 'Le mot de passe actuel est incorrect.');
+    }
+
+    const normalizedEmail = params.newEmail.trim().toLowerCase();
+    if (!normalizedEmail.includes('@')) {
+      throw new AppError(400, 'VALIDATION_INVALID_EMAIL', 'Adresse e-mail invalide.');
+    }
+    if (normalizedEmail === account.email) {
+      throw new AppError(400, 'EMAIL_CHANGE_UNCHANGED', 'La nouvelle adresse e-mail est identique à l’adresse actuelle.');
+    }
+    if (this.accountsByEmail.has(normalizedEmail)) {
+      throw new AppError(409, 'EMAIL_ALREADY_REGISTERED', 'Cette adresse e-mail est déjà associée à un compte.');
+    }
+
+    const now = Date.now();
+    const challengeKey = `${normalizedEmail}:EMAIL_CHANGE_VERIFICATION`;
+    const existing = this.otpChallenges.get(challengeKey);
+    if (existing?.userId && existing.userId !== account.userId && !existing.consumed && existing.expiresAtMs > now) {
+      throw new AppError(409, 'EMAIL_CHANGE_IN_PROGRESS', 'Une vérification est déjà en cours pour cette adresse.');
+    }
+    if (existing && !existing.consumed && existing.expiresAtMs > now) {
+      if (now - existing.lastResendAtMs < 60_000) {
+        throw new AppError(429, 'EMAIL_CHANGE_TOO_SOON', 'Attendez 60 secondes avant de demander un nouveau code.');
+      }
+      if (existing.resendCount >= 3) {
+        throw new AppError(429, 'EMAIL_CHANGE_LIMIT_REACHED', 'La limite de demandes de code est atteinte.');
+      }
+    }
+
+    const previousPending = account.pendingEmailChange?.email;
+    if (previousPending && previousPending !== normalizedEmail) {
+      this.otpChallenges.delete(`${previousPending}:EMAIL_CHANGE_VERIFICATION`);
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    this.otpChallenges.set(challengeKey, {
+      email: normalizedEmail,
+      userId: account.userId,
+      codeHash: this.hashOtpCode(normalizedEmail, 'EMAIL_CHANGE_VERIFICATION', code),
+      purpose: 'EMAIL_CHANGE_VERIFICATION',
+      expiresAtMs: now + 10 * 60 * 1000,
+      attemptsRemaining: 5,
+      consumed: false,
+      resendCount: (existing?.resendCount ?? -1) + 1,
+      lastResendAtMs: now,
+    });
+    account.pendingEmailChange = { email: normalizedEmail, requestedAt: new Date(now).toISOString() };
+    this.dispatchAuthOtpEmail({
+      userId: account.userId,
+      email: normalizedEmail,
+      purpose: 'EMAIL_CHANGE_VERIFICATION',
+      code,
+    });
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: new Date(now).toISOString(),
+        actorName: account.email,
+        actorRole: account.role,
+        action: 'AUTH_EMAIL_CHANGE_REQUESTED',
+        targetType: 'User',
+        targetId: account.userId,
+        result: 'SUCCESS',
+        correlationId: params.correlationId,
+        ipAddress: params.ipAddress,
+        details: 'Une vérification de nouvelle adresse e-mail a été demandée.',
+      });
+    });
+
+    const hideCode = process.env.NODE_ENV === 'production' || this.repo.isProductionDatabaseConnected;
+    const [localPart, domain] = normalizedEmail.split('@');
+    const maskedEmail = `${localPart.slice(0, 1)}${'*'.repeat(Math.max(1, localPart.length - 1))}@${domain}`;
+    return {
+      accepted: true,
+      maskedEmail,
+      expiresInSeconds: 600,
+      sandboxOtpCode: hideCode ? undefined : code,
+    };
+  }
+
+  public verifyAuthenticatedEmailChange(params: {
+    userId: string;
+    actor: NonNullable<ServerRequestContext['user']>;
+    code: string;
+    correlationId: string;
+    ipAddress: string;
+  }): { email: string; accessToken: string; changed: true } {
+    const account = this.findAccountByIdOrEmail(params.userId);
+    const pendingEmail = account?.pendingEmailChange?.email;
+    if (!account || account.deletedAt || !pendingEmail) {
+      throw new AppError(400, 'EMAIL_CHANGE_NOT_REQUESTED', 'Aucune modification d’adresse e-mail n’est en attente.');
+    }
+
+    const challengeKey = `${pendingEmail}:EMAIL_CHANGE_VERIFICATION`;
+    const challenge = this.otpChallenges.get(challengeKey);
+    if (!challenge || challenge.userId !== account.userId || challenge.consumed) {
+      throw new AppError(400, 'EMAIL_CHANGE_CODE_INVALID', 'Code de vérification invalide ou déjà utilisé.');
+    }
+    if (challenge.expiresAtMs <= Date.now()) {
+      challenge.consumed = true;
+      throw new AppError(400, 'EMAIL_CHANGE_CODE_EXPIRED', 'Le code de vérification a expiré.');
+    }
+    if (!/^\d{6}$/.test(params.code) || !this.isOtpCodeValid(challenge, params.code)) {
+      challenge.attemptsRemaining -= 1;
+      if (challenge.attemptsRemaining <= 0) challenge.consumed = true;
+      throw new AppError(400, 'EMAIL_CHANGE_CODE_INVALID', 'Code de vérification invalide.');
+    }
+    if (this.accountsByEmail.has(pendingEmail)) {
+      throw new AppError(409, 'EMAIL_ALREADY_REGISTERED', 'Cette adresse e-mail est déjà associée à un compte.');
+    }
+
+    challenge.consumed = true;
+    const previousEmail = account.email;
+    const now = new Date().toISOString();
+    this.accountsByEmail.delete(previousEmail);
+    account.email = pendingEmail;
+    account.emailVerified = true;
+    account.emailVerifiedAt = now;
+    delete account.pendingEmailChange;
+    this.accountsByEmail.set(pendingEmail, account);
+    const updatedMemberships = this.companyEngine.updateMemberEmailForUser(
+      account.userId,
+      pendingEmail,
+      previousEmail
+    );
+    this.persistCompanyProfiles();
+
+    const organizationId = this.resolveAccountOrganizationId(account);
+    const sessionTtlSeconds = TradeLinkRedisManager.getSessionTtlSeconds();
+    const accessToken = signJwtAccessToken(
+      {
+        sub: account.userId,
+        email: pendingEmail,
+        role: params.actor.role,
+        sessionId: params.actor.sessionId,
+        mfaVerified: Boolean(params.actor.mfaVerified),
+        organizationId,
+        companyId: organizationId,
+        companyName: account.companyName,
+      },
+      Math.min(900, sessionTtlSeconds)
+    );
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: now,
+        actorName: pendingEmail,
+        actorRole: account.role,
+        action: 'AUTH_EMAIL_CHANGED',
+        targetType: 'User',
+        targetId: account.userId,
+        result: 'SUCCESS',
+        correlationId: params.correlationId,
+        ipAddress: params.ipAddress,
+        details: `Adresse e-mail vérifiée et modifiée. ${updatedMemberships} adhésion(s) d’organisation mise(s) à jour.`,
+      });
+    });
+    this.repo.saveNotification({
+      id: `auth-email-changed-${crypto.randomBytes(12).toString('hex')}`,
+      userId: account.userId,
+      category: 'SÉCURITÉ',
+      priority: 'HIGH',
+      title: 'Adresse e-mail modifiée',
+      body: 'Votre nouvelle adresse e-mail a été vérifiée et activée.',
+      channels: ['IN_APP'],
+      isRead: false,
+      createdAt: now,
+    });
+
+    return { email: pendingEmail, accessToken, changed: true };
+  }
+
+  /**
+   * Renvoie un OTP pour la vérification email ou la réinitialisation de mot de passe.
+   * Limite : 3 renvois par type toutes les 2 minutes.
+   */
+  public resendOtpChallenge(params: {
+    email: string;
+    purpose: 'REGISTRATION_VERIFICATION' | 'PASSWORD_RESET';
+    correlationId: string;
+    ipAddress: string;
+  }): { sent: boolean; expiresInSeconds: number; sandboxOtpCode?: string } {
+    this.ensureAuthEmailDeliveryConfigured();
+    const normalizedEmail = params.email.trim().toLowerCase();
+    const account = this.accountsByEmail.get(normalizedEmail);
+
+    // Anti-enumeration : toujours répondre sans révéler l'existence du compte
+    if (!account) {
+      return { sent: true, expiresInSeconds: 600 };
+    }
+
+    const existing = this.otpChallenges.get(`${normalizedEmail}:${params.purpose}`);
+    const now = Date.now();
+
+    // Throttle : 1 renvoi max toutes les 60 secondes
+    if (existing && now - existing.lastResendAtMs < 60_000) {
+      throw new AppError(
+        429,
+        'OTP_RESEND_TOO_SOON',
+        'Veuillez attendre 60 secondes avant de demander un nouveau code.'
+      );
+    }
+
+    // Max 5 renvois total
+    if (existing && existing.resendCount >= 5) {
+      throw new AppError(
+        429,
+        'OTP_RESEND_LIMIT_REACHED',
+        'Nombre maximum de renvois atteint. Contactez le support si vous ne recevez pas l\'email.'
+      );
+    }
+
+    const newCode = String(crypto.randomInt(100000, 1000000));
+    const challengeKey = `${normalizedEmail}:${params.purpose}`;
+    this.otpChallenges.set(challengeKey, {
+      email: normalizedEmail,
+      codeHash: this.hashOtpCode(normalizedEmail, params.purpose, newCode),
+      purpose: params.purpose,
+      expiresAtMs: now + 10 * 60 * 1000,
+      attemptsRemaining: 5,
+      consumed: false,
+      resendCount: (existing?.resendCount ?? 0) + 1,
+      lastResendAtMs: now,
+    });
+    this.dispatchAuthOtpEmail({
+      userId: account.userId,
+      email: normalizedEmail,
+      purpose: params.purpose,
+      code: newCode,
+    });
+
+    const hideCode = process.env.NODE_ENV === 'production' || this.repo.isProductionDatabaseConnected;
+    return {
+      sent: true,
+      expiresInSeconds: 600,
+      sandboxOtpCode: hideCode ? undefined : newCode,
+    };
+  }
+
+  // ============================================================================
+  // RÉINITIALISATION MOT DE PASSE PAR OTP — LOT 6
+  // ============================================================================
+
+  /**
+   * Demande de réinitialisation : génère un OTP 6 chiffres envoyé par email.
+   * Réponse générique pour ne pas révéler l'existence du compte.
+   */
+  public requestPasswordResetOtp(params: {
+    email: string;
+    correlationId: string;
+    ipAddress: string;
+  }): { accepted: boolean; expiresInSeconds: number; sandboxOtpCode?: string } {
+    this.ensureAuthEmailDeliveryConfigured();
+    const normalizedEmail = params.email.trim().toLowerCase();
+    const account = this.accountsByEmail.get(normalizedEmail);
+
+    // Anti-enumeration : répondre identiquement qu'il existe ou non
+    const hideCode = process.env.NODE_ENV === 'production' || this.repo.isProductionDatabaseConnected;
+
+    if (!account) {
+      return { accepted: true, expiresInSeconds: 600 };
+    }
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const challengeKey = `${normalizedEmail}:PASSWORD_RESET`;
+    const now = Date.now();
+
+    // Throttle
+    const existing = this.otpChallenges.get(challengeKey);
+    if (existing && now - existing.lastResendAtMs < 60_000) {
+      throw new AppError(429, 'OTP_RESEND_TOO_SOON', 'Attendez 60 secondes avant une nouvelle demande.');
+    }
+
+    this.otpChallenges.set(challengeKey, {
+      email: normalizedEmail,
+      codeHash: this.hashOtpCode(normalizedEmail, 'PASSWORD_RESET', otpCode),
+      purpose: 'PASSWORD_RESET',
+      expiresAtMs: now + 10 * 60 * 1000,
+      attemptsRemaining: 5,
+      consumed: false,
+      resendCount: (existing?.resendCount ?? 0) + 1,
+      lastResendAtMs: now,
+    });
+    this.dispatchAuthOtpEmail({
+      userId: account.userId,
+      email: normalizedEmail,
+      purpose: 'PASSWORD_RESET',
+      code: otpCode,
+    });
+
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        actorName: normalizedEmail,
+        actorRole: account.role,
+        action: 'AUTH_PASSWORD_RESET_OTP_REQUESTED',
+        targetType: 'User',
+        targetId: account.userId,
+        result: 'SUCCESS',
+        correlationId: params.correlationId,
+        ipAddress: params.ipAddress,
+        details: 'OTP de réinitialisation de mot de passe émis (10 minutes).',
+      });
+    });
+
+    return {
+      accepted: true,
+      expiresInSeconds: 600,
+      sandboxOtpCode: hideCode ? undefined : otpCode,
+    };
+  }
+
+  /**
+   * Vérifie l'OTP de réinitialisation et retourne un token court-terme pour le changement.
+   */
+  public verifyPasswordResetOtp(params: {
+    email: string;
+    code: string;
+    correlationId: string;
+    ipAddress: string;
+  }): { valid: boolean; resetToken: string } {
+    const normalizedEmail = params.email.trim().toLowerCase();
+    const challengeKey = `${normalizedEmail}:PASSWORD_RESET`;
+    const challenge = this.otpChallenges.get(challengeKey);
+
+    if (!challenge || challenge.consumed || challenge.purpose !== 'PASSWORD_RESET') {
+      throw new AppError(400, 'OTP_CHALLENGE_NOT_FOUND', 'Aucun code de réinitialisation actif pour cet e-mail.');
+    }
+    if (Date.now() > challenge.expiresAtMs) {
+      throw new AppError(400, 'OTP_EXPIRED', 'Le code de réinitialisation a expiré (10 minutes).');
+    }
+    if (challenge.attemptsRemaining <= 0) {
+      throw new AppError(429, 'OTP_MAX_ATTEMPTS_EXCEEDED', 'Trop de tentatives. Redemandez un code.');
+    }
+    if (!this.isOtpCodeValid(challenge, params.code)) {
+      challenge.attemptsRemaining -= 1;
+      throw new AppError(
+        400,
+        'OTP_INVALID_CODE',
+        `Code incorrect. ${challenge.attemptsRemaining} tentative(s) restante(s).`
+      );
+    }
+
+    // OTP valide : consommer et émettre un token à usage unique
+    challenge.consumed = true;
+    const resetToken = `rst-otp-${crypto.randomBytes(32).toString('hex')}`;
+    const now = Date.now();
+    this.resetTokens.set(resetToken, {
+      token: resetToken,
+      email: normalizedEmail,
+      userId: this.accountsByEmail.get(normalizedEmail)!.userId,
+      expiresAtMs: now + 15 * 60 * 1000,
+      used: false,
+    });
+
+    return { valid: true, resetToken };
+  }
   public setupTotpMfaForUser(params: {
     userId: string;
     email: string;
@@ -1890,6 +3007,8 @@ export class TradeLinkDomainServices {
     account.passwordHashArgon2id = hashPasswordArgon2id(params.newPassword);
     account.failedLoginAttempts = 0;
     account.lockedUntilMs = undefined;
+    // NB: lockedPermanently is NOT cleared here — gel requires explicit admin unlock (rule 9)
+    // account.lockedPermanently remains unchanged — admin must unlock separately
 
     // Révocation immédiate de toutes les sessions actives et refresh tokens de l'utilisateur
     revokeUserActiveSession(account.userId);
@@ -1920,6 +3039,82 @@ export class TradeLinkDomainServices {
       email: account.email,
       passwordReset: true,
       allPreviousSessionsRevoked: true,
+    };
+  }
+
+  public changeAuthenticatedUserPassword(params: {
+    userId: string;
+    currentSessionId: string;
+    currentPassword: string;
+    newPassword: string;
+    correlationId: string;
+    ipAddress: string;
+  }) {
+    const account = this.findAccountByIdOrEmail(params.userId);
+    if (!account || account.deletedAt) {
+      throw new AppError(404, 'USER_NOT_FOUND', 'Utilisateur introuvable.');
+    }
+    if (!verifyPasswordArgon2id(params.currentPassword, account.passwordHashArgon2id)) {
+      throw new AppError(401, 'AUTH_INVALID_CURRENT_PASSWORD', 'Le mot de passe actuel est incorrect.');
+    }
+    if (params.newPassword.length < 12) {
+      throw new AppError(400, 'PASSWORD_POLICY_VIOLATION', 'Le nouveau mot de passe doit contenir au moins 12 caractères.');
+    }
+    if (verifyPasswordArgon2id(params.newPassword, account.passwordHashArgon2id)) {
+      throw new AppError(400, 'PASSWORD_UNCHANGED', 'Le nouveau mot de passe doit être différent du mot de passe actuel.');
+    }
+
+    account.passwordHashArgon2id = hashPasswordArgon2id(params.newPassword);
+
+    const previousSessions = this.repo.getUserSessions(account.userId);
+    const sessionsRevoked = this.repo.revokeAllUserSessionsExcept(account.userId, params.currentSessionId);
+    for (const session of previousSessions) {
+      if (session.id !== params.currentSessionId) {
+        this.repo.revokeRefreshTokensForSession(session.id);
+      }
+    }
+    for (const token of this.refreshTokens.values()) {
+      if (token.userId === account.userId && token.sessionId !== params.currentSessionId) {
+        token.revoked = true;
+      }
+    }
+    for (const device of this.devicesById.values()) {
+      if (device.userId === account.userId && device.sessionId !== params.currentSessionId) {
+        device.revoked = true;
+      }
+    }
+
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        actorName: account.email,
+        actorRole: account.role,
+        action: 'AUTH_PASSWORD_CHANGED',
+        targetType: 'User',
+        targetId: account.userId,
+        result: 'SUCCESS',
+        correlationId: params.correlationId,
+        ipAddress: params.ipAddress,
+        details: `Mot de passe modifié par l'utilisateur ; ${sessionsRevoked} session(s) précédente(s) révoquée(s).`,
+      });
+    });
+    this.persistNotificationAsync({
+      userId: account.userId,
+      category: 'SECURITY',
+      priority: 'HIGH',
+      title: 'Mot de passe modifié',
+      message: 'Le mot de passe de votre compte TradeLink a été modifié. Si vous n’êtes pas à l’origine de cette action, contactez l’administration.',
+      actionUrl: '/settings/security',
+      channels: ['IN_APP', 'EMAIL'],
+      dedupeKey: `password-changed:${account.userId}:${Date.now()}`,
+    });
+
+    return {
+      userId: account.userId,
+      passwordChanged: true,
+      currentSessionRetained: true,
+      otherSessionsRevoked: sessionsRevoked,
     };
   }
 
@@ -2031,7 +3226,11 @@ export class TradeLinkDomainServices {
   }
 
   private sanitizeAccountForResponse(acc: RegisteredAccountRecord) {
-    const company = this.companyEngine.findCompanyByUserId(acc.userId, acc.email);
+    const company = this.companyEngine.findCompanyByUserId(
+      acc.userId,
+      acc.email,
+      this.resolveAccountOrganizationId(acc)
+    );
     return {
       userId: acc.userId,
       email: acc.email,
@@ -2092,7 +3291,11 @@ export class TradeLinkDomainServices {
       profile: this.sanitizeAccountForResponse(acc),
       actorSpecification: TRADELINK_ACTOR_SPECIFICATIONS[acc.role],
       devices: this.listUserDevices(acc.userId),
-      company: this.companyEngine.findCompanyByUserId(acc.userId, acc.email),
+      company: this.companyEngine.findCompanyByUserId(
+        acc.userId,
+        acc.email,
+        this.resolveAccountOrganizationId(acc)
+      ),
     };
   }
 
@@ -2406,15 +3609,1116 @@ export class TradeLinkDomainServices {
     return this.companyEngine.listCompaniesForActor(actor);
   }
 
+  public async listCommercialRelationsService(actor: NonNullable<ServerRequestContext['user']>, status?: string) {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) {
+      throw new AppError(403, 'CRM_ORGANIZATION_REQUIRED', 'Une organisation active est requise pour accéder au CRM.');
+    }
+    this.assertCompanyPermissionService(actor, 'company:profile:edit');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.commercialRelation) return [];
+    return prisma.commercialRelation.findMany({
+      where: {
+        ownerOrganizationId: organizationId,
+        ...(status ? { status } : {}),
+      },
+      include: {
+        partnerOrganization: true,
+        notes: { where: { organizationId }, orderBy: { createdAt: 'desc' } },
+        reminders: { where: { organizationId }, orderBy: { dueAt: 'asc' } },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+  }
+
+  public async createCommercialRelationService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    partnerOrganizationId: string;
+    partnerCategory: string;
+    status?: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) {
+      throw new AppError(403, 'CRM_ORGANIZATION_REQUIRED', 'Une organisation active est requise pour créer une relation.');
+    }
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    const allowedStatuses = new Set(['PROSPECT', 'CONTACTED', 'QUALIFIED', 'NEGOTIATION', 'ACTIVE_PARTNER', 'INACTIVE', 'ARCHIVED']);
+    const status = params.status || 'PROSPECT';
+    if (!allowedStatuses.has(status)) {
+      throw new AppError(400, 'INVALID_CRM_STATUS', 'Statut de relation commercial invalide.');
+    }
+    if (params.partnerOrganizationId === organizationId) {
+      throw new AppError(400, 'CRM_SELF_RELATION_NOT_ALLOWED', 'Une organisation ne peut pas être son propre partenaire.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.commercialRelation) {
+      throw new AppError(503, 'CRM_PERSISTENCE_UNAVAILABLE', 'La persistance CRM n’est pas disponible.');
+    }
+    return prisma.commercialRelation.upsert({
+      where: {
+        ownerOrganizationId_partnerOrganizationId: {
+          ownerOrganizationId: organizationId,
+          partnerOrganizationId: params.partnerOrganizationId,
+        },
+      },
+      update: {
+        partnerCategory: params.partnerCategory,
+        status,
+        updatedAt: new Date(),
+      },
+      create: {
+        ownerOrganizationId: organizationId,
+        partnerOrganizationId: params.partnerOrganizationId,
+        partnerCategory: params.partnerCategory,
+        status,
+        createdByUserId: params.actor.id,
+      },
+    });
+  }
+
+  public async updateCommercialRelationStatusService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    relationId: string;
+    status: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'CRM_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    const allowedStatuses = new Set(['PROSPECT', 'CONTACTED', 'QUALIFIED', 'NEGOTIATION', 'ACTIVE_PARTNER', 'INACTIVE', 'ARCHIVED']);
+    if (!allowedStatuses.has(params.status)) {
+      throw new AppError(400, 'INVALID_CRM_STATUS', 'Statut de relation commercial invalide.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.commercialRelation) {
+      throw new AppError(503, 'CRM_PERSISTENCE_UNAVAILABLE', 'La persistance CRM n’est pas disponible.');
+    }
+    const relation = await prisma.commercialRelation.findFirst({
+      where: { id: params.relationId, ownerOrganizationId: organizationId },
+    });
+    if (!relation) throw new AppError(404, 'CRM_RELATION_NOT_FOUND', 'Relation commerciale introuvable.');
+    return prisma.commercialRelation.update({
+      where: { id: relation.id },
+      data: { status: params.status, updatedAt: new Date() },
+    });
+  }
+
+  public async addCommercialRelationNoteService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    relationId: string;
+    content: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'CRM_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    const content = params.content.trim();
+    if (!content) throw new AppError(400, 'CRM_NOTE_REQUIRED', 'Le contenu de la note est requis.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.commercialRelationNote) {
+      throw new AppError(503, 'CRM_PERSISTENCE_UNAVAILABLE', 'La persistance CRM n’est pas disponible.');
+    }
+    const relation = await prisma.commercialRelation.findFirst({
+      where: { id: params.relationId, ownerOrganizationId: organizationId },
+    });
+    if (!relation) throw new AppError(404, 'CRM_RELATION_NOT_FOUND', 'Relation commerciale introuvable.');
+    return prisma.commercialRelationNote.create({
+      data: {
+        relationId: relation.id,
+        organizationId,
+        authorUserId: params.actor.id,
+        content,
+      },
+    });
+  }
+
+  public async createCommercialRelationReminderService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    relationId: string;
+    title: string;
+    dueAt: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'CRM_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    const title = params.title.trim();
+    const dueAt = new Date(params.dueAt);
+    if (!title || Number.isNaN(dueAt.getTime())) {
+      throw new AppError(400, 'INVALID_CRM_REMINDER', 'Titre ou date de rappel invalide.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.commercialRelationReminder) {
+      throw new AppError(503, 'CRM_PERSISTENCE_UNAVAILABLE', 'La persistance CRM n’est pas disponible.');
+    }
+    const relation = await prisma.commercialRelation.findFirst({
+      where: { id: params.relationId, ownerOrganizationId: organizationId },
+    });
+    if (!relation) throw new AppError(404, 'CRM_RELATION_NOT_FOUND', 'Relation commerciale introuvable.');
+    return prisma.commercialRelationReminder.create({
+      data: {
+        relationId: relation.id,
+        organizationId,
+        ownerUserId: params.actor.id,
+        title,
+        dueAt,
+      },
+    });
+  }
+
+  public async listInternationalOperationsService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    filters?: { status?: string; operationType?: string; originCountry?: string; destinationCountry?: string }
+  ) {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) throw new AppError(403, 'INTERNATIONAL_TRADE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(actor, 'company:profile:edit');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.internationalOperation) return [];
+    return prisma.internationalOperation.findMany({
+      where: {
+        organizationId,
+        ...(filters?.status ? { status: filters.status } : {}),
+        ...(filters?.operationType ? { operationType: filters.operationType } : {}),
+        ...(filters?.originCountry ? { originCountry: filters.originCountry } : {}),
+        ...(filters?.destinationCountry ? { destinationCountry: filters.destinationCountry } : {}),
+      },
+      include: {
+        participants: true,
+        deadlines: { orderBy: { dueAt: 'asc' } },
+        events: { orderBy: { createdAt: 'desc' } },
+        documents: { orderBy: { createdAt: 'desc' } },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+  }
+
+  public async getInternationalOperationsDashboardService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) {
+      throw new AppError(403, 'INTERNATIONAL_TRADE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.internationalOperation) {
+      return {
+        importsInProgress: 0,
+        exportsInProgress: 0,
+        activeShipments: 0,
+        operationsAwaitingDocuments: 0,
+        customsInProgress: 0,
+        deliveriesCompleted: 0,
+        blockedOperations: 0,
+        cancelledOperations: 0,
+        totalOperations: 0,
+        byCountry: [],
+        byStatus: [],
+      };
+    }
+    const operations = await prisma.internationalOperation.findMany({
+      where: { organizationId },
+      select: {
+        operationType: true,
+        status: true,
+        originCountry: true,
+        destinationCountry: true,
+      },
+    });
+    const countStatus = (...statuses: string[]) =>
+      operations.filter((operation) => statuses.includes(operation.status)).length;
+    const countryCounts = new Map<string, number>();
+    for (const operation of operations) {
+      for (const country of [operation.originCountry, operation.destinationCountry]) {
+        if (!country) continue;
+        countryCounts.set(country, (countryCounts.get(country) || 0) + 1);
+      }
+    }
+    const statusCounts = new Map<string, number>();
+    for (const operation of operations) {
+      statusCounts.set(operation.status, (statusCounts.get(operation.status) || 0) + 1);
+    }
+    return {
+      importsInProgress: operations.filter((operation) =>
+        operation.operationType === 'IMPORT' &&
+        !['TERMINÉE', 'ANNULÉE', 'LIVRÉE'].includes(operation.status)
+      ).length,
+      exportsInProgress: operations.filter((operation) =>
+        operation.operationType === 'EXPORT' &&
+        !['TERMINÉE', 'ANNULÉE', 'LIVRÉE'].includes(operation.status)
+      ).length,
+      activeShipments: countStatus('EXPÉDIÉE', 'EN_TRANSIT', 'EN_LIVRAISON'),
+      operationsAwaitingDocuments: countStatus('DOCUMENTS_EN_ATTENTE', 'DOCUMENTS_EN_COURS'),
+      customsInProgress: countStatus('EN_DOUANE', 'FORMALITÉS_DOUANIÈRES', 'EN_ATTENTE_DE_DÉDOUANEMENT'),
+      deliveriesCompleted: countStatus('LIVRÉE', 'TERMINÉE'),
+      blockedOperations: countStatus('BLOQUÉE'),
+      cancelledOperations: countStatus('ANNULÉE'),
+      totalOperations: operations.length,
+      byCountry: Array.from(countryCounts.entries())
+        .map(([country, count]) => ({ country, count }))
+        .sort((a, b) => b.count - a.count),
+      byStatus: Array.from(statusCounts.entries())
+        .map(([status, count]) => ({ status, count }))
+        .sort((a, b) => b.count - a.count),
+    };
+  }
+
+  public async createInternationalOperationService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    operationType: string;
+    originCountry: string;
+    destinationCountry: string;
+    importerOrganizationId?: string;
+    exporterOrganizationId?: string;
+    quoteId?: string;
+    orderId?: string;
+    contractId?: string;
+    invoiceId?: string;
+    incoterm?: string;
+    commercialDescription?: string;
+    departureAddress?: string;
+    destinationAddress?: string;
+    goodsDescription?: string;
+    quantity?: number;
+    unit?: string;
+    declaredCommercialValue?: number;
+    currency?: string;
+    plannedDate?: string;
+    transporterId?: string;
+    responsibleUserId?: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'INTERNATIONAL_TRADE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    const allowedTypes = new Set(['IMPORT', 'EXPORT', 'REEXPORT', 'TRANSIT', 'INTERNATIONAL_DELIVERY', 'MULTIPARTY']);
+    if (!allowedTypes.has(params.operationType)) {
+      throw new AppError(400, 'INVALID_INTERNATIONAL_OPERATION_TYPE', 'Type d’opération international invalide.');
+    }
+    if (!params.originCountry.trim() || !params.destinationCountry.trim()) {
+      throw new AppError(400, 'INTERNATIONAL_COUNTRIES_REQUIRED', 'Pays d’origine et de destination requis.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.internationalOperation) {
+      throw new AppError(503, 'INTERNATIONAL_TRADE_PERSISTENCE_UNAVAILABLE', 'La persistance du commerce international n’est pas disponible.');
+    }
+    const reference = `INT-${new Date().getFullYear()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const operation = await prisma.internationalOperation.create({
+      data: {
+        reference,
+        organizationId,
+        operationType: params.operationType,
+        status: 'BROUILLON',
+        originCountry: params.originCountry.trim(),
+        destinationCountry: params.destinationCountry.trim(),
+        importerOrganizationId: params.importerOrganizationId,
+        exporterOrganizationId: params.exporterOrganizationId,
+        quoteId: params.quoteId,
+        orderId: params.orderId,
+        contractId: params.contractId,
+        invoiceId: params.invoiceId,
+        incoterm: params.incoterm,
+        commercialDescription: params.commercialDescription,
+        departureAddress: params.departureAddress,
+        destinationAddress: params.destinationAddress,
+        goodsDescription: params.goodsDescription,
+        quantity: params.quantity !== undefined ? new Decimal(params.quantity).toDecimalPlaces(4) : undefined,
+        unit: params.unit,
+        declaredCommercialValue: params.declaredCommercialValue !== undefined ? new Decimal(params.declaredCommercialValue).toDecimalPlaces(4) : undefined,
+        currency: params.currency,
+        plannedDate: params.plannedDate ? new Date(params.plannedDate) : undefined,
+        transporterId: params.transporterId,
+        responsibleUserId: params.responsibleUserId,
+        createdByUserId: params.actor.id,
+      },
+    });
+    await prisma.internationalOperationEvent.create({
+      data: {
+        operationId: operation.id,
+        eventType: 'CREATED',
+        message: `Opération ${reference} créée.`,
+        actorUserId: params.actor.id,
+      },
+    });
+    return operation;
+  }
+
+  public async updateInternationalOperationStatusService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    operationId: string;
+    status: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'INTERNATIONAL_TRADE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    const allowedTransitions: Record<string, string[]> = {
+      BROUILLON: ['EN_PRÉPARATION', 'ANNULÉE'],
+      'EN_PRÉPARATION': ['DOCUMENTS_EN_ATTENTE', 'PRÊTE_POUR_EXPÉDITION', 'BLOQUÉE', 'ANNULÉE'],
+      DOCUMENTS_EN_ATTENTE: ['EN_PRÉPARATION', 'PRÊTE_POUR_EXPÉDITION', 'BLOQUÉE', 'ANNULÉE'],
+      PRÊTE_POUR_EXPÉDITION: ['EXPÉDIÉE', 'BLOQUÉE', 'ANNULÉE'],
+      EXPÉDIÉE: ['EN_TRANSIT', 'BLOQUÉE'],
+      EN_TRANSIT: ['EN_DOUANE', 'BLOQUÉE'],
+      EN_DOUANE: ['EN_LIVRAISON', 'BLOQUÉE'],
+      EN_LIVRAISON: ['LIVRÉE', 'BLOQUÉE'],
+      LIVRÉE: ['TERMINÉE'],
+      BLOQUÉE: ['EN_PRÉPARATION', 'ANNULÉE'],
+      TERMINÉE: [],
+      ANNULÉE: [],
+    };
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.internationalOperation) {
+      throw new AppError(503, 'INTERNATIONAL_TRADE_PERSISTENCE_UNAVAILABLE', 'La persistance du commerce international n’est pas disponible.');
+    }
+    const operation = await prisma.internationalOperation.findFirst({
+      where: { id: params.operationId, organizationId },
+    });
+    if (!operation) throw new AppError(404, 'INTERNATIONAL_OPERATION_NOT_FOUND', 'Opération internationale introuvable.');
+    if (!(allowedTransitions[operation.status] || []).includes(params.status)) {
+      throw new AppError(409, 'INTERNATIONAL_STATUS_TRANSITION_INVALID', `Transition ${operation.status} -> ${params.status} non autorisée.`);
+    }
+    if (params.status === 'TERMINÉE') {
+      const deliveryProof = await prisma.internationalOperationEvent.findFirst({
+        where: { operationId: operation.id, eventType: 'DELIVERY_CONFIRMED' },
+      });
+      if (!deliveryProof) {
+        throw new AppError(409, 'DELIVERY_PROOF_REQUIRED', 'Une preuve de livraison est requise avant la clôture.');
+      }
+    }
+    const updated = await prisma.internationalOperation.update({
+      where: { id: operation.id },
+      data: { status: params.status, updatedAt: new Date() },
+    });
+    await prisma.internationalOperationEvent.create({
+      data: {
+        operationId: operation.id,
+        eventType: 'STATUS_CHANGED',
+        message: `Statut changé de ${operation.status} vers ${params.status}.`,
+        actorUserId: params.actor.id,
+      },
+    });
+    return updated;
+  }
+
+  public async addInternationalOperationEventService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    operationId: string;
+    eventType: string;
+    message: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'INTERNATIONAL_TRADE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    const operation = await prisma.internationalOperation.findFirst({
+      where: { id: params.operationId, organizationId },
+    });
+    if (!operation) throw new AppError(404, 'INTERNATIONAL_OPERATION_NOT_FOUND', 'Opération internationale introuvable.');
+    return prisma.internationalOperationEvent.create({
+      data: {
+        operationId: operation.id,
+        eventType: params.eventType,
+        message: params.message,
+        actorUserId: params.actor.id,
+      },
+    });
+  }
+
+  public async getCommercialRecommendationsService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    targetType?: 'SUPPLIER' | 'BUYER' | 'PRODUCT' | 'PARTNER' | 'OPPORTUNITY'
+  ) {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) {
+      throw new AppError(403, 'RECOMMENDATIONS_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.commercialRecommendation) return [];
+
+    const preference = await prisma.recommendationPreference.findUnique({
+      where: { organizationId_userId: { organizationId, userId: actor.id } },
+    });
+    const snapshot = this.repo.getSnapshot();
+    const activeProducts = snapshot.products.filter((product) => !product.deletedAt && product.isPublished !== false);
+    const recommendations: Array<{ targetType: string; targetId: string; score: number; reasons: string[]; missingCriteria: string[] }> = [];
+
+    for (const product of activeProducts) {
+      if (targetType && targetType !== 'PRODUCT') continue;
+      const reasons: string[] = [];
+      const missing: string[] = [];
+      let score = 20;
+      const preferredCategories = preference?.categories ?? [];
+      const preferredCountries = preference?.countries ?? [];
+      const preferredOrigins = preference?.originCountries ?? [];
+      if (preferredCategories.length && preferredCategories.includes(product.category)) {
+        score += 35;
+        reasons.push(`Catégorie préférée: ${product.category}`);
+      } else if (preferredCategories.length) {
+        missing.push('Catégorie non préférée');
+      }
+      if (preferredOrigins.length && preferredOrigins.includes(product.originCountry || '')) {
+        score += 20;
+        reasons.push(`Pays d’origine préféré: ${product.originCountry}`);
+      }
+      if (preferredCountries.length && preferredCountries.includes(actor.companyName ? 'MATCH_UNKNOWN' : '')) {
+        score += 10;
+      }
+      if (product.status === 'PUBLISHED') {
+        score += 10;
+        reasons.push('Produit publié');
+      }
+      if (product.stockAvailable > 0) {
+        score += 10;
+        reasons.push('Stock disponible');
+      } else {
+        missing.push('Stock indisponible');
+      }
+      if (reasons.length) {
+        recommendations.push({
+          targetType: 'PRODUCT',
+          targetId: product.id,
+          score: Math.min(score, 100),
+          reasons,
+          missingCriteria: missing,
+        });
+      }
+    }
+
+    for (const recommendation of recommendations.sort((a, b) => b.score - a.score).slice(0, 100)) {
+      await prisma.commercialRecommendation.upsert({
+        where: {
+          organizationId_targetType_targetId_algorithmVersion: {
+            organizationId,
+            targetType: recommendation.targetType,
+            targetId: recommendation.targetId,
+            algorithmVersion: 'b2b-match-v1',
+          },
+        },
+        update: {
+          score: recommendation.score,
+          reasons: recommendation.reasons,
+          missingCriteria: recommendation.missingCriteria,
+          status: 'ACTIVE',
+          calculatedAt: new Date(),
+        },
+        create: {
+          organizationId,
+          userId: actor.id,
+          targetType: recommendation.targetType,
+          targetId: recommendation.targetId,
+          score: recommendation.score,
+          reasons: recommendation.reasons,
+          missingCriteria: recommendation.missingCriteria,
+        },
+      });
+    }
+
+    return prisma.commercialRecommendation.findMany({
+      where: {
+        organizationId,
+        status: 'ACTIVE',
+        ...(targetType ? { targetType } : {}),
+      },
+      orderBy: [{ score: 'desc' }, { calculatedAt: 'desc' }],
+      take: 100,
+    });
+  }
+
+  public async updateRecommendationPreferenceService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    sectors?: string[];
+    countries?: string[];
+    categories?: string[];
+    originCountries?: string[];
+    preferredLanguage?: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'RECOMMENDATIONS_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (!prisma?.recommendationPreference) {
+      throw new AppError(503, 'RECOMMENDATIONS_PERSISTENCE_UNAVAILABLE', 'La persistance des recommandations n’est pas disponible.');
+    }
+    return prisma.recommendationPreference.upsert({
+      where: { organizationId_userId: { organizationId, userId: params.actor.id } },
+      update: {
+        sectors: params.sectors,
+        countries: params.countries,
+        categories: params.categories,
+        originCountries: params.originCountries,
+        preferredLanguage: params.preferredLanguage,
+        updatedAt: new Date(),
+      },
+      create: {
+        organizationId,
+        userId: params.actor.id,
+        sectors: params.sectors ?? [],
+        countries: params.countries ?? [],
+        categories: params.categories ?? [],
+        originCountries: params.originCountries ?? [],
+        preferredLanguage: params.preferredLanguage ?? 'fr',
+      },
+    });
+  }
+
+  public async updateRecommendationStatusService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    recommendationId: string;
+    status: 'ACTIVE' | 'SAVED' | 'DISMISSED';
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'RECOMMENDATIONS_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    const recommendation = await prisma.commercialRecommendation.findFirst({
+      where: { id: params.recommendationId, organizationId },
+    });
+    if (!recommendation) throw new AppError(404, 'RECOMMENDATION_NOT_FOUND', 'Recommandation introuvable.');
+    return prisma.commercialRecommendation.update({
+      where: { id: recommendation.id },
+      data: { status: params.status },
+    });
+  }
+
+  public async listOrganizationUnitsService(actor: NonNullable<ServerRequestContext['user']>) {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) throw new AppError(403, 'GOVERNANCE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    return prisma.organizationUnit.findMany({
+      where: { organizationId },
+      orderBy: [{ parentUnitId: 'asc' }, { internalCode: 'asc' }],
+    });
+  }
+
+  public async createOrganizationUnitService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    internalCode: string;
+    name: string;
+    unitType: string;
+    parentUnitId?: string;
+    responsibleUserId?: string;
+    country?: string;
+    address?: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'GOVERNANCE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    if (!params.internalCode.trim() || !params.name.trim() || !params.unitType.trim()) {
+      throw new AppError(400, 'INVALID_ORGANIZATION_UNIT', 'Code, nom et type de l’unité requis.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (params.parentUnitId) {
+      const parent = await prisma.organizationUnit.findFirst({
+        where: { id: params.parentUnitId, organizationId },
+      });
+      if (!parent) throw new AppError(404, 'GOVERNANCE_PARENT_UNIT_NOT_FOUND', 'Unité parente introuvable.');
+    }
+    return prisma.organizationUnit.create({
+      data: {
+        organizationId,
+        parentUnitId: params.parentUnitId,
+        internalCode: params.internalCode.trim(),
+        name: params.name.trim(),
+        unitType: params.unitType.trim(),
+        responsibleUserId: params.responsibleUserId,
+        country: params.country,
+        address: params.address,
+      },
+    });
+  }
+
+  public async moveOrganizationUnitService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    unitId: string;
+    parentUnitId?: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'GOVERNANCE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    const unit = await prisma.organizationUnit.findFirst({
+      where: { id: params.unitId, organizationId },
+    });
+    if (!unit) throw new AppError(404, 'GOVERNANCE_UNIT_NOT_FOUND', 'Unité organisationnelle introuvable.');
+    if (params.parentUnitId === params.unitId) {
+      throw new AppError(400, 'GOVERNANCE_UNIT_SELF_PARENT', 'Une unité ne peut pas être son propre parent.');
+    }
+    if (params.parentUnitId) {
+      const parent = await prisma.organizationUnit.findFirst({
+        where: { id: params.parentUnitId, organizationId },
+      });
+      if (!parent) throw new AppError(404, 'GOVERNANCE_PARENT_UNIT_NOT_FOUND', 'Unité parente introuvable.');
+      let cursor = parent;
+      const seen = new Set<string>();
+      while (cursor.parentUnitId) {
+        if (cursor.parentUnitId === unit.id) {
+          throw new AppError(409, 'GOVERNANCE_UNIT_CYCLE', 'Le déplacement créerait une boucle hiérarchique.');
+        }
+        if (seen.has(cursor.id)) break;
+        seen.add(cursor.id);
+        const next = await prisma.organizationUnit.findUnique({ where: { id: cursor.parentUnitId } });
+        if (!next) break;
+        cursor = next;
+      }
+    }
+    return prisma.organizationUnit.update({
+      where: { id: unit.id },
+      data: { parentUnitId: params.parentUnitId ?? null, updatedAt: new Date() },
+    });
+  }
+
+  public async createGovernanceChangeRequestService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    changeType: string;
+    payload: Record<string, unknown>;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'GOVERNANCE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const sensitiveTypes = new Set(['PRIMARY_ADMIN_CHANGE', 'LEGAL_INFORMATION_CHANGE', 'OWNERSHIP_TRANSFER', 'LEGAL_RESPONSIBLE_CHANGE', 'GOVERNANCE_PARAMETERS']);
+    if (!sensitiveTypes.has(params.changeType)) {
+      throw new AppError(400, 'INVALID_GOVERNANCE_CHANGE_TYPE', 'Type de changement non reconnu.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    return prisma.governanceChangeRequest.create({
+      data: {
+        organizationId,
+        requestedByUserId: params.actor.id,
+        changeType: params.changeType,
+        payload: params.payload as any,
+        status: 'PENDING',
+      },
+    });
+  }
+
+  public async reviewGovernanceChangeRequestService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    requestId: string;
+    decision: 'APPROVED' | 'REJECTED';
+    reason?: string;
+  }) {
+    if (params.actor.role !== 'ADMIN') {
+      throw new AppError(403, 'GOVERNANCE_APPROVAL_FORBIDDEN', 'Seul un administrateur autorisé peut approuver.');
+    }
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'GOVERNANCE_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    const request = await prisma.governanceChangeRequest.findFirst({
+      where: { id: params.requestId, organizationId, status: 'PENDING' },
+    });
+    if (!request) throw new AppError(404, 'GOVERNANCE_REQUEST_NOT_FOUND', 'Demande de gouvernance introuvable.');
+    if (params.decision === 'REJECTED' && !params.reason?.trim()) {
+      throw new AppError(400, 'GOVERNANCE_REJECTION_REASON_REQUIRED', 'Motif de refus requis.');
+    }
+    return prisma.governanceChangeRequest.update({
+      where: { id: request.id },
+      data: {
+        status: params.decision,
+        reviewedByUserId: params.actor.id,
+        reviewReason: params.reason?.trim(),
+        reviewedAt: new Date(),
+      },
+    });
+  }
+
+  public async listProductionLinesService(actor: NonNullable<ServerRequestContext['user']>) {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) throw new AppError(403, 'PRODUCTION_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    return prisma.productionLine.findMany({
+      where: { organizationId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  public async createProductionLineService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    code: string;
+    name: string;
+    lineType: string;
+    capacity?: number;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'PRODUCTION_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    if (!params.code.trim() || !params.name.trim() || !params.lineType.trim()) {
+      throw new AppError(400, 'INVALID_PRODUCTION_LINE', 'Code, nom et type requis.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    return prisma.productionLine.create({
+      data: {
+        organizationId,
+        code: params.code.trim(),
+        name: params.name.trim(),
+        lineType: params.lineType.trim(),
+        capacity: params.capacity !== undefined ? new Decimal(params.capacity).toDecimalPlaces(4) : undefined,
+        availableCapacity: params.capacity !== undefined ? new Decimal(params.capacity).toDecimalPlaces(4) : undefined,
+      },
+    });
+  }
+
+  public async listManufacturingOrdersService(actor: NonNullable<ServerRequestContext['user']>, status?: string) {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) throw new AppError(403, 'PRODUCTION_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    return prisma.manufacturingOrder.findMany({
+      where: {
+        organizationId,
+        ...(status ? { status } : {}),
+      },
+      include: { line: true, updates: { orderBy: { createdAt: 'desc' } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  public async createManufacturingOrderService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    lineId?: string;
+    productId: string;
+    productSku: string;
+    plannedQuantity: number;
+    unit: string;
+    plannedStartAt?: string;
+    plannedEndAt?: string;
+    instructions?: string;
+    priority?: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'PRODUCTION_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    this.assertCompanyPermissionService(params.actor, 'company:profile:edit');
+    if (!params.productId || !params.productSku || !params.unit || !Number.isFinite(params.plannedQuantity) || params.plannedQuantity <= 0) {
+      throw new AppError(400, 'INVALID_MANUFACTURING_ORDER', 'Produit, unité et quantité planifiée requis.');
+    }
+    const product = this.repo.findProductById(params.productId);
+    if (!product) throw new AppError(404, 'PRODUCTION_PRODUCT_NOT_FOUND', 'Produit introuvable.');
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    if (params.lineId) {
+      const line = await prisma.productionLine.findFirst({
+        where: { id: params.lineId, organizationId, status: 'ACTIVE' },
+      });
+      if (!line) throw new AppError(404, 'PRODUCTION_LINE_NOT_FOUND', 'Ligne de production introuvable ou inactive.');
+    }
+    const reference = `MO-${new Date().getFullYear()}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+    return prisma.manufacturingOrder.create({
+      data: {
+        organizationId,
+        lineId: params.lineId,
+        reference,
+        productId: product.id,
+        productSku: product.sku,
+        plannedQuantity: new Decimal(params.plannedQuantity).toDecimalPlaces(4),
+        unit: params.unit,
+        plannedStartAt: params.plannedStartAt ? new Date(params.plannedStartAt) : undefined,
+        plannedEndAt: params.plannedEndAt ? new Date(params.plannedEndAt) : undefined,
+        responsibleUserId: params.actor.id,
+        instructions: params.instructions,
+        priority: params.priority || 'NORMAL',
+        status: 'BROUILLON',
+      },
+    });
+  }
+
+  public async updateManufacturingOrderStatusService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    orderId: string;
+    status: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'PRODUCTION_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    const allowedTransitions: Record<string, string[]> = {
+      BROUILLON: ['PLANIFIÉ', 'ANNULÉ'],
+      PLANIFIÉ: ['EN_ATTENTE_DE_MATIÈRES', 'PRÊT', 'ANNULÉ'],
+      EN_ATTENTE_DE_MATIÈRES: ['PLANIFIÉ', 'PRÊT', 'ANNULÉ'],
+      PRÊT: ['EN_PRODUCTION', 'ANNULÉ'],
+      EN_PRODUCTION: ['EN_PAUSE', 'EN_CONTRÔLE', 'PARTIELLEMENT_TERMINÉ', 'TERMINÉ', 'ANNULÉ'],
+      EN_PAUSE: ['EN_PRODUCTION', 'ANNULÉ'],
+      EN_CONTRÔLE: ['PARTIELLEMENT_TERMINÉ', 'TERMINÉ', 'ANNULÉ'],
+      PARTIELLEMENT_TERMINÉ: ['TERMINÉ', 'ANNULÉ'],
+      TERMINÉ: [],
+      ANNULÉ: [],
+    };
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    const order = await prisma.manufacturingOrder.findFirst({
+      where: { id: params.orderId, organizationId },
+    });
+    if (!order) throw new AppError(404, 'MANUFACTURING_ORDER_NOT_FOUND', 'Ordre de fabrication introuvable.');
+    if (!(allowedTransitions[order.status] || []).includes(params.status)) {
+      throw new AppError(409, 'MANUFACTURING_STATUS_TRANSITION_INVALID', `Transition ${order.status} -> ${params.status} non autorisée.`);
+    }
+    return prisma.manufacturingOrder.update({
+      where: { id: order.id },
+      data: { status: params.status, updatedAt: new Date() },
+    });
+  }
+
+  public async addProductionUpdateService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    orderId: string;
+    producedQuantity: number;
+    conformingQuantity: number;
+    rejectedQuantity: number;
+    lostQuantity: number;
+    effectiveDurationMinutes?: number;
+    downtimeMinutes?: number;
+    downtimeReason?: string;
+    observation?: string;
+  }) {
+    const organizationId = this.resolveActorOrganizationId(params.actor);
+    if (!organizationId) throw new AppError(403, 'PRODUCTION_ORGANIZATION_REQUIRED', 'Une organisation active est requise.');
+    if ([params.producedQuantity, params.conformingQuantity, params.rejectedQuantity, params.lostQuantity].some((value) => !Number.isFinite(value) || value < 0)) {
+      throw new AppError(400, 'INVALID_PRODUCTION_QUANTITIES', 'Les quantités doivent être positives ou nulles.');
+    }
+    const prisma = TradeLinkPostgresManager.getPrismaClient();
+    const order = await prisma.manufacturingOrder.findFirst({
+      where: { id: params.orderId, organizationId },
+    });
+    if (!order) throw new AppError(404, 'MANUFACTURING_ORDER_NOT_FOUND', 'Ordre de fabrication introuvable.');
+    if (!['EN_PRODUCTION', 'EN_PAUSE', 'EN_CONTRÔLE', 'PARTIELLEMENT_TERMINÉ'].includes(order.status)) {
+      throw new AppError(409, 'PRODUCTION_UPDATE_STATUS_INVALID', 'Le suivi ne peut être ajouté dans le statut actuel.');
+    }
+    const produced = new Decimal(params.producedQuantity).toDecimalPlaces(4);
+    const conforming = new Decimal(params.conformingQuantity).toDecimalPlaces(4);
+    const rejected = new Decimal(params.rejectedQuantity).toDecimalPlaces(4);
+    const lost = new Decimal(params.lostQuantity).toDecimalPlaces(4);
+    if (conforming.plus(rejected).plus(lost).gt(produced)) {
+      throw new AppError(400, 'PRODUCTION_QUANTITIES_INCONSISTENT', 'Conformes + rebuts + pertes ne peuvent dépasser la quantité produite.');
+    }
+    const update = await prisma.productionUpdate.create({
+      data: {
+        manufacturingOrderId: order.id,
+        operatorUserId: params.actor.id,
+        producedQuantity: produced,
+        conformingQuantity: conforming,
+        rejectedQuantity: rejected,
+        lostQuantity: lost,
+        effectiveDurationMinutes: params.effectiveDurationMinutes,
+        downtimeMinutes: params.downtimeMinutes,
+        downtimeReason: params.downtimeReason,
+        observation: params.observation,
+      },
+    });
+    await prisma.manufacturingOrder.update({
+      where: { id: order.id },
+      data: {
+        producedQuantity: new Decimal(order.producedQuantity.toString()).plus(produced).toDecimalPlaces(4),
+        conformingQuantity: new Decimal(order.conformingQuantity.toString()).plus(conforming).toDecimalPlaces(4),
+        rejectedQuantity: new Decimal(order.rejectedQuantity.toString()).plus(rejected).toDecimalPlaces(4),
+        lostQuantity: new Decimal(order.lostQuantity.toString()).plus(lost).toDecimalPlaces(4),
+        updatedAt: new Date(),
+      },
+    });
+    return update;
+  }
+
+  public assertCompanyPermissionService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    permission: CompanyInternalPermission
+  ): void {
+    if (actor.role !== 'ADMIN' && actor.role !== 'COMPTABLE') {
+      const organizationId = this.resolveActorOrganizationId(actor);
+      const company = organizationId
+        ? this.companyEngine.findCompanyByUserId(actor.id, actor.email, organizationId)
+        : null;
+      if (company?.status === 'SUSPENDED' || company?.status === 'ARCHIVED') {
+        throw new AppError(
+          403,
+          'COMPANY_STATUS_ACCESS_DENIED',
+          `L’organisation active est ${company.status.toLowerCase()} et ne peut pas accéder à cette opération.`
+        );
+      }
+    }
+    if (this.hasCompanyPermissionService(actor, permission)) return;
+    throw new AppError(
+      403,
+      'COMPANY_INTERNAL_PERMISSION_DENIED',
+      `La permission interne "${permission}" est requise pour l’organisation active.`
+    );
+  }
+
+  public hasCompanyPermissionService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    permission: CompanyInternalPermission
+  ): boolean {
+    if (actor.role === 'ADMIN' || actor.role === 'COMPTABLE') return true;
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) return true;
+
+    if (this.companyEngine.hasCompanyRecord(organizationId)) {
+      const company = this.companyEngine.findCompanyByUserId(actor.id, actor.email, organizationId);
+      if (company?.status === 'SUSPENDED' || company?.status === 'ARCHIVED') return false;
+      const member = company?.members.find(
+        (entry) =>
+          entry.status === 'ACTIVE' &&
+          (entry.userId === actor.id || entry.email.toLowerCase() === actor.email.toLowerCase())
+      );
+      return Boolean(member?.permissions.includes(permission));
+    }
+
+    const account = this.findAccountByIdOrEmail(actor.id);
+    return Boolean(
+      account &&
+        this.resolveAccountOrganizationId(account) === organizationId &&
+        INTERNAL_ROLE_DEFAULT_PERMISSIONS.COMPANY_OWNER.includes(permission)
+    );
+  }
+
+  public assertCompanyResourceScopeService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    resource: CompanyResource;
+    action: 'VIEW' | 'MUTATE';
+    resourceId: string;
+    organizationId?: string;
+    ownerUserIds?: string[];
+    assignedUserIds?: string[];
+  }): void {
+    if (
+      params.action === 'MUTATE' &&
+      params.actor.role !== 'ADMIN' &&
+      params.actor.role !== 'COMPTABLE' &&
+      this.getCompanyResourceScope(params.actor, params.resource) === 'READ_ONLY'
+    ) {
+      throw new AppError(403, 'COMPANY_RESOURCE_READ_ONLY', 'Ce périmètre autorise uniquement la consultation.');
+    }
+    if (!this.hasCompanyResourceScopeService(params)) {
+      throw new AppError(403, 'COMPANY_RESOURCE_SCOPE_DENIED', 'Cette ressource est hors du périmètre autorisé.');
+    }
+  }
+
+  public hasCompanyResourceScopeService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    resource: CompanyResource;
+    action: 'VIEW' | 'MUTATE';
+    resourceId: string;
+    organizationId?: string;
+    ownerUserIds?: string[];
+    assignedUserIds?: string[];
+  }): boolean {
+    const { actor, resource, action, resourceId } = params;
+    if (actor.role === 'ADMIN' || actor.role === 'COMPTABLE') return true;
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) return true;
+    const company = this.companyEngine.findCompanyByUserId(actor.id, actor.email, organizationId);
+    const member = company?.members.find(
+      (entry) =>
+        entry.status === 'ACTIVE' &&
+        (entry.userId === actor.id || entry.email.toLowerCase() === actor.email.toLowerCase())
+    );
+    if (!company || !member) return true;
+    const scope = member.resourceScopes?.[resource] ?? 'ORGANIZATION';
+    if (scope === 'READ_ONLY' && action !== 'VIEW') return false;
+    if (params.organizationId !== organizationId) return false;
+
+    switch (scope) {
+      case 'ORGANIZATION':
+      case 'READ_ONLY':
+        return true;
+      case 'OWN_RECORDS':
+        return (params.ownerUserIds ?? []).includes(actor.id);
+      case 'TEAM': {
+        const teamId = member.teamId;
+        const teamUserIds = teamId
+          ? company.members
+              .filter((entry) => entry.status === 'ACTIVE' && entry.teamId === teamId)
+              .map((entry) => entry.userId)
+          : [];
+        return (params.ownerUserIds ?? []).some((ownerId) => teamUserIds.includes(ownerId));
+      }
+      case 'ASSIGNED_RECORDS':
+        return (params.assignedUserIds ?? []).includes(actor.id);
+      case 'CUSTOM':
+        return (member.customResourceIds?.[resource] ?? []).includes(resourceId);
+    }
+  }
+
+  private getCompanyResourceScope(
+    actor: NonNullable<ServerRequestContext['user']>,
+    resource: CompanyResource
+  ) {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    if (!organizationId) return 'ORGANIZATION' as const;
+    const company = this.companyEngine.findCompanyByUserId(actor.id, actor.email, organizationId);
+    const member = company?.members.find(
+      (entry) =>
+        entry.status === 'ACTIVE' &&
+        (entry.userId === actor.id || entry.email.toLowerCase() === actor.email.toLowerCase())
+    );
+    return member?.resourceScopes?.[resource] ?? 'ORGANIZATION';
+  }
+
+  private assertActiveCompanyPermission(
+    actor: NonNullable<ServerRequestContext['user']>,
+    permission: CompanyInternalPermission
+  ): void {
+    this.assertCompanyPermissionService(actor, permission);
+  }
+
   public getCompanyByIdService(
     companyId: string,
     actor: NonNullable<ServerRequestContext['user']>
   ): CompanyB2BRecord {
     try {
-      return this.companyEngine.getCompanyByIdForActor(companyId, actor);
+      const company = this.companyEngine.getCompanyByIdForActor(companyId, actor);
+      if (!this.hasCompanyPermissionService(actor, 'company:documents:view')) {
+        company.supportingDocuments = [];
+      } else {
+        company.supportingDocuments = company.supportingDocuments.filter((document) =>
+          this.hasCompanyResourceScopeService({
+            actor,
+            resource: 'documents',
+            action: 'VIEW',
+            resourceId: document.id,
+            organizationId: companyId,
+            ownerUserIds: [document.uploadedByUserId],
+          })
+        );
+      }
+      return company;
     } catch (err: any) {
       throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
     }
+  }
+
+  public activateCompanyForActorService(params: {
+    companyId: string;
+    actor: NonNullable<ServerRequestContext['user']>;
+    correlationId: string;
+    ipAddress: string;
+  }): { company: CompanyB2BRecord; accessToken: string } {
+    const company = this.getCompanyByIdService(params.companyId, params.actor);
+    if (company.status === 'SUSPENDED' || company.status === 'ARCHIVED') {
+      throw new AppError(403, 'COMPANY_NOT_AVAILABLE', 'Cette organisation est suspendue ou archivée.');
+    }
+
+    const account = this.findAccountByIdOrEmail(params.actor.id);
+    if (!account || account.deletedAt || account.isDeactivated || account.isSuspended) {
+      throw new AppError(403, 'ACCOUNT_NOT_AVAILABLE', 'Le compte ne peut pas activer cette organisation.');
+    }
+    account.companyId = company.id;
+    account.organizationId = company.id;
+
+    const sessionTtlSeconds = TradeLinkRedisManager.getSessionTtlSeconds();
+    const accessToken = signJwtAccessToken(
+      {
+        sub: params.actor.id,
+        email: params.actor.email,
+        role: params.actor.role,
+        sessionId: params.actor.sessionId,
+        mfaVerified: Boolean(params.actor.mfaVerified),
+        organizationId: company.id,
+        companyId: company.id,
+        companyName: company.tradeName || company.legalName,
+      },
+      sessionTtlSeconds
+    );
+
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        actorName: params.actor.email,
+        actorRole: params.actor.role,
+        action: 'COMPANY_ACTIVE_CONTEXT_CHANGED',
+        targetType: 'Company',
+        targetId: company.id,
+        result: 'SUCCESS',
+        correlationId: params.correlationId,
+        ipAddress: params.ipAddress,
+        details: `Organisation active changée pour ${company.legalName}.`,
+      });
+    });
+
+    return { company, accessToken };
   }
 
   public createCompanyService(params: {
@@ -2424,27 +4728,49 @@ export class TradeLinkDomainServices {
     ipAddress: string;
   }): CompanyB2BRecord {
     try {
+      const requiredFields = [
+        'legalName',
+        'actorType',
+        'legalForm',
+        'registrationNumber',
+        'taxId',
+        'countryCode',
+        'headquartersAddress',
+        'city',
+        'postalCode',
+        'contactEmail',
+        'contactPhone',
+      ];
+      const missingFields = requiredFields.filter(
+        (field) => typeof params.body[field] !== 'string' || !params.body[field].trim()
+      );
+      if (missingFields.length > 0) {
+        throw new AppError(
+          400,
+          'VALIDATION_COMPANY_REQUIRED_FIELDS',
+          `Informations obligatoires manquantes : ${missingFields.join(', ')}.`
+        );
+      }
+      if (!['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR'].includes(params.body.actorType)) {
+        throw new AppError(400, 'VALIDATION_COMPANY_ACTOR_TYPE', 'Type d’organisation invalide.');
+      }
+
       const created = this.companyEngine.createCompany({
-        legalName: String(params.body.legalName ?? ''),
+        legalName: String(params.body.legalName),
         tradeName: params.body.tradeName ? String(params.body.tradeName) : undefined,
-        actorType:
-          params.body.actorType === 'FOURNISSEUR'
-            ? 'FOURNISSEUR'
-            : params.body.actorType === 'TRANSPORTEUR'
-            ? 'TRANSPORTEUR'
-            : 'CLIENT',
-        legalForm: String(params.body.legalForm ?? 'SARL'),
-        registrationNumber: String(params.body.registrationNumber ?? ''),
-        taxId: String(params.body.taxId ?? ''),
+        actorType: params.body.actorType,
+        legalForm: String(params.body.legalForm),
+        registrationNumber: String(params.body.registrationNumber),
+        taxId: String(params.body.taxId),
         vatNumber: params.body.vatNumber ? String(params.body.vatNumber) : undefined,
         legalCapital: params.body.legalCapital ? String(params.body.legalCapital) : undefined,
-        currency: params.body.currency ? String(params.body.currency) : 'EUR',
-        countryCode: String(params.body.countryCode ?? 'MA'),
-        headquartersAddress: String(params.body.headquartersAddress ?? 'Siège Social B2B'),
-        city: String(params.body.city ?? 'Casablanca'),
-        postalCode: String(params.body.postalCode ?? '20000'),
-        contactEmail: String(params.body.contactEmail ?? params.actor.email),
-        contactPhone: String(params.body.contactPhone ?? '+212600000000'),
+        currency: params.body.currency ? String(params.body.currency) : undefined,
+        countryCode: String(params.body.countryCode),
+        headquartersAddress: String(params.body.headquartersAddress),
+        city: String(params.body.city),
+        postalCode: String(params.body.postalCode),
+        contactEmail: String(params.body.contactEmail),
+        contactPhone: String(params.body.contactPhone),
         website: params.body.website ? String(params.body.website) : undefined,
         representativeName: params.body.representativeName ? String(params.body.representativeName) : undefined,
         representativeTitle: params.body.representativeTitle ? String(params.body.representativeTitle) : undefined,
@@ -2475,6 +4801,7 @@ export class TradeLinkDomainServices {
         ownerAccount.organizationId = created.id;
       }
 
+      this.persistCompanyProfiles();
       this.repo.executeTransaction((tx) => {
         tx.auditLogs.unshift({
           id: `aud-${Date.now()}`,
@@ -2510,6 +4837,7 @@ export class TradeLinkDomainServices {
         patch: params.patch,
         actor: params.actor,
       });
+      this.persistCompanyProfiles();
       this.repo.executeTransaction((tx) => {
         tx.auditLogs.unshift({
           id: `aud-${Date.now()}`,
@@ -2539,7 +4867,7 @@ export class TradeLinkDomainServices {
     ipAddress: string;
   }) {
     try {
-      return this.companyEngine.addRepresentative({
+      const representative = this.companyEngine.addRepresentative({
         companyId: params.companyId,
         representative: {
           fullName: String(params.body.fullName ?? ''),
@@ -2553,6 +4881,8 @@ export class TradeLinkDomainServices {
         },
         actor: params.actor,
       });
+      this.persistCompanyProfiles();
+      return representative;
     } catch (err: any) {
       throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
     }
@@ -2566,7 +4896,15 @@ export class TradeLinkDomainServices {
     ipAddress: string;
   }) {
     try {
-      return this.companyEngine.addSupportingDocument({
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'documents',
+        action: 'MUTATE',
+        resourceId: `new-document:${params.companyId}`,
+        organizationId: params.companyId,
+        ownerUserIds: [params.actor.id],
+      });
+      const document = this.companyEngine.addSupportingDocument({
         companyId: params.companyId,
         docType: String(params.body.docType ?? 'RNE_KBIS'),
         title: String(params.body.title ?? 'Justificatif Entreprise'),
@@ -2576,6 +4914,8 @@ export class TradeLinkDomainServices {
         virusScanStatus: params.body.virusScanStatus ?? 'CLEAN',
         actor: params.actor,
       });
+      this.persistCompanyProfiles();
+      return document;
     } catch (err: any) {
       throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
     }
@@ -2586,6 +4926,9 @@ export class TradeLinkDomainServices {
     invitedEmail: string;
     targetInternalRole: CompanyInternalRole;
     customPermissions?: CompanyInternalPermission[];
+    resourceScopes?: CompanyResourceScopes;
+    customResourceIds?: CompanyResourceIds;
+    teamId?: string;
     actor: NonNullable<ServerRequestContext['user']>;
     correlationId: string;
     ipAddress: string;
@@ -2596,8 +4939,12 @@ export class TradeLinkDomainServices {
         invitedEmail: params.invitedEmail,
         targetInternalRole: params.targetInternalRole,
         customPermissions: params.customPermissions,
+        resourceScopes: params.resourceScopes,
+        customResourceIds: params.customResourceIds,
+        teamId: params.teamId,
         actor: params.actor,
       });
+      this.persistCompanyProfiles();
       this.repo.executeTransaction((tx) => {
         tx.auditLogs.unshift({
           id: `aud-${Date.now()}`,
@@ -2638,10 +4985,11 @@ export class TradeLinkDomainServices {
           fullName: acc?.fullName ?? params.actor.email,
         },
       });
-      if (acc) {
+      if (acc && (!acc.companyId || acc.companyId === `org-${acc.userId}`)) {
         acc.companyId = params.companyId;
         acc.organizationId = params.companyId;
       }
+      this.persistCompanyProfiles();
       return member;
     } catch (err: any) {
       throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
@@ -2653,10 +5001,46 @@ export class TradeLinkDomainServices {
     targetMemberId: string;
     internalRole?: CompanyInternalRole;
     permissions?: CompanyInternalPermission[];
+    resourceScopes?: CompanyResourceScopes;
+    customResourceIds?: CompanyResourceIds;
+    teamId?: string | null;
     actor: NonNullable<ServerRequestContext['user']>;
   }) {
     try {
-      return this.companyEngine.updateMemberPermissions(params);
+      const member = this.companyEngine.updateMemberPermissions(params);
+      this.persistCompanyProfiles();
+      return member;
+    } catch (err: any) {
+      throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
+    }
+  }
+
+  public transferCompanyOwnershipService(params: {
+    companyId: string;
+    newOwnerMemberId: string;
+    actor: NonNullable<ServerRequestContext['user']>;
+    correlationId: string;
+    ipAddress: string;
+  }): CompanyB2BRecord {
+    try {
+      const updated = this.companyEngine.transferCompanyOwnership(params);
+      this.persistCompanyProfiles();
+      this.repo.executeTransaction((tx) => {
+        tx.auditLogs.unshift({
+          id: `aud-${Date.now()}`,
+          timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+          actorName: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'COMPANY_OWNERSHIP_TRANSFERRED',
+          targetType: 'Company',
+          targetId: params.companyId,
+          result: 'SUCCESS',
+          correlationId: params.correlationId,
+          ipAddress: params.ipAddress,
+          details: `Propriété transférée au membre ${params.newOwnerMemberId}.`,
+        });
+      });
+      return updated;
     } catch (err: any) {
       throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
     }
@@ -2668,7 +5052,24 @@ export class TradeLinkDomainServices {
     actor: NonNullable<ServerRequestContext['user']>;
   }) {
     try {
-      return this.companyEngine.removeMember(params);
+      const result = this.companyEngine.removeMember(params);
+      this.persistCompanyProfiles();
+      return result;
+    } catch (err: any) {
+      throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
+    }
+  }
+
+  public updateCompanyMemberStatusService(params: {
+    companyId: string;
+    targetMemberId: string;
+    status: 'ACTIVE' | 'SUSPENDED';
+    actor: NonNullable<ServerRequestContext['user']>;
+  }): CompanyMemberRecord {
+    try {
+      const member = this.companyEngine.updateMemberStatus(params);
+      this.persistCompanyProfiles();
+      return member;
     } catch (err: any) {
       throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
     }
@@ -2681,7 +5082,17 @@ export class TradeLinkDomainServices {
     actor: NonNullable<ServerRequestContext['user']>;
   }) {
     try {
-      return this.companyEngine.updateCompanyStatusByAdmin(params);
+      const company = this.companyEngine.updateCompanyStatusByAdmin(params);
+      this.persistCompanyProfiles();
+      this.logAudit(
+        params.actor,
+        'COMPANY_STATUS_UPDATED',
+        'Company',
+        company.id,
+        'SUCCESS',
+        `Statut défini à ${company.status}. Motif : ${params.reason.trim()}.`
+      );
+      return company;
     } catch (err: any) {
       throw new AppError(err.statusCode || 400, err.errorCode || err.message, err.message);
     }
@@ -2704,7 +5115,11 @@ export class TradeLinkDomainServices {
     const effectiveRole = acc?.role ?? actor.role;
     const effectiveEmail = acc?.email ?? actor.email;
     const actorSpec = TRADELINK_ACTOR_SPECIFICATIONS[effectiveRole];
-    const company = this.companyEngine.findCompanyByUserId(targetUserId, effectiveEmail);
+    const company = this.companyEngine.findCompanyByUserId(
+      targetUserId,
+      effectiveEmail,
+      acc ? this.resolveAccountOrganizationId(acc) : actor.organizationId ?? actor.companyId
+    );
     const snapshot = this.repo.getSnapshot();
 
     const userOrders = snapshot.orders.filter(
@@ -2713,7 +5128,7 @@ export class TradeLinkDomainServices {
     const userKyc = snapshot.kycDossiers.find((d) => d.userId === targetUserId);
     const notifs = this.repo.listNotifications({ userId: targetUserId });
     const unreadNotifsCount = notifs.filter((n) => !n.isRead).length;
-    const conversations = this.repo.listConversationsForUser(targetUserId, effectiveRole);
+    const conversations = this.repo.listConversationsForUser(targetUserId);
     const recentActivities = snapshot.auditLogs
       .filter((a) => a.actorName === effectiveEmail || a.targetId === targetUserId || effectiveRole === 'ADMIN')
       .slice(0, 15);
@@ -2769,6 +5184,15 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): OrderRecord {
+    this.assertActiveCompanyPermission(params.actor, 'company:orders:create');
+    this.assertCompanyResourceScopeService({
+      actor: params.actor,
+      resource: 'orders',
+      action: 'MUTATE',
+      resourceId: 'new-order',
+      organizationId: this.resolveActorOrganizationId(params.actor),
+      ownerUserIds: [params.actor.id],
+    });
     if (params.idempotencyKey) {
       const existingByIdempotency = this.repo
         .getSnapshot()
@@ -2975,194 +5399,465 @@ export class TradeLinkDomainServices {
     };
   }
 
-  // 3B. KYCService — Dépôt, scan antivirus et chiffrement par enveloppe AES-256-GCM d'un justificatif
-  public uploadAndEncryptKycDocumentTransactional(params: {
+  public listKycDossiersForActor(
+    actor: NonNullable<ServerRequestContext['user']>
+  ): (KYCDossier & { organizationId?: string })[] {
+    const dossiers = this.repo.getSnapshot().kycDossiers;
+    if (actor.role === 'ADMIN') return dossiers;
+
+    const organizationsWithKycAccess = new Set(
+      this.companyEngine
+        .listCompaniesForActor(actor)
+        .filter((company) =>
+          company.members.some(
+            (member) =>
+              member.status === 'ACTIVE' &&
+              (member.userId === actor.id || member.email.toLowerCase() === actor.email.toLowerCase()) &&
+              member.permissions.includes('company:kyc:view')
+          )
+        )
+        .map((company) => company.id)
+    );
+
+    return dossiers.filter(
+      (dossier) =>
+        (dossier.userId === actor.id && dossier.organizationId === undefined) ||
+        (dossier.organizationId !== undefined &&
+          organizationsWithKycAccess.has(dossier.organizationId))
+    );
+  }
+
+  private assertKycDossierAccess(
+    dossier: KYCDossier & { organizationId?: string },
+    actor: NonNullable<ServerRequestContext['user']>,
+    permission: CompanyInternalPermission
+  ): void {
+    if (actor.role === 'ADMIN') return;
+    if (!dossier.organizationId) {
+      if (dossier.userId === actor.id) return;
+      throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès refusé à ce dossier KYC.');
+    }
+    try {
+      this.companyEngine.assertCompanyPermissionForActor(
+        dossier.organizationId,
+        actor,
+        permission
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        'statusCode' in error &&
+        typeof error.statusCode === 'number' &&
+        'errorCode' in error &&
+        typeof error.errorCode === 'string'
+      ) {
+        throw new AppError(error.statusCode, error.errorCode, error.message);
+      }
+      throw error;
+    }
+  }
+
+  private assertKycDossierEditable(dossier: KYCDossier): void {
+    if (dossier.status !== 'PENDING_SUBMISSION' && dossier.status !== 'COMPLEMENT_REQUESTED') {
+      throw new AppError(
+        409,
+        'KYC_DOSSIER_LOCKED',
+        'Le dossier KYC est verrouillé après soumission ou décision administrative.'
+      );
+    }
+  }
+
+  public submitKycDossierTransactional(params: {
     dossierId: string;
-    docType: string;
-    fileName: string;
-    fileSizeBytes?: number;
-    mimeType?: string;
     actor: NonNullable<ServerRequestContext['user']>;
     correlationId: string;
     ipAddress: string;
   }) {
-    return this.repo.executeTransaction((tx) => {
-      const dos = tx.kycDossiers.find((d) => d.id === params.dossierId);
-      if (!dos) {
+    const result = this.repo.executeTransaction((tx) => {
+      const dossier = tx.kycDossiers.find((item) => item.id === params.dossierId);
+      if (!dossier) {
         throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
       }
+      this.assertKycDossierAccess(dossier, params.actor, 'company:kyc:submit');
+      this.assertKycDossierEditable(dossier);
 
-      // Protection IDOR : seul le propriétaire du dossier ou un ADMIN peut déposer une pièce
-      if (params.actor.role !== 'ADMIN' && dos.userId !== params.actor.id) {
+      const completion = checkMandatoryKycCompletion(
+        dossier.actorType,
+        dossier.documents,
+        dossier.jurisdiction
+      );
+      if (!completion.allMandatoryUploaded) {
         throw new AppError(
-          403,
-          'RESOURCE_OWNERSHIP_VIOLATION',
-          'Interdit (Protection IDOR) : vous ne pouvez déposer des pièces que sur votre propre dossier KYC.'
+          409,
+          'KYC_REQUIRED_DOCUMENTS_INCOMPLETE',
+          `Pièces obligatoires manquantes : ${completion.missingMandatoryDocTypes.join(', ')}.`
+        );
+      }
+      if (
+        !dossier.submittedAt &&
+        computeKycCountdown7Days(dossier.startedAt).isPastDeadlineJ7
+      ) {
+        throw new AppError(
+          409,
+          'KYC_SUBMISSION_DEADLINE_PASSED',
+          'Le délai de soumission KYC est dépassé ; contactez l’administration.'
         );
       }
 
-      let encryptedResult;
-      try {
-        encryptedResult = encryptAndStoreKycDocument({
-          dossierId: dos.id,
-          actorType: dos.actorType,
-          docType: params.docType,
-          fileName: params.fileName,
-          fileSizeBytes: params.fileSizeBytes,
-          mimeType: params.mimeType,
-        });
-      } catch (err) {
-        if (err instanceof Error && err.message === 'KYC_SECURITY_MALICIOUS_FILE_EXTENSION') {
-          throw new AppError(
-            400,
-            'KYC_SECURITY_MALICIOUS_FILE_EXTENSION',
-            'Rejet Antivirus / Sécurité : les fichiers exécutables ou scripts sont strictement interdits.'
-          );
-        }
-        if (err instanceof Error && err.message === 'KYC_FILE_SIZE_EXCEEDS_10MB') {
-          throw new AppError(
-            400,
-            'KYC_FILE_SIZE_EXCEEDS_10MB',
-            'La taille du fichier dépasse la limite maximale autorisée de 10 Mo.'
-          );
-        }
-        throw err;
-      }
-
-      const { documentItem } = encryptedResult;
-      dos.documents = [
-        ...dos.documents.filter((existing) => existing.docType !== params.docType),
+      const nowIso = new Date().toISOString();
+      dossier.status = 'SUBMITTED_IN_TIME_PENDING_REVIEW';
+      dossier.submittedAt = dossier.submittedAt ?? nowIso;
+      dossier.history = [
         {
-          id: documentItem.id,
-          docType: documentItem.docType,
-          label: documentItem.label,
-          fileName: documentItem.fileName,
-          uploadedAt: documentItem.uploadedAt,
-          sha256: documentItem.sha256,
-          encryptionKeyId: documentItem.encryptionKeyId,
-          status: 'UPLOADED',
-          mimeType: documentItem.encryptedMeta.mimeType,
-          fileSizeBytes: documentItem.encryptedMeta.fileSizeBytes,
-          encryptedVaultUri: documentItem.encryptedMeta.encryptedVaultUri,
-          ivHex: documentItem.encryptedMeta.ivHex,
-          authTagHex: documentItem.encryptedMeta.authTagHex,
-          virusScanStatus: documentItem.encryptedMeta.virusScanStatus,
-        },
-      ];
-
-      const completion = checkMandatoryKycCompletion(dos.actorType, dos.documents, dos.jurisdiction);
-      const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-      if (completion.allMandatoryUploaded && dos.daysElapsed < 7 && dos.status !== 'VALIDATED') {
-        dos.status = 'SUBMITTED_IN_TIME_PENDING_REVIEW';
-        dos.submittedAt = dos.submittedAt ?? nowIso;
-      }
-
-      dos.history = [
-        {
-          id: `khist-${Date.now()}`,
+          id: `khist-${crypto.randomUUID()}`,
           timestamp: nowIso,
           actorName: params.actor.email,
           actorRole: params.actor.role,
-          action: completion.allMandatoryUploaded
-            ? 'ALL_MANDATORY_SUBMITTED_IN_TIME'
-            : 'DOCUMENT_UPLOADED_ENCRYPTED',
-          summary: `Pièce ${params.docType} (${params.fileName}) chiffrée AES-256-GCM. Complétude obligatoire : ${completion.uploadedMandatory}/${completion.totalMandatory}.`,
+          action: 'KYC_SUBMITTED',
+          summary: 'Le dossier KYC complet a été soumis pour vérification administrative.',
         },
-        ...(dos.history ?? []),
+        ...(dossier.history ?? []),
       ];
-
       tx.auditLogs.unshift({
-        id: `aud-${Date.now()}`,
+        id: `aud-${crypto.randomUUID()}`,
         timestamp: nowIso,
         actorName: params.actor.email,
         actorRole: params.actor.role,
-        action: 'KYC_DOCUMENT_UPLOADED_ENCRYPTED',
-        targetType: 'KYCDocument',
-        targetId: `${dos.id}:${documentItem.id}`,
+        action: 'KYC_DOSSIER_SUBMITTED',
+        targetType: 'KYC',
+        targetId: dossier.id,
         result: 'SUCCESS',
         correlationId: params.correlationId,
         ipAddress: params.ipAddress,
-        details: `Pièce ${params.docType} (${params.fileName}) chiffrée AES-256-GCM (SHA-256: ${documentItem.sha256.slice(
-          0,
-          16
-        )}...).`,
+        details: `Le dossier KYC ${dossier.id} a été soumis après validation de la complétude documentaire.`,
       });
-
-      return {
-        dossier: dos,
-        uploadedDocument: documentItem,
-        completion,
-        ruleEvaluation: evaluateKYCDossierRule(dos),
-      };
+      return dossier;
     });
+
+    this.dispatchKycNotification({
+      userId: result.userId,
+      milestone: 'SUBMITTED',
+    });
+    return { dossier: result };
+  }
+
+  // 3B. KYCService — Dépôt, scan antivirus et chiffrement par enveloppe AES-256-GCM d'un justificatif
+  public async uploadAndEncryptKycDocumentTransactional(params: {
+    dossierId: string;
+    docType: string;
+    fileName: string;
+    file: Buffer;
+    actor: NonNullable<ServerRequestContext['user']>;
+    correlationId: string;
+    ipAddress: string;
+  }) {
+    const initialDossier = this.repo.getSnapshot().kycDossiers.find((d) => d.id === params.dossierId);
+    if (!initialDossier) {
+      throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
+    }
+    this.assertKycDossierAccess(initialDossier, params.actor, 'company:kyc:submit');
+    this.assertKycDossierEditable(initialDossier);
+    const docSpec = getRequiredDocsForDossier(
+      initialDossier.actorType,
+      initialDossier.jurisdiction
+    ).find((document) => document.docType === params.docType);
+    if (!docSpec) {
+      throw new AppError(400, 'KYC_DOCUMENT_TYPE_NOT_ALLOWED', 'Type de document non autorisé pour ce dossier.');
+    }
+
+    let storedDocument;
+    try {
+      storedDocument = await kycDocumentStorageService.storeDocument({
+        dossierId: initialDossier.id,
+        docType: params.docType,
+        fileName: params.fileName,
+        file: params.file,
+        allowedFormats: docSpec.acceptedFormats,
+        maxFileSizeBytes: docSpec.maxSizeMb * 1024 * 1024,
+      });
+    } catch (error) {
+      if (error instanceof KycDocumentStorageError) {
+        throw new AppError(error.statusCode, error.code, error.message);
+      }
+      throw error;
+    }
+
+    try {
+      const result = await this.repo.executeTransaction((tx) => {
+        const dos = tx.kycDossiers.find((d) => d.id === params.dossierId);
+        if (!dos) {
+          throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
+        }
+        this.assertKycDossierAccess(dos, params.actor, 'company:kyc:submit');
+        this.assertKycDossierEditable(dos);
+
+        const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const documentItem = {
+          id: `kdoc-${crypto.randomUUID()}`,
+          docType: params.docType as KYCDossier['documents'][number]['docType'],
+          label:
+            getRequiredDocsForDossier(dos.actorType, dos.jurisdiction).find(
+              (document) => document.docType === params.docType
+            )?.labelFr ?? `Justificatif ${params.docType}`,
+          fileName: params.fileName.replace(/\\/g, '/').split('/').pop()?.trim() ?? '',
+          uploadedAt: nowIso,
+          sha256: storedDocument.sha256,
+          encryptionKeyId: storedDocument.encryptionKeyId,
+          status: 'UPLOADED' as const,
+          mimeType: storedDocument.mimeType,
+          fileSizeBytes: storedDocument.fileSizeBytes,
+          encryptedVaultUri: storedDocument.encryptedVaultUri,
+          ivHex: storedDocument.ivHex,
+          authTagHex: storedDocument.authTagHex,
+          virusScanStatus: 'CLEAN' as const,
+          storageObjectKey: storedDocument.objectKey,
+          wrappedDataKey: storedDocument.wrappedDataKey,
+          storageStatus: 'PRIVATE_ENCRYPTED' as const,
+          virusScanEngine: storedDocument.virusScanEngine,
+          virusScannedAt: storedDocument.virusScannedAt,
+        };
+        const nextVersion =
+          Math.max(
+            0,
+            ...dos.documents
+              .filter((existing) => existing.docType === params.docType)
+              .map((existing) => existing.version ?? 1)
+          ) + 1;
+        dos.documents = [
+          ...dos.documents.map((existing) =>
+            existing.docType === params.docType
+              ? { ...existing, status: 'SUPERSEDED' as const, supersededAt: nowIso }
+              : existing
+          ),
+          { ...documentItem, version: nextVersion },
+        ];
+
+        const completion = checkMandatoryKycCompletion(
+          dos.actorType,
+          dos.documents,
+          dos.jurisdiction
+        );
+        dos.history = [
+          {
+            id: `khist-${crypto.randomUUID()}`,
+            timestamp: nowIso,
+            actorName: params.actor.email,
+            actorRole: params.actor.role,
+            action: completion.allMandatoryUploaded
+              ? 'ALL_MANDATORY_DOCUMENTS_UPLOADED'
+              : 'DOCUMENT_UPLOADED_ENCRYPTED',
+            summary: `Pièce ${params.docType} déposée après contrôle antivirus et chiffrement. Complétude obligatoire : ${completion.uploadedMandatory}/${completion.totalMandatory}.`,
+          },
+          ...(dos.history ?? []),
+        ];
+
+        tx.auditLogs.unshift({
+          id: `aud-${crypto.randomUUID()}`,
+          timestamp: nowIso,
+          actorName: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'KYC_DOCUMENT_UPLOADED_ENCRYPTED',
+          targetType: 'KYCDocument',
+          targetId: `${dos.id}:${documentItem.id}`,
+          result: 'SUCCESS',
+          correlationId: params.correlationId,
+          ipAddress: params.ipAddress,
+          details: `Pièce ${params.docType} déposée (SHA-256: ${documentItem.sha256.slice(0, 16)}...).`,
+        });
+
+        const dossierForResponse = structuredClone(dos);
+        dossierForResponse.documents = dossierForResponse.documents.map((document) => {
+          const { storageObjectKey: _storageObjectKey, wrappedDataKey: _wrappedDataKey, ...safeDocument } =
+            document;
+          return safeDocument;
+        });
+        const { storageObjectKey: _storageObjectKey, wrappedDataKey: _wrappedDataKey, ...safeUploadedDocument } =
+          documentItem;
+        return {
+          dossier: dossierForResponse,
+          uploadedDocument: safeUploadedDocument,
+          completion,
+          ruleEvaluation: evaluateKYCDossierRule(dos),
+        };
+      });
+      this.dispatchKycNotification({
+        userId: result.dossier.userId,
+        milestone: 'DOCUMENT_UPLOADED',
+      });
+      return result;
+    } catch (error) {
+      await kycDocumentStorageService.deleteDocument(storedDocument.objectKey);
+      if (error instanceof AppError) throw error;
+      if (error instanceof KycDocumentStorageError) {
+        throw new AppError(error.statusCode, error.code, error.message);
+      }
+      throw error;
+    }
   }
 
   // 3C. KYCService — Prévisualisation sécurisée et déchiffrement KMS journalisé
-  public previewEncryptedKycDocument(params: {
+  public async previewEncryptedKycDocument(params: {
     dossierId: string;
     docId: string;
     actor: NonNullable<ServerRequestContext['user']>;
     correlationId: string;
     ipAddress: string;
   }) {
-    return this.repo.executeTransaction((tx) => {
-      const dos = tx.kycDossiers.find((d) => d.id === params.dossierId);
-      if (!dos) {
-        throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
-      }
+    const snapshotDossier = this.repo.getSnapshot().kycDossiers.find(
+      (dossier) => dossier.id === params.dossierId
+    );
+    if (!snapshotDossier) {
+      throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
+    }
+    this.assertKycDossierAccess(
+      snapshotDossier,
+      params.actor,
+      'company:kyc:documents:view'
+    );
+    const snapshotDocument = snapshotDossier.documents.find((document) => document.id === params.docId);
+    if (!snapshotDocument) {
+      throw new AppError(404, 'KYC_DOCUMENT_NOT_FOUND', 'Document KYC introuvable.');
+    }
+    if (
+      !snapshotDocument.storageObjectKey ||
+      !snapshotDocument.wrappedDataKey ||
+      !snapshotDocument.ivHex ||
+      !snapshotDocument.authTagHex ||
+      snapshotDocument.virusScanStatus !== 'CLEAN'
+    ) {
+      throw new AppError(
+        409,
+        'KYC_DOCUMENT_STORAGE_UNAVAILABLE',
+        'Ce document ne dispose pas de métadonnées de stockage sécurisé vérifiables.'
+      );
+    }
 
-      if (params.actor.role !== 'ADMIN' && dos.userId !== params.actor.id) {
-        throw new AppError(
-          403,
-          'RESOURCE_OWNERSHIP_VIOLATION',
-          'Interdit (Protection IDOR) : vous ne pouvez pas prévisualiser les pièces KYC d’un autre utilisateur.'
+    let content: Buffer;
+    try {
+      content = await kycDocumentStorageService.decryptDocument({
+        objectKey: snapshotDocument.storageObjectKey,
+        wrappedDataKey: snapshotDocument.wrappedDataKey,
+        ivHex: snapshotDocument.ivHex,
+        authTagHex: snapshotDocument.authTagHex,
+        sha256: snapshotDocument.sha256,
+      });
+    } catch (error) {
+      if (error instanceof KycDocumentStorageError) {
+        throw new AppError(error.statusCode, error.code, error.message);
+      }
+      throw error;
+    }
+
+    try {
+      const document = this.repo.executeTransaction((tx) => {
+        const dossier = tx.kycDossiers.find((item) => item.id === params.dossierId);
+        const doc = dossier?.documents.find((item) => item.id === params.docId);
+        if (!dossier || !doc) {
+          throw new AppError(404, 'KYC_DOCUMENT_NOT_FOUND', 'Document KYC introuvable.');
+        }
+        this.assertKycDossierAccess(
+          dossier,
+          params.actor,
+          'company:kyc:documents:view'
         );
-      }
 
-      const doc = dos.documents.find((item) => item.id === params.docId);
-      if (!doc) {
-        throw new AppError(404, 'KYC_DOCUMENT_NOT_FOUND', 'Document KYC introuvable.');
-      }
-
-      const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
-      dos.history = [
-        {
-          id: `khist-${Date.now()}`,
+        const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        dossier.history = [
+          {
+            id: `khist-${crypto.randomUUID()}`,
+            timestamp: nowIso,
+            actorName: params.actor.email,
+            actorRole: params.actor.role,
+            action: 'DOCUMENT_PREVIEWED',
+            summary: `Document ${doc.docType} déchiffré et vérifié avant consultation.`,
+          },
+          ...(dossier.history ?? []),
+        ];
+        tx.auditLogs.unshift({
+          id: `aud-${crypto.randomUUID()}`,
           timestamp: nowIso,
           actorName: params.actor.email,
           actorRole: params.actor.role,
-          action: 'DOCUMENT_PREVIEWED',
-          summary: `Déchiffrement KMS à la volée et prévisualisation autorisée de ${doc.fileName}.`,
-        },
-        ...(dos.history ?? []),
-      ];
+          action: 'KYC_ENCRYPTED_DOCUMENT_PREVIEWED',
+          targetType: 'KYCDocument',
+          targetId: `${dossier.id}:${doc.id}`,
+          result: 'SUCCESS',
+          correlationId: params.correlationId,
+          ipAddress: params.ipAddress,
+          details: `Document KYC déchiffré après vérification d’intégrité (SHA-256: ${doc.sha256.slice(0, 16)}...).`,
+        });
+        const {
+          storageObjectKey: _storageObjectKey,
+          wrappedDataKey: _wrappedDataKey,
+          ...safeDocument
+        } = doc;
+        return safeDocument;
+      });
+      return {
+        document,
+        content,
+        mimeType: snapshotDocument.mimeType ?? 'application/octet-stream',
+      };
+    } catch (error) {
+      content.fill(0);
+      throw error;
+    }
+  }
 
+  // 3D. KYCService — Prise en charge administrative du dossier
+  public assignKycDossierToSelfTransactional(params: {
+    dossierId: string;
+    actor: NonNullable<ServerRequestContext['user']>;
+    correlationId: string;
+    ipAddress: string;
+  }) {
+    if (params.actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_ADMIN_ONLY', 'Action réservée aux administrateurs TRADELINK.');
+    }
+
+    return this.repo.executeTransaction((tx) => {
+      const dossier = tx.kycDossiers.find((item) => item.id === params.dossierId);
+      if (!dossier) {
+        throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
+      }
+      if (dossier.assignedToUserId !== undefined && dossier.assignedToUserId !== params.actor.id) {
+        throw new AppError(409, 'KYC_DOSSIER_ALREADY_ASSIGNED', 'Ce dossier est déjà pris en charge.');
+      }
+      if (dossier.assignedToUserId === params.actor.id) {
+        return { dossier, alreadyAssigned: true };
+      }
+
+      const nowIso = new Date().toISOString();
+      dossier.assignedToUserId = params.actor.id;
+      dossier.history = [
+        {
+          id: `khist-${crypto.randomUUID()}`,
+          timestamp: nowIso,
+          actorName: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'KYC_ASSIGNED',
+          summary: 'Le dossier a été pris en charge par un administrateur.',
+        },
+        ...(dossier.history ?? []),
+      ];
       tx.auditLogs.unshift({
-        id: `aud-${Date.now()}`,
+        id: `aud-${crypto.randomUUID()}`,
         timestamp: nowIso,
         actorName: params.actor.email,
         actorRole: params.actor.role,
-        action: 'KYC_ENCRYPTED_DOCUMENT_PREVIEWED',
-        targetType: 'KYCDocument',
-        targetId: `${dos.id}:${doc.id}`,
+        action: 'KYC_DOSSIER_ASSIGNED',
+        targetType: 'KYC',
+        targetId: dossier.id,
         result: 'SUCCESS',
         correlationId: params.correlationId,
         ipAddress: params.ipAddress,
-        details: `Prévisualisation KMS autorisée pour ${doc.fileName} (SHA-256: ${doc.sha256.slice(0, 16)}...).`,
+        details: `Le dossier KYC ${dossier.id} a été pris en charge.`,
       });
-
-      return {
-        dossierId: dos.id,
-        companyName: dos.companyName,
-        document: doc,
-        decryptedPreviewContent: `CERTIFIED_PREVIEW::${dos.companyName}::${doc.docType}::${doc.fileName}`,
-        integrityVerified: true,
-      };
+      return { dossier, alreadyAssigned: false };
     });
   }
 
-  // 3D. KYCService — Commentaire administratif horodaté
+  // 3E. KYCService — Commentaire administratif horodaté
   public addAdminKycCommentTransactional(params: {
     dossierId: string;
     comment: string;
@@ -3233,11 +5928,16 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }) {
-    return this.repo.executeTransaction((tx) => {
+    let accountForDecision: RegisteredAccountRecord | undefined;
+    const result = this.repo.executeTransaction((tx) => {
       const dos = tx.kycDossiers.find((d) => d.id === params.dossierId);
       if (!dos) {
         throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
       }
+      assertKycDecisionTransition(dos, params.decision);
+      accountForDecision = Array.from(this.accountsByEmail.values()).find(
+        (account) => account.userId === dos.userId
+      );
 
       const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
@@ -3316,9 +6016,80 @@ export class TradeLinkDomainServices {
           ? `${params.decision} — Motif : ${params.reason}`
           : `Dossier KYC ${params.decision}.`,
       });
+      if (
+        accountForDecision &&
+        params.decision === 'VALIDATED' &&
+        accountForDecision.emailVerified &&
+        accountForDecision.role === 'VISITEUR' &&
+        ONBOARDING_BUSINESS_ROLES.has(accountForDecision.requestedRole)
+      ) {
+        tx.auditLogs.unshift({
+          id: `aud-role-${Date.now()}`,
+          timestamp: nowIso,
+          actorName: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'AUTH_ROLE_ASSIGNED_AFTER_KYC_APPROVAL',
+          targetType: 'User',
+          targetId: accountForDecision.userId,
+          result: 'SUCCESS',
+          correlationId: params.correlationId,
+          ipAddress: params.ipAddress,
+          details: `Rôle ${accountForDecision.requestedRole} accordé après validation du dossier KYC ${dos.id}.`,
+        });
+      }
+      if (
+        accountForDecision &&
+        params.decision !== 'VALIDATED' &&
+        accountForDecision.role !== 'VISITEUR'
+      ) {
+        tx.auditLogs.unshift({
+          id: `aud-role-${Date.now()}`,
+          timestamp: nowIso,
+          actorName: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'AUTH_ROLE_REVOKED_KYC_NOT_VALIDATED',
+          targetType: 'User',
+          targetId: accountForDecision.userId,
+          result: 'SUCCESS',
+          correlationId: params.correlationId,
+          ipAddress: params.ipAddress,
+          details: `Rôle métier révoqué à la suite de la décision KYC ${params.decision} pour le dossier ${dos.id}.`,
+        });
+      }
 
       return { dossier: dos, ruleEvaluation, decision: decisionRec };
     });
+
+    if (accountForDecision) {
+      if (params.decision === 'VALIDATED') {
+        accountForDecision.kycStatus = 'VALIDATED';
+        this.promoteKycApprovedAccount(accountForDecision);
+      } else {
+        accountForDecision.kycStatus =
+          params.decision === 'REJECTED' ? 'REJECTED' : 'SUBMITTED';
+        const roleChanged = accountForDecision.role !== 'VISITEUR';
+        accountForDecision.role = 'VISITEUR';
+        if (roleChanged) {
+          revokeUserActiveSession(accountForDecision.userId);
+        }
+      }
+    }
+
+    const notificationMilestone =
+      params.decision === 'VALIDATED'
+        ? 'VALIDATED'
+        : params.decision === 'REJECTED'
+          ? 'REJECTED'
+          : params.decision === 'COMPLEMENT_REQUESTED'
+            ? 'COMPLEMENT_REQUESTED'
+            : 'REACTIVATED';
+    this.dispatchKycNotification({
+      userId: result.dossier.userId,
+      milestone: notificationMilestone,
+      reason: params.reason,
+    });
+
+    return result;
   }
 
   // 3F. KYCCronService — Tâche programmée J+1, J+3, J+5, J+6 et suspension conditionnelle J+7
@@ -3328,32 +6099,8 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }) {
-    return this.repo.executeTransaction((tx) => {
+    const report = this.repo.executeTransaction((tx) => {
       const report = executeKycCronBatch(tx.kycDossiers, params.simulatedDayOverride);
-
-      // Journalisation des rappels et suspensions automatiques
-      for (const r of report.remindersTriggered) {
-        tx.kycReminders?.push({
-          id: `rem-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
-          kycId: r.dossierId,
-          userId: tx.kycDossiers.find((d) => d.id === r.dossierId)?.userId ?? '',
-          milestone: r.milestone,
-          channel: 'EMAIL',
-          status: 'SENT',
-          sentAt: report.executedAt,
-        });
-      }
-      for (const s of report.suspendedAtJ7) {
-        tx.kycReminders?.push({
-          id: `rem-j7-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
-          kycId: s.dossierId,
-          userId: tx.kycDossiers.find((d) => d.id === s.dossierId)?.userId ?? '',
-          milestone: 'J+7',
-          channel: 'EMAIL',
-          status: 'SENT',
-          sentAt: report.executedAt,
-        });
-      }
 
       tx.auditLogs.unshift({
         id: `aud-${Date.now()}`,
@@ -3371,6 +6118,38 @@ export class TradeLinkDomainServices {
 
       return report;
     });
+
+    const reminderEvents = [
+      ...report.remindersTriggered,
+      ...report.suspendedAtJ7.map((event) => ({ ...event, milestone: 'J+7' as const })),
+    ];
+    for (const event of reminderEvents) {
+      const dossier = this.repo
+        .getSnapshot()
+        .kycDossiers.find((record) => record.id === event.dossierId);
+      if (!dossier) continue;
+
+      const delivered = this.dispatchKycNotification({
+        userId: dossier.userId,
+        milestone: event.milestone,
+        daysRemaining: dossier.daysRemaining,
+      });
+      this.repo.executeTransaction((tx) => {
+        tx.kycReminders ??= [];
+        tx.kycReminders.unshift({
+          id: `rem-${crypto.randomUUID()}`,
+          kycId: dossier.id,
+          userId: dossier.userId,
+          milestone: event.milestone,
+          channel: 'IN_APP',
+          status: delivered ? 'SENT' : 'FAILED',
+          errorMessage: delivered ? undefined : 'In-app notification delivery disabled by user preferences.',
+          sentAt: report.executedAt,
+        });
+      });
+    }
+
+    return report;
   }
 
   // 3G. KYCService — Référentiel des juridictions configurables (MA, FR, DE, ES, AE, INTL)
@@ -3441,14 +6220,32 @@ export class TradeLinkDomainServices {
       if (!dos) {
         throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
       }
-      if (params.actor.role !== 'ADMIN' && dos.userId !== params.actor.id) {
-        throw new AppError(
-          403,
-          'RESOURCE_OWNERSHIP_VIOLATION',
-          'Interdit (Protection IDOR) : vous ne pouvez modifier que votre propre dossier KYC.'
-        );
-      }
-      Object.assign(dos, params.profile);
+      this.assertKycDossierAccess(dos, params.actor, 'company:kyc:submit');
+      this.assertKycDossierEditable(dos);
+      const {
+        companyLegalType,
+        registrationNumber,
+        representativeName,
+        representativeIdNumber,
+        representativeNationality,
+        businessAddress,
+        city,
+        postalCode,
+        phoneNumber,
+        legalCapital,
+        incorporationDate,
+      } = params.profile;
+      if (companyLegalType !== undefined) dos.companyLegalType = companyLegalType;
+      if (registrationNumber !== undefined) dos.registrationNumber = registrationNumber;
+      if (representativeName !== undefined) dos.representativeName = representativeName;
+      if (representativeIdNumber !== undefined) dos.representativeIdNumber = representativeIdNumber;
+      if (representativeNationality !== undefined) dos.representativeNationality = representativeNationality;
+      if (businessAddress !== undefined) dos.businessAddress = businessAddress;
+      if (city !== undefined) dos.city = city;
+      if (postalCode !== undefined) dos.postalCode = postalCode;
+      if (phoneNumber !== undefined) dos.phoneNumber = phoneNumber;
+      if (legalCapital !== undefined) dos.legalCapital = legalCapital;
+      if (incorporationDate !== undefined) dos.incorporationDate = incorporationDate;
       const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
       dos.history = [
         {
@@ -3478,55 +6275,6 @@ export class TradeLinkDomainServices {
     });
   }
 
-  // 3I. KYCService — Génération d'URL présignée temporaire (15 min / 900s) avec signature HMAC-SHA256
-  public generateKycPresignedUrl(params: {
-    dossierId: string;
-    docId: string;
-    actor: NonNullable<ServerRequestContext['user']>;
-    correlationId: string;
-    ipAddress: string;
-    expiresInSeconds?: number;
-  }): KYCPresignedUrlResponse {
-    const dos = this.repo.getSnapshot().kycDossiers.find((d) => d.id === params.dossierId);
-    if (!dos) {
-      throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
-    }
-    if (params.actor.role !== 'ADMIN' && dos.userId !== params.actor.id) {
-      throw new AppError(
-        403,
-        'RESOURCE_OWNERSHIP_VIOLATION',
-        'Interdit (Protection IDOR) : accès non autorisé aux pièces du dossier KYC.'
-      );
-    }
-    const doc = dos.documents.find((d) => d.id === params.docId);
-    if (!doc) {
-      throw new AppError(404, 'KYC_DOCUMENT_NOT_FOUND', 'Document introuvable dans le dossier KYC.');
-    }
-    const presigned = generateKycPresignedDocumentUrl({
-      dossierId: dos.id,
-      docId: doc.id,
-      fileName: doc.fileName,
-      s3ObjectKey: doc.encryptedVaultUri?.replace('s3://tradelink-kyc-encrypted-vault/', 'vault/'),
-      expiresInSeconds: params.expiresInSeconds ?? 900,
-    });
-    return this.repo.executeTransaction((tx) => {
-      tx.auditLogs.unshift({
-        id: `aud-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        actorName: params.actor.email,
-        actorRole: params.actor.role,
-        action: 'KYC_PRESIGNED_URL_GENERATED',
-        targetType: 'KYCDocument',
-        targetId: `${dos.id}:${doc.id}`,
-        result: 'SUCCESS',
-        correlationId: params.correlationId,
-        ipAddress: params.ipAddress,
-        details: `URL temporaire 15 min générée pour ${doc.fileName} (SHA-256: ${doc.sha256.slice(0, 16)}...).`,
-      });
-      return presigned;
-    });
-  }
-
   // 3J. KYCService — Demande de complément avec spécification des pièces et motif
   public requestKycComplementsTransactional(params: {
     dossierId: string;
@@ -3542,11 +6290,12 @@ export class TradeLinkDomainServices {
     if (!params.reason || params.reason.trim().length === 0) {
       throw new AppError(400, 'VALIDATION_REASON_MANDATORY', 'Le motif de la demande de complément est obligatoire.');
     }
-    return this.repo.executeTransaction((tx) => {
+    const result = this.repo.executeTransaction((tx) => {
       const dos = tx.kycDossiers.find((d) => d.id === params.dossierId);
       if (!dos) {
         throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
       }
+      assertKycDecisionTransition(dos, 'COMPLEMENT_REQUESTED');
       const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
       dos.status = 'COMPLEMENT_REQUESTED';
       dos.complementReason = params.reason;
@@ -3602,6 +6351,12 @@ export class TradeLinkDomainServices {
 
       return { dossier: dos, decision: decisionRec, ruleEvaluation: evaluateKYCDossierRule(dos) };
     });
+    this.dispatchKycNotification({
+      userId: result.dossier.userId,
+      milestone: 'COMPLEMENT_REQUESTED',
+      reason: params.reason,
+    });
+    return result;
   }
 
   // 3K. KYCService — Réactivation d'un compte suspendu avec traçabilité
@@ -3618,11 +6373,12 @@ export class TradeLinkDomainServices {
     if (!params.reason || params.reason.trim().length === 0) {
       throw new AppError(400, 'VALIDATION_REASON_MANDATORY', 'Le motif de réactivation est obligatoire.');
     }
-    return this.repo.executeTransaction((tx) => {
+    const result = this.repo.executeTransaction((tx) => {
       const dos = tx.kycDossiers.find((d) => d.id === params.dossierId);
       if (!dos) {
         throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
       }
+      assertKycDecisionTransition(dos, 'REACTIVATE');
       const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
       dos.status = 'SUBMITTED_IN_TIME_PENDING_REVIEW';
       dos.reactivatedAt = nowIso;
@@ -3669,6 +6425,12 @@ export class TradeLinkDomainServices {
 
       return { dossier: dos, decision: decisionRec, ruleEvaluation: evaluateKYCDossierRule(dos) };
     });
+    this.dispatchKycNotification({
+      userId: result.dossier.userId,
+      milestone: 'REACTIVATED',
+      reason: params.reason,
+    });
+    return result;
   }
 
   // 3L. KYCService — Consultation de l'historique complet des décisions et rappels
@@ -3680,20 +6442,19 @@ export class TradeLinkDomainServices {
     if (!dos) {
       throw new AppError(404, 'KYC_DOSSIER_NOT_FOUND', 'Dossier KYC introuvable.');
     }
-    if (params.actor.role !== 'ADMIN' && dos.userId !== params.actor.id) {
-      throw new AppError(
-        403,
-        'RESOURCE_OWNERSHIP_VIOLATION',
-        'Interdit : consultation de l’historique non autorisée.'
-      );
-    }
+    this.assertKycDossierAccess(dos, params.actor, 'company:kyc:view');
     const decisions = (this.repo.getSnapshot().kycDecisions ?? []).filter((d) => d.kycId === dos.id);
     const reminders = (this.repo.getSnapshot().kycReminders ?? []).filter((r) => r.kycId === dos.id);
     return {
       dossierId: dos.id,
       companyName: dos.companyName,
       status: dos.status,
-      history: dos.history ?? [],
+      history:
+        params.actor.role === 'ADMIN'
+          ? dos.history ?? []
+          : (dos.history ?? []).filter(
+            (event) => event.action !== 'ADMIN_COMMENT_ADDED' && event.action !== 'KYC_ASSIGNED'
+          ),
       decisions,
       reminders,
       adminComments:
@@ -4746,40 +7507,6 @@ export class TradeLinkDomainServices {
     return exported;
   }
 
-  // 12. AuditService — Vérification cryptographique de l'intégrité de la chaîne de hachage append-only
-  public verifyAuditLogChain(params: {
-    actor: NonNullable<ServerRequestContext['user']>;
-    correlationId: string;
-    ipAddress: string;
-  }) {
-    const rawLogs = this.repo.getSnapshot().auditLogs;
-    const chained = buildAuditChainFromLogs(rawLogs);
-    const integrity = verifyAuditLogChainIntegrity(chained);
-
-    this.repo.executeTransaction((tx) => {
-      tx.auditLogs.unshift({
-        id: `aud-${Date.now()}`,
-        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
-        actorName: params.actor.email,
-        actorRole: params.actor.role,
-        action: 'AUDIT_HASH_CHAIN_VERIFIED',
-        targetType: 'AuditLog',
-        targetId: 'CHAIN_INTEGRITY',
-        result: integrity.isChainIntact ? 'SUCCESS' : 'WARNING',
-        correlationId: params.correlationId,
-        ipAddress: params.ipAddress,
-        details: `Vérification cryptographique de la chaîne (${integrity.totalEntriesVerified} entrées vérifiées, Intacte : ${integrity.isChainIntact}).`,
-      });
-    });
-
-    return {
-      ...integrity,
-      latestHash: chained[0]?.currentHash || 'GENESIS',
-      genesisHash: chained[chained.length - 1]?.currentHash || 'GENESIS',
-      verifiedAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
-    };
-  }
-
   // ============================================================================
   // PROMPT 7 : ÉCOSYSTÈME COMMERCIAL COMPLET (CATÉGORIES, PRODUITS, STOCKS,
   // DEVIS, COMMANDES, FACTURATION, STRIPE IDEMPOTENT)
@@ -4905,6 +7632,15 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): QuoteRecord {
+    this.assertActiveCompanyPermission(params.actor, 'company:quotes:negotiate');
+    this.assertCompanyResourceScopeService({
+      actor: params.actor,
+      resource: 'quotes',
+      action: 'MUTATE',
+      resourceId: 'new-quote',
+      organizationId: this.resolveActorOrganizationId(params.actor),
+      ownerUserIds: [params.actor.id],
+    });
     return this.repo.executeTransaction((tx) => {
       const effectiveQuoteInput: QuoteCreateInput =
         params.actor.role === 'CLIENT'
@@ -4957,6 +7693,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): QuoteRecord {
+    this.assertActiveCompanyPermission(params.actor, 'company:quotes:negotiate');
     const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const quote = tx.quotes.find((q) => q.id === params.respondInput.quoteId) as
@@ -5018,6 +7755,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): QuoteRecord {
+    this.assertActiveCompanyPermission(params.actor, 'company:quotes:negotiate');
     const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const quote = tx.quotes.find((q) => q.id === params.quoteId) as
@@ -5085,6 +7823,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): QuoteRecord {
+    this.assertActiveCompanyPermission(params.actor, 'company:quotes:negotiate');
     if (params.actor.role === 'COMPTABLE') {
       throw new AppError(
         403,
@@ -5228,6 +7967,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): { updatedQuote: QuoteRecord; createdOrder: OrderRecord } {
+    this.assertActiveCompanyPermission(params.actor, 'company:orders:create');
     CommercialEngine.enforceCommercialAccessControl(params.actor.role, 'CREATE_ORDER');
     const actorOrgId = this.resolveActorOrganizationId(params.actor);
 
@@ -5326,6 +8066,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): InvoiceRecord {
+    this.assertActiveCompanyPermission(params.actor, 'company:invoices:manage');
     const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
@@ -5346,6 +8087,23 @@ export class TradeLinkDomainServices {
           'Vous ne pouvez facturer que les commandes qui vous sont attribuées.'
         );
       }
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'orders',
+        action: 'MUTATE',
+        resourceId: order.id,
+        organizationId: order.supplierOrganizationId ?? order.organizationId ?? (order.supplierId === params.actor.id ? actorOrgId : undefined),
+        ownerUserIds: [order.supplierId],
+        assignedUserIds: (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds,
+      });
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'invoices',
+        action: 'MUTATE',
+        resourceId: `new-invoice:${order.id}`,
+        organizationId: order.supplierOrganizationId ?? order.organizationId ?? (order.supplierId === params.actor.id ? actorOrgId : undefined),
+        ownerUserIds: [order.supplierId],
+      });
 
       const invoice = CommercialEngine.generateInvoiceFromOrder(
         order,
@@ -5392,6 +8150,7 @@ export class TradeLinkDomainServices {
     invoiceIdOrNumber: string,
     actor: NonNullable<ServerRequestContext['user']>
   ): InvoiceRecord {
+    this.assertActiveCompanyPermission(actor, 'company:invoices:view');
     const invoice = this.repo
       .getSnapshot()
       .invoices.find((i) => i.id === invoiceIdOrNumber || i.invoiceNumber === invoiceIdOrNumber) as
@@ -5412,7 +8171,55 @@ export class TradeLinkDomainServices {
     if (actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
       throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès interdit à cette facture.');
     }
+    this.assertInvoiceResourceScopeService(actor, invoice, 'VIEW');
     return invoice;
+  }
+
+  public assertInvoiceResourceScopeService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    invoice: InvoiceRecord & { organizationId?: string; supplierOrganizationId?: string },
+    action: 'VIEW' | 'MUTATE'
+  ): void {
+    const clientSide = actor.role === 'CLIENT';
+    const order = this.repo.findActiveOrderById(invoice.orderId) as
+      | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+      | null;
+    this.assertCompanyResourceScopeService({
+      actor,
+      resource: 'invoices',
+      action,
+      resourceId: invoice.id,
+      organizationId: clientSide
+        ? invoice.organizationId ?? order?.organizationId ?? (invoice.clientId === actor.id ? this.resolveActorOrganizationId(actor) : undefined)
+        : invoice.supplierOrganizationId ?? order?.supplierOrganizationId ?? order?.organizationId ?? (invoice.supplierId === actor.id ? this.resolveActorOrganizationId(actor) : undefined),
+      ownerUserIds: [clientSide ? invoice.clientId : invoice.supplierId],
+      assignedUserIds: (invoice as typeof invoice & { assignedUserIds?: string[] }).assignedUserIds,
+    });
+  }
+
+  public assertPaymentResourceScopeService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    payment: PaymentRecord & { organizationId?: string; supplierOrganizationId?: string; assignedUserIds?: string[] },
+    action: 'VIEW' | 'MUTATE'
+  ): void {
+    const invoice = this.repo.getSnapshot().invoices.find((entry) => entry.id === payment.invoiceId) as
+      | (InvoiceRecord & { organizationId?: string; supplierOrganizationId?: string })
+      | undefined;
+    const order = invoice ? this.repo.findActiveOrderById(invoice.orderId) as
+      | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+      | null : null;
+    const clientSide = actor.role === 'CLIENT';
+    this.assertCompanyResourceScopeService({
+      actor,
+      resource: 'payments',
+      action,
+      resourceId: payment.id,
+      organizationId: clientSide
+        ? payment.organizationId ?? invoice?.organizationId ?? order?.organizationId ?? (payment.clientId === actor.id ? this.resolveActorOrganizationId(actor) : undefined)
+        : payment.supplierOrganizationId ?? invoice?.supplierOrganizationId ?? order?.supplierOrganizationId ?? order?.organizationId ?? (payment.supplierId === actor.id ? this.resolveActorOrganizationId(actor) : undefined),
+      ownerUserIds: [clientSide ? payment.clientId : payment.supplierId],
+      assignedUserIds: payment.assignedUserIds,
+    });
   }
 
   public sweepOverdueInvoicesTransactional(params: {
@@ -5440,7 +8247,17 @@ export class TradeLinkDomainServices {
             ? true
             : inv.supplierId === params.actor.id ||
               (Boolean(actorOrgId) && inv.supplierOrganizationId === actorOrgId);
-        if (isTenantAllowed && inv.status === 'ISSUED' && inv.dueAt && inv.dueAt < asOf) {
+        const withinResourceScope = this.hasCompanyResourceScopeService({
+          actor: params.actor,
+          resource: 'invoices',
+          action: 'MUTATE',
+          resourceId: inv.id,
+          organizationId: params.actor.role === 'FOURNISSEUR'
+            ? inv.supplierOrganizationId ?? (inv.supplierId === params.actor.id ? actorOrgId : undefined)
+            : inv.organizationId ?? (inv.clientId === params.actor.id ? actorOrgId : undefined),
+          ownerUserIds: [params.actor.role === 'FOURNISSEUR' ? inv.supplierId : inv.clientId],
+        });
+        if (isTenantAllowed && withinResourceScope && inv.status === 'ISSUED' && inv.dueAt && inv.dueAt < asOf) {
           inv.status = 'OVERDUE';
           overdueInvoices.push(inv);
         }
@@ -5471,10 +8288,11 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): StripeCheckoutSessionSimulated {
+    this.assertActiveCompanyPermission(params.actor, 'company:payments:initiate');
     const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
-        | (OrderRecord & { organizationId?: string })
+        | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
         | undefined;
       const invoice = tx.invoices.find((i) => i.id === params.invoiceId) as
         | (InvoiceRecord & { organizationId?: string })
@@ -5497,6 +8315,39 @@ export class TradeLinkDomainServices {
           );
         }
       }
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'orders',
+        action: 'MUTATE',
+        resourceId: order.id,
+        organizationId: order.organizationId ?? (order.clientId === params.actor.id ? actorOrgId : undefined),
+        ownerUserIds: [order.clientId],
+        assignedUserIds: (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds,
+      });
+      this.assertInvoiceResourceScopeService(params.actor, invoice, 'MUTATE');
+      this.assertPaymentResourceScopeService(
+        params.actor,
+        {
+          id: `pending:${order.id}`,
+          paymentReference: `PENDING-${order.id}`,
+          invoiceId: invoice.id,
+          invoiceNumber: invoice.invoiceNumber,
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          clientId: order.clientId,
+          supplierId: order.supplierId,
+          provider: 'STRIPE',
+          amount: invoice.totalAmount,
+          currency: invoice.currency,
+          status: 'PENDING',
+          idempotencyVerified: false,
+          reconciled: false,
+          createdAt: new Date().toISOString(),
+          organizationId: order.organizationId,
+          supplierOrganizationId: order.supplierOrganizationId,
+        },
+        'MUTATE'
+      );
 
       const session = CommercialEngine.createStripeCheckoutSession(order, invoice, params.actor.email);
 
@@ -5554,7 +8405,7 @@ export class TradeLinkDomainServices {
       );
     }
 
-    return this.repo.executeTransaction((tx) => {
+    const webhookResult = this.repo.executeTransaction((tx) => {
       const result = CommercialEngine.processStripeWebhookIdempotent(
         params.webhookPayload,
         this.processedStripeEventIds,
@@ -5646,6 +8497,45 @@ export class TradeLinkDomainServices {
         order: result.updatedOrder,
       };
     });
+
+    // Déclencher la génération de facture après la transaction de paiement confirmée.
+    if (webhookResult.status === 'PROCESSED' && webhookResult.payment && webhookResult.order) {
+      try {
+        const { invoiceCentralService } = require('../../services/invoiceCentralService');
+        const { order, payment } = webhookResult;
+        const eligibility = invoiceCentralService.checkEligibility({
+          orderId: order.id,
+          paymentStatus: 'CONFIRMED',
+          orderStatus: order.status,
+          stripeConfigured: true,
+        });
+
+        if (eligibility.status === 'ELIGIBLE') {
+          invoiceCentralService.issueInvoice({
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            paymentId: payment.id,
+            paymentReference: payment.paymentReference,
+            issuerCompanyName: order.supplierName,
+            recipientCompanyName: order.clientName,
+            recipientUserId: order.clientId,
+            amountHt: order.subtotalAmount || '0.00',
+            taxAmount: order.taxAmount || '0.00',
+            totalTtc: order.totalAmount || '0.00',
+            currency: order.currency || 'EUR',
+            jurisdiction: 'MA',
+            dueInDays: 30,
+          });
+        }
+      } catch (error) {
+        console.error('[Stripe webhook] Automatic invoice generation failed', {
+          orderId: webhookResult.order.id,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        });
+      }
+    }
+
+    return webhookResult;
   }
 
   // ============================================================================
@@ -5698,6 +8588,12 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): OrderRecord {
+    this.assertActiveCompanyPermission(
+      params.actor,
+      params.actor.role === 'CLIENT' && params.targetStatus === 'CANCELLED'
+        ? 'company:orders:create'
+        : 'company:orders:approve'
+    );
     if (params.actor.role === 'COMPTABLE') {
       throw new AppError(
         403,
@@ -5728,6 +8624,17 @@ export class TradeLinkDomainServices {
       if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez modifier que les commandes qui vous sont attribuées.');
       }
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'orders',
+        action: 'MUTATE',
+        resourceId: order.id,
+        organizationId: params.actor.role === 'CLIENT'
+          ? order.organizationId ?? (order.clientId === params.actor.id ? actorOrgId : undefined)
+          : order.supplierOrganizationId ?? order.organizationId ?? (order.supplierId === params.actor.id ? actorOrgId : undefined),
+        ownerUserIds: [params.actor.role === 'CLIENT' ? order.clientId : order.supplierId],
+        assignedUserIds: (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds,
+      });
 
       // Validation de la transition d'état
       CommercialEngine.assertOrderTransition(order.status, params.targetStatus);
@@ -5841,6 +8748,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): QuoteRecord {
+    this.assertActiveCompanyPermission(params.actor, 'company:quotes:negotiate');
     return this.repo.executeTransaction((tx) => {
       const quote = tx.quotes.find((q) => q.id === params.quoteId);
       if (!quote) {
@@ -5892,14 +8800,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): GenericPaymentSession {
-    // Vérification de la clé d'idempotence pour éviter tout double prélèvement
-    if (params.idempotencyKey) {
-      const cached = defaultIdempotencyStore.get<GenericPaymentSession>(`pay-init-${params.idempotencyKey}`);
-      if (cached) {
-        return cached;
-      }
-    }
-
+    this.assertActiveCompanyPermission(params.actor, 'company:payments:initiate');
     const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
@@ -5920,6 +8821,15 @@ export class TradeLinkDomainServices {
           );
         }
       }
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'orders',
+        action: 'MUTATE',
+        resourceId: order.id,
+        organizationId: order.organizationId ?? (order.clientId === params.actor.id ? actorOrgId : undefined),
+        ownerUserIds: [order.clientId],
+        assignedUserIds: (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds,
+      });
 
       // Trouver ou générer la facture correspondante
       let invoice = tx.invoices.find((i) => i.id === params.invoiceId || i.orderId === order.id) as
@@ -5933,6 +8843,35 @@ export class TradeLinkDomainServices {
         invoice.organizationId = order.organizationId;
         invoice.supplierOrganizationId = order.supplierOrganizationId;
         tx.invoices.unshift(invoice);
+      }
+      this.assertInvoiceResourceScopeService(params.actor, invoice, 'MUTATE');
+      this.assertPaymentResourceScopeService(
+        params.actor,
+        {
+          id: `pending:${order.id}`,
+          paymentReference: `PENDING-${order.id}`,
+          invoiceId: invoice.id,
+          invoiceNumber: invoice.invoiceNumber,
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          clientId: order.clientId,
+          supplierId: order.supplierId,
+          provider: params.provider,
+          amount: invoice.totalAmount,
+          currency: invoice.currency,
+          status: 'PENDING',
+          idempotencyVerified: false,
+          reconciled: false,
+          createdAt: new Date().toISOString(),
+          organizationId: order.organizationId,
+          supplierOrganizationId: order.supplierOrganizationId,
+        },
+        'MUTATE'
+      );
+
+      if (params.idempotencyKey) {
+        const cached = defaultIdempotencyStore.get<GenericPaymentSession>(`pay-init-${params.idempotencyKey}`);
+        if (cached) return cached;
       }
 
       if (invoice.status === 'PAID') {
@@ -6409,6 +9348,17 @@ export class TradeLinkDomainServices {
       if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez ouvrir un litige que sur les commandes qui vous sont confiées.');
       }
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'orders',
+        action: 'MUTATE',
+        resourceId: order.id,
+        organizationId: params.actor.role === 'CLIENT'
+          ? order.organizationId ?? (order.clientId === params.actor.id ? actorOrgId : undefined)
+          : order.supplierOrganizationId ?? order.organizationId ?? (order.supplierId === params.actor.id ? actorOrgId : undefined),
+        ownerUserIds: [params.actor.role === 'CLIENT' ? order.clientId : order.supplierId],
+        assignedUserIds: (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds,
+      });
 
       const { updatedOrder, dispute } = CommercialEngine.openOrderDispute(
         order,
@@ -6746,6 +9696,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): { shipment: ShipmentRecord; documents: TransportDocumentRecord[] } {
+    this.assertCompanyPermissionService(params.actor, 'company:logistics:manage');
     const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const order = tx.orders.find((o) => o.id === params.orderId && !o.deletedAt) as
@@ -6758,10 +9709,31 @@ export class TradeLinkDomainServices {
       const isSupplierOwner =
         order.supplierId === params.actor.id ||
         (Boolean(actorOrgId) &&
-          (order.supplierOrganizationId === actorOrgId || order.organizationId === actorOrgId));
+          order.supplierOrganizationId === actorOrgId);
       if (params.actor.role === 'FOURNISSEUR' && !isSupplierOwner) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez expédier que vos propres commandes.');
       }
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'orders',
+        action: 'MUTATE',
+        resourceId: order.id,
+        organizationId: params.actor.role === 'FOURNISSEUR'
+          ? order.supplierOrganizationId ?? (order.supplierId === params.actor.id ? actorOrgId : undefined)
+          : order.organizationId ?? (order.clientId === params.actor.id ? actorOrgId : undefined),
+        ownerUserIds: [params.actor.role === 'FOURNISSEUR' ? order.supplierId : order.clientId],
+        assignedUserIds: (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds,
+      });
+      this.assertCompanyResourceScopeService({
+        actor: params.actor,
+        resource: 'logistics',
+        action: 'MUTATE',
+        resourceId: `new-shipment:${order.id}`,
+        organizationId: params.actor.role === 'FOURNISSEUR'
+          ? order.supplierOrganizationId ?? (order.supplierId === params.actor.id ? actorOrgId : undefined)
+          : order.organizationId ?? (order.clientId === params.actor.id ? actorOrgId : undefined),
+        ownerUserIds: [params.actor.id],
+      });
 
       const shipment = LogisticsEngine.createShipment({
         order,
@@ -6839,13 +9811,22 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): ShipmentRecord {
+    this.assertCompanyPermissionService(params.actor, 'company:logistics:manage');
     return this.repo.executeTransaction((tx) => {
       const shipment = tx.shipments.find((s) => s.id === params.shipmentId || s.trackingNumber === params.shipmentId);
       if (!shipment) {
         throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
       }
+      this.assertShipmentResourceScope(params.actor, shipment, 'MUTATE');
 
-      if (params.actor.role === 'FOURNISSEUR' && shipment.supplierId && shipment.supplierId !== params.actor.id) {
+      const actorOrgId = this.resolveActorOrganizationId(params.actor);
+      const supplierOrganizationId = (shipment as ShipmentRecord & { supplierOrganizationId?: string })
+        .supplierOrganizationId;
+      if (
+        params.actor.role === 'FOURNISSEUR' &&
+        shipment.supplierId !== params.actor.id &&
+        (!actorOrgId || supplierOrganizationId !== actorOrgId)
+      ) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez affecter que vos propres expéditions.');
       }
 
@@ -6907,13 +9888,22 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): ShipmentRecord {
+    this.assertCompanyPermissionService(params.actor, 'company:logistics:manage');
     return this.repo.executeTransaction((tx) => {
       const shipment = tx.shipments.find((s) => s.id === params.shipmentId || s.trackingNumber === params.shipmentId);
       if (!shipment) {
         throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
       }
+      this.assertShipmentResourceScope(params.actor, shipment, 'MUTATE');
 
-      if (params.actor.role === 'TRANSPORTEUR' && shipment.carrierId !== params.actor.id) {
+      const actorOrgId = this.resolveActorOrganizationId(params.actor);
+      const carrierOrganizationId = (shipment as ShipmentRecord & { carrierOrganizationId?: string })
+        .carrierOrganizationId;
+      if (
+        params.actor.role === 'TRANSPORTEUR' &&
+        shipment.carrierId !== params.actor.id &&
+        (!actorOrgId || carrierOrganizationId !== actorOrgId)
+      ) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez modifier le statut que de vos propres expéditions.');
       }
 
@@ -6975,145 +9965,195 @@ export class TradeLinkDomainServices {
     });
   }
 
-  public recordShipmentGpsLocationTransactional(params: {
-    actor: NonNullable<ServerRequestContext['user']>;
-    shipmentId: string;
-    latitude: number;
-    longitude: number;
-    altitudeMeters?: number;
-    speedKmh?: number;
-    headingDeg?: number;
-    ambientTempCelsius?: number;
-    batteryLevelPct?: number;
-    addressDescription?: string;
-    correlationId: string;
-    ipAddress: string;
-  }): {
-    shipment: ShipmentRecord;
-    gpsRecord: ShipmentGpsLocationRecord;
-    temperatureAnomalyDetected: boolean;
-  } {
-    return this.repo.executeTransaction((tx) => {
-      const shipment = tx.shipments.find((s) => s.id === params.shipmentId || s.trackingNumber === params.shipmentId);
-      if (!shipment) {
-        throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
-      }
-
-      if (params.actor.role === 'TRANSPORTEUR' && shipment.carrierId !== params.actor.id) {
-        throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez émettre des positions que pour vos propres expéditions.');
-      }
-
-      const { updatedShipment, gpsRecord, temperatureAnomalyDetected } = LogisticsEngine.recordGpsPosition(
-        shipment,
-        {
-          latitude: params.latitude,
-          longitude: params.longitude,
-          altitudeMeters: params.altitudeMeters,
-          speedKmh: params.speedKmh,
-          headingDeg: params.headingDeg,
-          ambientTempCelsius: params.ambientTempCelsius,
-          batteryLevelPct: params.batteryLevelPct,
-          addressDescription: params.addressDescription,
-        }
-      );
-
-      const sIdx = tx.shipments.findIndex((s) => s.id === updatedShipment.id);
-      if (sIdx !== -1) {
-        tx.shipments[sIdx] = updatedShipment;
-      }
-
-      if (temperatureAnomalyDetected) {
-        defaultNotificationDispatcher.dispatch({
-          notification: {
-            id: `notif-cold-${Date.now()}`,
-            userId: shipment.carrierId,
-            category: 'LOGISTIQUE',
-            priority: 'CRITICAL',
-            title: `ALERTE CHAÎNE DU FROID — ${shipment.trackingNumber}`,
-            body: `Température anormale détectée (${params.ambientTempCelsius}°C). Seuil de rupture sous température dirigée dépassé.`,
-            channels: ['IN_APP', 'EMAIL', 'SMS'],
-            actionUrl: `/transporteur/expeditions`,
-            isRead: false,
-            icon: 'hazardous-goods',
-            createdAt: new Date().toISOString(),
-          },
-        });
-
-        tx.auditLogs.unshift({
-          id: `aud-${Date.now()}`,
-          timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
-          actorName: params.actor.email,
-          actorRole: params.actor.role,
-          action: 'COLD_CHAIN_TEMPERATURE_BREACH',
-          targetType: 'Shipment',
-          targetId: shipment.trackingNumber,
-          result: 'WARNING',
-          correlationId: params.correlationId,
-          ipAddress: params.ipAddress,
-          details: `Alerte température critique : ${params.ambientTempCelsius}°C relevé en télémétrie sur ${shipment.trackingNumber}.`,
-        });
-      }
-
-      return { shipment: updatedShipment, gpsRecord, temperatureAnomalyDetected };
-    });
-  }
-
-  public getShipmentTrackingWithWaypoints(
+  public getShipmentTrackingService(
     shipmentId: string,
     actor?: NonNullable<ServerRequestContext['user']>
   ) {
-    const shipment = this.repo.getSnapshot().shipments.find((s) => s.id === shipmentId || s.trackingNumber === shipmentId);
+    const snapshot = this.repo.getSnapshot();
+    const shipment = snapshot.shipments.find((s) => s.id === shipmentId || s.trackingNumber === shipmentId);
     if (!shipment) {
       throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
     }
 
     if (actor) {
+      this.assertCompanyPermissionService(actor, 'company:logistics:view');
       const allowedRoles = ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'];
       if (!allowedRoles.includes(actor.role)) {
         throw new AppError(403, 'RBAC_FORBIDDEN_ROLE', 'Rôle non autorisé pour le suivi d’expédition.');
       }
-      const isOwner =
-        actor.role === 'ADMIN' ||
-        actor.role === 'COMPTABLE' ||
-        (actor.role === 'CLIENT' && shipment.clientId === actor.id) ||
-        (actor.role === 'FOURNISSEUR' && shipment.supplierId === actor.id) ||
-        (actor.role === 'TRANSPORTEUR' && shipment.carrierId === actor.id);
-      if (!isOwner) {
-        throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès refusé au suivi de cette expédition.');
-      }
+      this.assertShipmentAccess(actor, shipment);
     }
 
-    const waypoints: RouteWaypoint[] = INITIAL_SHIPMENT_WAYPOINTS[shipment.trackingNumber] ?? [
-      {
-        name: shipment.origin,
-        country: 'Origine',
-        latitude: shipment.pickupAddressDetails?.latitude ?? 33.5731,
-        longitude: shipment.pickupAddressDetails?.longitude ?? -7.5898,
-        estimatedPassedAt: '2026-11-18 08:00',
-        actualPassedAt: shipment.actualPickupDate || '2026-11-18 08:15',
-        isCheckpoint: true,
-      },
-      {
-        name: shipment.destination,
-        country: 'Destination',
-        latitude: shipment.deliveryAddressDetails?.latitude ?? 48.8566,
-        longitude: shipment.deliveryAddressDetails?.longitude ?? 2.3522,
-        estimatedPassedAt: shipment.estimatedArrival || '2026-11-20 18:00',
-        actualPassedAt: shipment.actualDeliveryDate,
-        isCheckpoint: true,
-      },
-    ];
+    const docs = snapshot.transportDocuments.filter((d) => d.shipmentId === shipment.id);
+    const statusEvents = snapshot.auditLogs
+      .filter(
+        (entry) =>
+          entry.targetType === 'Shipment' &&
+          entry.targetId === shipment.trackingNumber &&
+          [
+            'LOGISTICS_SHIPMENT_STATUS_TRANSITION',
+            'PROOF_OF_DELIVERY_CERTIFIED',
+            'LOGISTICS_CARRIER_ASSIGNED',
+          ].includes(entry.action)
+      )
+      .map((entry) => ({
+        id: entry.id,
+        timestamp: entry.timestamp,
+        actorName: entry.actorName,
+        action: entry.action,
+        description:
+          entry.action === 'LOGISTICS_SHIPMENT_STATUS_TRANSITION'
+            ? 'Statut de l’expédition mis à jour.'
+            : entry.action === 'PROOF_OF_DELIVERY_CERTIFIED'
+              ? 'Preuve de livraison enregistrée.'
+              : 'Transporteur affecté à l’expédition.',
+      }));
+    const incidentEvents = snapshot.incidents
+      .filter((incident) => incident.shipmentId === shipment.id)
+      .map((incident) => ({
+        id: incident.id,
+        timestamp: incident.reportedAt,
+        actorName: incident.reporterName || 'Acteur autorisé',
+        action: 'LOGISTICS_INCIDENT_REPORTED',
+        description: `Incident déclaré : ${incident.title}`,
+      }));
+    const events = [...statusEvents, ...incidentEvents].sort(
+      (left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp)
+    );
 
-    const docs = this.repo.getSnapshot().transportDocuments.filter((d) => d.shipmentId === shipment.id);
-
-    return {
-      shipment,
-      waypoints,
-      documents: docs,
-      hasGeoCoordinates: waypoints.some((w) => w.latitude !== undefined && w.longitude !== undefined),
-      currentLocation: shipment.currentGpsLocation,
-      gpsHistory: shipment.gpsHistory || [],
+    const shipmentForTracking = {
+      ...shipment,
+      pickupAddressDetails: shipment.pickupAddressDetails
+        ? { ...shipment.pickupAddressDetails }
+        : undefined,
+      deliveryAddressDetails: shipment.deliveryAddressDetails
+        ? { ...shipment.deliveryAddressDetails }
+        : undefined,
     };
+    if (shipmentForTracking.pickupAddressDetails) {
+      delete shipmentForTracking.pickupAddressDetails.latitude;
+      delete shipmentForTracking.pickupAddressDetails.longitude;
+    }
+    if (shipmentForTracking.deliveryAddressDetails) {
+      delete shipmentForTracking.deliveryAddressDetails.latitude;
+      delete shipmentForTracking.deliveryAddressDetails.longitude;
+    }
+
+    return { shipment: shipmentForTracking, documents: docs, events };
+  }
+
+  private assertShipmentAccess(
+    actor: NonNullable<ServerRequestContext['user']>,
+    shipment: ShipmentRecord & {
+      organizationId?: string;
+      supplierOrganizationId?: string;
+      carrierOrganizationId?: string;
+    },
+    action: 'VIEW' | 'MUTATE' = 'VIEW'
+  ): void {
+    if (actor.role === 'ADMIN' || actor.role === 'COMPTABLE') return;
+
+    const organizationId = this.resolveActorOrganizationId(actor);
+    const isOwner =
+      (actor.role === 'CLIENT' &&
+        (shipment.clientId === actor.id ||
+          (Boolean(organizationId) && shipment.organizationId === organizationId))) ||
+      (actor.role === 'FOURNISSEUR' &&
+        (shipment.supplierId === actor.id ||
+          (Boolean(organizationId) && shipment.supplierOrganizationId === organizationId))) ||
+      (actor.role === 'TRANSPORTEUR' &&
+        (shipment.carrierId === actor.id ||
+          (Boolean(organizationId) && shipment.carrierOrganizationId === organizationId)));
+    if (!isOwner) {
+      throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès refusé à cette expédition.');
+    }
+    this.assertShipmentResourceScope(actor, shipment, action);
+  }
+
+  private assertShipmentResourceScope(
+    actor: NonNullable<ServerRequestContext['user']>,
+    shipment: ShipmentRecord & {
+      organizationId?: string;
+      supplierOrganizationId?: string;
+      carrierOrganizationId?: string;
+      assignedUserIds?: string[];
+    },
+    action: 'VIEW' | 'MUTATE'
+  ): void {
+    const organizationId = this.resolveActorOrganizationId(actor);
+    const isClient = actor.role === 'CLIENT';
+    const isSupplier = actor.role === 'FOURNISSEUR';
+    this.assertCompanyResourceScopeService({
+      actor,
+      resource: 'logistics',
+      action,
+      resourceId: shipment.id,
+      organizationId: isClient
+        ? shipment.organizationId ?? (shipment.clientId === actor.id ? organizationId : undefined)
+        : isSupplier
+        ? shipment.supplierOrganizationId ?? (shipment.supplierId === actor.id ? organizationId : undefined)
+        : shipment.carrierOrganizationId ?? (shipment.carrierId === actor.id ? organizationId : undefined),
+      ownerUserIds: [isClient ? shipment.clientId : isSupplier ? shipment.supplierId : shipment.carrierId].filter(
+        (ownerId): ownerId is string => Boolean(ownerId)
+      ),
+      assignedUserIds: [
+        ...(shipment.assignedUserIds ?? []),
+        ...(shipment.carrierId ? [shipment.carrierId] : []),
+      ],
+    });
+  }
+
+  public listShipmentsForActorService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ): ShipmentRecord[] {
+    this.assertCompanyPermissionService(actor, 'company:logistics:view');
+    const shipments = this.repo.getSnapshot().shipments;
+    if (actor.role === 'ADMIN' || actor.role === 'COMPTABLE') return shipments;
+
+    return shipments.filter((shipment) => {
+      try {
+        this.assertShipmentAccess(actor, shipment);
+        return true;
+      } catch (error) {
+        if (error instanceof AppError && error.statusCode === 403) return false;
+        throw error;
+      }
+    });
+  }
+
+  public getShipmentByIdService(
+    shipmentId: string,
+    actor: NonNullable<ServerRequestContext['user']>
+  ): ShipmentRecord {
+    this.assertCompanyPermissionService(actor, 'company:logistics:view');
+    const shipment = this.repo
+      .getSnapshot()
+      .shipments.find((entry) => entry.id === shipmentId || entry.trackingNumber === shipmentId);
+    if (!shipment) {
+      throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
+    }
+    this.assertShipmentAccess(actor, shipment);
+    return shipment;
+  }
+
+  public listLogisticsIncidentsForActorService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ): IncidentRecord[] {
+    this.assertCompanyPermissionService(actor, 'company:logistics:view');
+    const snapshot = this.repo.getSnapshot();
+    return snapshot.incidents.filter((incident) => {
+      const shipment = snapshot.shipments.find(
+        (entry) => entry.id === incident.shipmentId || entry.trackingNumber === incident.trackingNumber
+      );
+      if (!shipment) return false;
+      try {
+        this.assertShipmentAccess(actor, shipment);
+        return true;
+      } catch (error) {
+        if (error instanceof AppError && error.statusCode === 403) return false;
+        throw error;
+      }
+    });
   }
 
   public generateTransportDocumentsTransactional(params: {
@@ -7123,6 +10163,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): TransportDocumentRecord[] {
+    this.assertCompanyPermissionService(params.actor, 'company:logistics:manage');
     const actorOrgId = this.resolveActorOrganizationId(params.actor);
     return this.repo.executeTransaction((tx) => {
       const shipment = tx.shipments.find(
@@ -7131,6 +10172,7 @@ export class TradeLinkDomainServices {
       if (!shipment) {
         throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
       }
+      this.assertShipmentResourceScope(params.actor, shipment, 'MUTATE');
 
       const order = tx.orders.find((o) => o.id === shipment.orderId && !o.deletedAt) as
         | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
@@ -7154,8 +10196,7 @@ export class TradeLinkDomainServices {
       if (params.actor.role === 'FOURNISSEUR') {
         const ownsSupplier =
           order.supplierId === params.actor.id ||
-          (Boolean(actorOrgId) &&
-            (order.supplierOrganizationId === actorOrgId || order.organizationId === actorOrgId));
+          (Boolean(actorOrgId) && order.supplierOrganizationId === actorOrgId);
         if (!ownsSupplier) {
           throw new AppError(
             403,
@@ -7196,13 +10237,22 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }) {
+    this.assertCompanyPermissionService(params.actor, 'company:logistics:manage');
     return this.repo.executeTransaction((tx) => {
       const shipment = tx.shipments.find((s) => s.id === params.podData.shipmentId || s.trackingNumber === params.podData.shipmentId);
       if (!shipment) {
         throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
       }
+      this.assertShipmentResourceScope(params.actor, shipment, 'MUTATE');
 
-      if (params.actor.role === 'TRANSPORTEUR' && shipment.carrierId !== params.actor.id) {
+      const actorOrgId = this.resolveActorOrganizationId(params.actor);
+      const carrierOrganizationId = (shipment as ShipmentRecord & { carrierOrganizationId?: string })
+        .carrierOrganizationId;
+      if (
+        params.actor.role === 'TRANSPORTEUR' &&
+        shipment.carrierId !== params.actor.id &&
+        (!actorOrgId || carrierOrganizationId !== actorOrgId)
+      ) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez soumettre la POD que pour vos propres expéditions.');
       }
 
@@ -7270,25 +10320,34 @@ export class TradeLinkDomainServices {
     severity: IncidentRecord['severity'];
     category?: IncidentCategory;
     evidencePhotos?: string[];
-    gpsLocation?: {
-      latitude: number;
-      longitude: number;
-      address?: string;
-    };
     correlationId: string;
     ipAddress: string;
   }): IncidentRecord {
+    this.assertCompanyPermissionService(params.actor, 'company:logistics:manage');
     return this.repo.executeTransaction((tx) => {
       const shipment = tx.shipments.find((s) => s.id === params.shipmentId || s.trackingNumber === params.shipmentId);
       if (!shipment) {
         throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
       }
+      this.assertShipmentResourceScope(params.actor, shipment, 'MUTATE');
 
+      const actorOrgId = this.resolveActorOrganizationId(params.actor);
+      const shipmentWithOrganizations = shipment as ShipmentRecord & {
+        organizationId?: string;
+        supplierOrganizationId?: string;
+        carrierOrganizationId?: string;
+      };
       const canReport =
         params.actor.role === 'ADMIN' ||
-        (params.actor.role === 'TRANSPORTEUR' && shipment.carrierId === params.actor.id) ||
-        (params.actor.role === 'FOURNISSEUR' && shipment.supplierId === params.actor.id) ||
-        (params.actor.role === 'CLIENT' && shipment.clientId === params.actor.id);
+        (params.actor.role === 'TRANSPORTEUR' &&
+          (shipment.carrierId === params.actor.id ||
+            (Boolean(actorOrgId) && shipmentWithOrganizations.carrierOrganizationId === actorOrgId))) ||
+        (params.actor.role === 'FOURNISSEUR' &&
+          (shipment.supplierId === params.actor.id ||
+            (Boolean(actorOrgId) && shipmentWithOrganizations.supplierOrganizationId === actorOrgId))) ||
+        (params.actor.role === 'CLIENT' &&
+          (shipment.clientId === params.actor.id ||
+            (Boolean(actorOrgId) && shipmentWithOrganizations.organizationId === actorOrgId)));
       if (!canReport) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez signaler un incident que sur vos expéditions.');
       }
@@ -7303,7 +10362,6 @@ export class TradeLinkDomainServices {
         reporterRole: params.actor.role,
         reporterName: params.actor.email,
         evidencePhotos: params.evidencePhotos,
-        gpsLocation: params.gpsLocation,
       });
 
       tx.incidents.unshift(inc);
@@ -7362,6 +10420,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): IncidentRecord {
+    this.assertCompanyPermissionService(params.actor, 'company:logistics:manage');
     return this.repo.executeTransaction((tx) => {
       const incident = tx.incidents.find((i) => i.id === params.incidentId);
       if (!incident) {
@@ -7371,11 +10430,23 @@ export class TradeLinkDomainServices {
       const linkedShipment = tx.shipments.find(
         (s) => s.id === incident.shipmentId || s.trackingNumber === incident.trackingNumber
       );
+      if (linkedShipment) this.assertShipmentResourceScope(params.actor, linkedShipment, 'MUTATE');
+      const actorOrgId = this.resolveActorOrganizationId(params.actor);
+      const shipmentWithOrganizations = linkedShipment as
+        | (ShipmentRecord & {
+            supplierOrganizationId?: string;
+            carrierOrganizationId?: string;
+          })
+        | undefined;
       const canResolve =
         params.actor.role === 'ADMIN' ||
         (linkedShipment &&
-          ((params.actor.role === 'TRANSPORTEUR' && linkedShipment.carrierId === params.actor.id) ||
-            (params.actor.role === 'FOURNISSEUR' && linkedShipment.supplierId === params.actor.id)));
+          ((params.actor.role === 'TRANSPORTEUR' &&
+            (linkedShipment.carrierId === params.actor.id ||
+              (Boolean(actorOrgId) && shipmentWithOrganizations?.carrierOrganizationId === actorOrgId))) ||
+            (params.actor.role === 'FOURNISSEUR' &&
+              (linkedShipment.supplierId === params.actor.id ||
+                (Boolean(actorOrgId) && shipmentWithOrganizations?.supplierOrganizationId === actorOrgId)))));
       if (!canResolve) {
         throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Vous ne pouvez résoudre que les incidents liés à vos expéditions.');
       }
@@ -7656,6 +10727,115 @@ export class TradeLinkDomainServices {
   public getFinancialStatements(framework: AccountingFramework = 'PCG') {
     const trialBalance = this.getTrialBalance(framework);
     return AccountingEngine.generateFinancialStatements(trialBalance.items, framework);
+  }
+
+  public getEnterpriseFinancialCenterDashboardService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    filters?: { period?: 'TODAY' | 'WEEK' | 'MONTH' | 'QUARTER' | 'YEAR' | 'CUSTOM'; from?: string; to?: string }
+  ) {
+    if (!['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN'].includes(actor.role)) {
+      throw new AppError(403, 'FINANCE_CENTER_FORBIDDEN', 'Accès réservé aux profils financiers autorisés.');
+    }
+    const organizationId = this.resolveActorOrganizationId(actor);
+    const snapshot = this.repo.getSnapshot();
+    const now = new Date();
+    let from: Date | null = null;
+    let to: Date | null = new Date(now);
+    switch (filters?.period) {
+      case 'TODAY':
+        from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        break;
+      case 'WEEK':
+        from = new Date(now);
+        from.setDate(now.getDate() - 7);
+        break;
+      case 'MONTH':
+        from = new Date(now.getFullYear(), now.getMonth(), 1);
+        break;
+      case 'QUARTER':
+        from = new Date(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1);
+        break;
+      case 'YEAR':
+        from = new Date(now.getFullYear(), 0, 1);
+        break;
+      case 'CUSTOM':
+        from = filters.from ? new Date(filters.from) : null;
+        to = filters.to ? new Date(filters.to) : null;
+        break;
+      default:
+        from = null;
+        to = null;
+    }
+    const inPeriod = (dateStr?: string) => {
+      if (!dateStr || (!from && !to)) return true;
+      const date = new Date(dateStr);
+      if (Number.isNaN(date.getTime())) return false;
+      return (!from || date >= from) && (!to || date <= to);
+    };
+    const invoices = snapshot.invoices.filter((invoice) => {
+      if (!inPeriod(invoice.issuedAt)) return false;
+      if (actor.role === 'ADMIN' || actor.role === 'COMPTABLE') return true;
+      if (actor.role === 'CLIENT') return invoice.clientId === actor.id || Boolean(organizationId && (invoice as any).organizationId === organizationId);
+      return invoice.supplierId === actor.id || Boolean(organizationId && (invoice as any).supplierOrganizationId === organizationId);
+    });
+    const payments = snapshot.payments.filter((payment) => {
+      if (!inPeriod(payment.createdAt)) return false;
+      if (actor.role === 'ADMIN' || actor.role === 'COMPTABLE') return true;
+      if (actor.role === 'CLIENT') return payment.clientId === actor.id;
+      return payment.supplierId === actor.id;
+    });
+    const sum = (values: string[]) => values.reduce((total, value) => total.plus(new Decimal(value || '0')), new Decimal(0)).toFixed(2);
+    const emitted = invoices.filter((invoice) =>
+      actor.role === 'ADMIN' || actor.role === 'COMPTABLE'
+        ? true
+        : actor.role === 'FOURNISSEUR'
+        ? invoice.supplierId === actor.id
+        : false
+    );
+    const received = invoices.filter((invoice) =>
+      actor.role === 'ADMIN' || actor.role === 'COMPTABLE'
+        ? true
+        : actor.role === 'CLIENT'
+        ? invoice.clientId === actor.id
+        : false
+    );
+    const unpaid = invoices.filter((invoice) => invoice.status === 'ISSUED' || invoice.status === 'OVERDUE');
+    const partial = payments.filter((payment) => (payment as any).refundReason && (payment as any).refundedAmount);
+    const receivedPayments = payments.filter((payment) => payment.status === 'SUCCEEDED');
+    const pendingPayments = payments.filter((payment) => payment.status === 'PENDING' || payment.status === 'AUTHORIZED');
+    const refunds = payments.filter((payment) => payment.status === 'PARTIALLY_REFUNDED' || payment.status === 'REFUNDED');
+    return {
+      period: filters?.period || 'ALL',
+      currency: invoices[0]?.currency || payments[0]?.currency || 'EUR',
+      totalSalesConfirmed: sum(emitted.filter((invoice) => invoice.status !== 'CANCELLED').map((invoice) => invoice.totalAmount)),
+      totalPurchasesConfirmed: sum(received.filter((invoice) => invoice.status !== 'CANCELLED').map((invoice) => invoice.totalAmount)),
+      paymentsReceived: sum(receivedPayments.filter((payment) => actor.role !== 'CLIENT' || payment.clientId === actor.id).map((payment) => payment.amount)),
+      paymentsSent: sum(receivedPayments.filter((payment) => actor.role !== 'FOURNISSEUR' || payment.supplierId === actor.id).map((payment) => payment.amount)),
+      paymentsPending: sum(pendingPayments.map((payment) => payment.amount)),
+      invoicesEmitted: emitted.length,
+      invoicesReceived: received.length,
+      invoicesUnpaid: unpaid.length,
+      invoicesPartiallyPaid: partial.length,
+      receivables: sum(unpaid.filter((invoice) => actor.role !== 'FOURNISSEUR').map((invoice) => invoice.totalAmount)),
+      supplierDebt: sum(unpaid.filter((invoice) => actor.role !== 'CLIENT').map((invoice) => invoice.totalAmount)),
+      refundsAmount: sum(refunds.map((payment) => payment.refundedAmount || '0')),
+      commissionsTradeLink: '0.00',
+      commercialFees: '0.00',
+      forecastBalance: sum(receivedPayments.map((payment) => payment.amount)),
+      pendingEngagements: sum(pendingPayments.map((payment) => payment.amount)),
+      events: payments
+        .slice()
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 50)
+        .map((payment) => ({
+          reference: payment.paymentReference,
+          type: 'PAYMENT',
+          status: payment.status,
+          date: payment.createdAt,
+          amount: payment.amount,
+          currency: payment.currency,
+        })),
+    };
   }
 
   public calculateLoanAmortizationSchedule(params: {
@@ -9172,13 +12352,279 @@ export class TradeLinkDomainServices {
     return this.repo.createConversation(conv);
   }
 
+  private cacheMessagingBundle(bundle: {
+    conversation: ConversationRecord;
+    messages: ConversationMessageRecord[];
+  }): void {
+    this.repo.createConversation(bundle.conversation);
+    this.repo.updateMessages(bundle.conversation.id, bundle.messages);
+  }
+
+  private async loadMessagingBundle(
+    conversationId: string
+  ): Promise<{ conversation: ConversationRecord; messages: ConversationMessageRecord[] } | null> {
+    const stored = await TradeLinkPostgresManager.loadMessagingBundle(conversationId);
+    if (stored) {
+      this.cacheMessagingBundle(stored);
+      return stored;
+    }
+
+    const conversation = this.repo.getConversation(conversationId);
+    return conversation
+      ? { conversation, messages: this.repo.listMessages(conversationId) }
+      : null;
+  }
+
+  public async createPersistentConversationService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    payload: {
+      type: ConversationType;
+      title: string;
+      participants: ConversationParticipantDetail[];
+      relatedEntityId?: string;
+      relatedEntityType?: 'ORDER' | 'SHIPMENT' | 'QUOTE' | 'TICKET' | 'OTHER';
+    }
+  ): Promise<ConversationRecord> {
+    const conversation = this.createConversationService(actor, payload);
+    await TradeLinkPostgresManager.saveMessagingBundle(conversation, []);
+    return conversation;
+  }
+
+  public async listPersistentConversationsService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ): Promise<ConversationRecord[]> {
+    if (actor.role === 'VISITEUR') {
+      throw new AppError(403, 'VISITOR_ACCOUNT_PENDING_APPROVAL', 'Messagerie B2B non autorisée pour les comptes Visiteur.');
+    }
+
+    const storedBundles = await TradeLinkPostgresManager.loadMessagingBundlesForUser(actor.id);
+    const storedIds = new Set(storedBundles.map(({ conversation }) => conversation.id));
+    for (const bundle of storedBundles) {
+      this.cacheMessagingBundle(bundle);
+    }
+
+    const inMemoryConversations = this.repo.listConversationsForUser(actor.id);
+    const newBundles = inMemoryConversations.filter(({ id }) => !storedIds.has(id));
+    for (const conversation of newBundles) {
+      const bundle = {
+        conversation,
+        messages: this.repo.listMessages(conversation.id),
+      };
+      await TradeLinkPostgresManager.saveMessagingBundle(bundle.conversation, bundle.messages);
+      storedBundles.push(bundle);
+      this.cacheMessagingBundle(bundle);
+    }
+
+    return storedBundles
+      .map(({ conversation }) => conversation)
+      .sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime());
+  }
+
+  public async getPersistentConversationService(
+    conversationId: string,
+    actor: NonNullable<ServerRequestContext['user']>
+  ): Promise<{ conversation: ConversationRecord; messages: ConversationMessageRecord[] }> {
+    const bundle = await this.loadMessagingBundle(conversationId);
+    if (!bundle) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', `Conversation "${conversationId}" introuvable.`);
+    }
+    this.checkConversationAccess(bundle.conversation, actor);
+    return bundle;
+  }
+
+  public async sendPersistentMessageService(
+    conversationId: string,
+    actor: NonNullable<ServerRequestContext['user']>,
+    payload: {
+      text: string;
+      attachments?: MessageAttachment[];
+      targetRecipientLocale?: SupportedLocale;
+    }
+  ): Promise<{ message: ConversationMessageRecord; conversation: ConversationRecord }> {
+    const bundle = await this.loadMessagingBundle(conversationId);
+    if (!bundle) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', `Conversation "${conversationId}" introuvable.`);
+    }
+
+    this.checkConversationAccess(bundle.conversation, actor);
+    const attachments: MessageAttachment[] = [];
+    for (const suppliedAttachment of payload.attachments || []) {
+      const stored = await TradeLinkPostgresManager.loadMessagingAttachment(suppliedAttachment.id);
+      if (!stored || stored.conversationId !== conversationId) {
+        throw new AppError(403, 'FORBIDDEN_MESSAGE_ATTACHMENT', 'Cette pièce jointe n’appartient pas à la conversation.');
+      }
+      if (stored.attachment.virusScanStatus !== 'CLEAN') {
+        throw new AppError(403, 'MESSAGE_ATTACHMENT_NOT_CLEAN', 'Cette pièce jointe n’a pas passé le contrôle de sécurité.');
+      }
+      attachments.push(stored.attachment);
+    }
+
+    const result = this.sendMessageService(conversationId, actor, {
+      ...payload,
+      attachments,
+    });
+    await TradeLinkPostgresManager.saveMessagingBundle(
+      result.conversation,
+      this.repo.listMessages(conversationId)
+    );
+    return result;
+  }
+
+  public async uploadPersistentMessageAttachmentService(
+    conversationId: string,
+    actor: NonNullable<ServerRequestContext['user']>,
+    fileData: {
+      fileName: string;
+      fileSizeBytes: number;
+      mimeType: string;
+      base64Data?: string;
+      magicBytesHeaderHex?: string;
+    }
+  ): Promise<MessageAttachment> {
+    const bundle = await this.loadMessagingBundle(conversationId);
+    if (!bundle) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', `Conversation "${conversationId}" introuvable.`);
+    }
+    this.checkConversationAccess(bundle.conversation, actor);
+    if (!fileData.base64Data) {
+      throw new AppError(400, 'ATTACHMENT_CONTENT_REQUIRED', 'Le contenu du fichier est obligatoire.');
+    }
+
+    const attachment = this.uploadMessageAttachmentService(conversationId, actor, fileData);
+    const content = SecureAttachmentManager.getAttachmentContentBuffer(attachment.id);
+    if (!content || content.length !== fileData.fileSizeBytes) {
+      SecureAttachmentManager.discardAttachment(attachment.id);
+      throw new AppError(400, 'ATTACHMENT_CONTENT_SIZE_MISMATCH', 'La taille réelle du fichier ne correspond pas aux métadonnées.');
+    }
+    if (attachment.virusScanStatus !== 'CLEAN') {
+      SecureAttachmentManager.discardAttachment(attachment.id);
+      throw new AppError(503, 'ATTACHMENT_SCAN_NOT_CLEAN', 'Le fichier reste en quarantaine et ne peut pas être publié.');
+    }
+
+    try {
+      await this.messagingAttachmentObjectStore.putObject(attachment.storageKey, content);
+    } catch (error) {
+      SecureAttachmentManager.discardAttachment(attachment.id);
+      if (error instanceof MessagingAttachmentStorageError) {
+        throw new AppError(error.statusCode, error.code, 'La pièce jointe n’a pas pu être enregistrée dans le stockage privé.');
+      }
+      throw error;
+    }
+
+    try {
+      await TradeLinkPostgresManager.saveMessagingAttachment(conversationId, attachment);
+    } catch (persistenceError) {
+      try {
+        await this.messagingAttachmentObjectStore.deleteObject(attachment.storageKey);
+      } catch {
+        SecureAttachmentManager.discardAttachment(attachment.id);
+        throw new AppError(503, 'ATTACHMENT_STORAGE_CLEANUP_FAILED', 'Échec de persistance et nettoyage incomplet du stockage privé.');
+      }
+      SecureAttachmentManager.discardAttachment(attachment.id);
+      throw persistenceError;
+    }
+
+    SecureAttachmentManager.discardAttachment(attachment.id);
+    return attachment;
+  }
+
+  public async downloadPersistentMessageAttachmentService(
+    attachmentId: string,
+    actor: NonNullable<ServerRequestContext['user']>,
+    query: { expires?: string; token?: string; sig?: string }
+  ): Promise<{ attachment: MessageAttachment; content: Buffer }> {
+    const stored = await TradeLinkPostgresManager.loadMessagingAttachment(attachmentId);
+    if (!stored) {
+      throw new AppError(404, 'MESSAGE_ATTACHMENT_NOT_FOUND', 'Pièce jointe introuvable.');
+    }
+    const bundle = await this.loadMessagingBundle(stored.conversationId);
+    if (!bundle) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', 'Conversation associée introuvable.');
+    }
+    this.checkConversationAccess(bundle.conversation, actor);
+    SecureAttachmentManager.assertDownloadAllowed(stored.attachment);
+    if (!SecureAttachmentManager.verifySignedDownloadRequest(stored.attachment, query)) {
+      throw new AppError(403, 'MESSAGE_ATTACHMENT_SIGNATURE_INVALID', 'Le lien de téléchargement est invalide ou expiré.');
+    }
+
+    try {
+      const content = await this.messagingAttachmentObjectStore.getObject(stored.attachment.storageKey);
+      const actualHash = crypto.createHash('sha256').update(content).digest('hex');
+      if (content.length !== stored.attachment.fileSizeBytes || actualHash !== stored.attachment.sha256) {
+        throw new AppError(422, 'MESSAGE_ATTACHMENT_INTEGRITY_FAILED', 'La pièce jointe n’a pas passé le contrôle d’intégrité.');
+      }
+      return { attachment: stored.attachment, content };
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      if (error instanceof MessagingAttachmentStorageError) {
+        throw new AppError(error.statusCode, error.code, 'La pièce jointe n’a pas pu être lue depuis le stockage privé.');
+      }
+      throw error;
+    }
+  }
+
+  public async translatePersistentConversationMessageService(
+    conversationId: string,
+    messageId: string,
+    targetLang: SupportedLocale,
+    actor: NonNullable<ServerRequestContext['user']>
+  ): Promise<ConversationMessageRecord> {
+    const bundle = await this.loadMessagingBundle(conversationId);
+    if (!bundle) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', `Conversation "${conversationId}" introuvable.`);
+    }
+    const message = this.translateConversationMessageService(
+      conversationId,
+      messageId,
+      targetLang,
+      actor
+    );
+    await TradeLinkPostgresManager.saveMessagingBundle(
+      bundle.conversation,
+      this.repo.listMessages(conversationId)
+    );
+    return message;
+  }
+
+  public async markPersistentMessagesReadService(
+    conversationId: string,
+    actor: NonNullable<ServerRequestContext['user']>
+  ): Promise<{ unreadClearedCount: number }> {
+    const bundle = await this.loadMessagingBundle(conversationId);
+    if (!bundle) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', `Conversation "${conversationId}" introuvable.`);
+    }
+    const result = this.markMessagesAsReadService(conversationId, actor);
+    const conversation = this.repo.getConversation(conversationId);
+    if (!conversation) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', `Conversation "${conversationId}" introuvable.`);
+    }
+    await TradeLinkPostgresManager.saveMessagingBundle(
+      conversation,
+      this.repo.listMessages(conversationId)
+    );
+    return result;
+  }
+
+  public async searchPersistentMessagesService(
+    conversationId: string,
+    query: string,
+    actor: NonNullable<ServerRequestContext['user']>
+  ): Promise<ConversationMessageRecord[]> {
+    const bundle = await this.loadMessagingBundle(conversationId);
+    if (!bundle) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', `Conversation "${conversationId}" introuvable.`);
+    }
+    return this.searchMessagesService(conversationId, query, actor);
+  }
+
   public listConversationsService(
     actor: NonNullable<ServerRequestContext['user']>
   ): ConversationRecord[] {
     if (actor.role === 'VISITEUR') {
       throw new AppError(403, 'VISITOR_ACCOUNT_PENDING_APPROVAL', 'Messagerie B2B non autorisée pour les comptes Visiteur.');
     }
-    return this.repo.listConversationsForUser(actor.id, actor.role);
+    return this.repo.listConversationsForUser(actor.id);
   }
 
   private checkConversationAccess(
@@ -9215,6 +12661,47 @@ export class TradeLinkDomainServices {
     };
   }
 
+  public translateConversationMessageService(
+    conversationId: string,
+    messageId: string,
+    targetLang: SupportedLocale,
+    actor: NonNullable<ServerRequestContext['user']>
+  ): ConversationMessageRecord {
+    const conversation = this.repo.getConversation(conversationId);
+    if (!conversation) {
+      throw new AppError(404, 'CONVERSATION_NOT_FOUND', `Conversation "${conversationId}" introuvable.`);
+    }
+
+    this.checkConversationAccess(conversation, actor);
+
+    const messages = this.repo.listMessages(conversationId);
+    const message = messages.find((candidate) => candidate.id === messageId);
+    if (!message) {
+      throw new AppError(404, 'MESSAGE_NOT_FOUND', `Message "${messageId}" introuvable.`);
+    }
+
+    const translation = this.translateMessage({
+      messageId: message.id,
+      text: message.originalText,
+      senderId: message.senderId,
+      senderRole: message.senderRole,
+      targetLang,
+    });
+    const translatedMessage: ConversationMessageRecord = {
+      ...message,
+      translatedText: translation.translatedText,
+      targetLang: translation.targetLang,
+      isTranslated: true,
+    };
+
+    this.repo.updateMessages(
+      conversationId,
+      messages.map((candidate) => candidate.id === messageId ? translatedMessage : candidate)
+    );
+
+    return translatedMessage;
+  }
+
   public sendMessageService(
     conversationId: string,
     actor: NonNullable<ServerRequestContext['user']>,
@@ -9248,6 +12735,60 @@ export class TradeLinkDomainServices {
         text: payload.text,
         attachments: payload.attachments,
         recipientLocalePreference: payload.targetRecipientLocale,
+        onNotification: (notification) => {
+          const locale = this.repo.getUserLanguagePreference(notification.userId).notificationLocale;
+          const localizedCopy: Record<SupportedLocale, { title: string; body: string }> = {
+            fr: {
+              title: 'Nouveau message',
+              body: `${senderDetail.name} vous a écrit dans « ${conv.title} ».`,
+            },
+            en: {
+              title: 'New message',
+              body: `${senderDetail.name} sent you a message in “${conv.title}”.`,
+            },
+            ar: {
+              title: 'رسالة جديدة',
+              body: `أرسل إليك ${senderDetail.name} رسالة في «${conv.title}».`,
+            },
+            es: {
+              title: 'Nuevo mensaje',
+              body: `${senderDetail.name} te envió un mensaje en «${conv.title}».`,
+            },
+          };
+          const safeNotification: NotificationRecord = {
+            ...notification,
+            ...localizedCopy[locale],
+            channels: ['IN_APP'],
+            actionUrl: `/messaging?conversation=${encodeURIComponent(conv.id)}`,
+          };
+          const dispatchResult = defaultNotificationDispatcher.dispatch({
+            notification: safeNotification,
+            preferences: this.repo.getNotificationPreferences(notification.userId),
+            recipientName: conv.participantDetails.find(
+              (participant) => participant.id === notification.userId
+            )?.name,
+          });
+          if (
+            !dispatchResult.isDeduplicated &&
+            dispatchResult.dispatchedChannels.some(
+              (channel) => channel.channel === 'IN_APP' && channel.status === 'DELIVERED'
+            )
+          ) {
+            this.repo.saveNotification(dispatchResult.notification);
+            if (this.repo.isProductionDatabaseConnected) {
+              this.persistNotificationAsync({
+                userId: notification.userId,
+                category: 'MESSAGE',
+                priority: notification.priority,
+                title: safeNotification.title,
+                message: safeNotification.body,
+                actionUrl: safeNotification.actionUrl,
+                channels: ['IN_APP'],
+                dedupeKey: safeNotification.deduplicationKey,
+              });
+            }
+          }
+        },
       });
     } catch (err: any) {
       throw new AppError(
@@ -9346,47 +12887,105 @@ export class TradeLinkDomainServices {
 
   public createCatalogCategoryService(
     actor: NonNullable<ServerRequestContext['user']>,
-    payload: {
-      code: string;
-      name: Record<Locale, string>;
-      description: Record<Locale, string>;
-      parentCategoryId?: string;
-      icon3d?: any;
-      imageUrl?: string;
-      displayOrder?: number;
-    }
+    payload: Parameters<TradeLinkRepositoryStore['createCatalogCategory']>[0],
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
   ): ProductCategoryRecord {
     if (actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN_CATEGORY_MANAGEMENT', 'Seul un Administrateur peut créer une catégorie.');
     }
-    return this.repo.createCatalogCategory(payload);
+    const category = this.repo.createCatalogCategory(payload);
+    this.recordCatalogAudit({
+      actor,
+      action: 'CATALOG_CATEGORY_CREATED',
+      targetType: 'CATALOG_CATEGORY',
+      targetId: category.id,
+      details: `Catégorie ${category.code} créée.`,
+      correlationId,
+      ipAddress,
+      afterState: { code: category.code, parentCategoryId: category.parentCategoryId, isActive: category.isActive },
+    });
+    return category;
   }
 
   public updateCatalogCategoryService(
     actor: NonNullable<ServerRequestContext['user']>,
     id: string,
-    updates: Partial<ProductCategoryRecord>
+    updates: Partial<ProductCategoryRecord>,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
   ): ProductCategoryRecord {
     if (actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN_CATEGORY_MANAGEMENT', 'Seul un Administrateur peut modifier une catégorie.');
     }
-    return this.repo.updateCatalogCategory(id, updates);
+    const before = this.repo.getCatalogCategoryById(id);
+    if (!before) throw new AppError(404, 'CATEGORY_NOT_FOUND', `Catégorie "${id}" introuvable.`);
+    const category = this.repo.updateCatalogCategory(id, updates);
+    this.recordCatalogAudit({
+      actor,
+      action: 'CATALOG_CATEGORY_UPDATED',
+      targetType: 'CATALOG_CATEGORY',
+      targetId: id,
+      details: `Catégorie ${category.code} mise à jour.`,
+      correlationId,
+      ipAddress,
+      beforeState: { code: before.code, parentCategoryId: before.parentCategoryId, isActive: before.isActive },
+      afterState: { code: category.code, parentCategoryId: category.parentCategoryId, isActive: category.isActive },
+    });
+    return category;
   }
 
   public deleteCatalogCategoryService(
     actor: NonNullable<ServerRequestContext['user']>,
-    id: string
-  ): { success: boolean; message: string } {
+    id: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
+  ): ProductCategoryRecord {
     if (actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN_CATEGORY_MANAGEMENT', 'Seul un Administrateur peut supprimer une catégorie.');
     }
     try {
-      return this.repo.deleteCatalogCategory(id);
+      const before = this.repo.getCatalogCategoryById(id);
+      const category = this.repo.archiveCatalogCategory(id);
+      this.recordCatalogAudit({
+        actor,
+        action: 'CATALOG_CATEGORY_ARCHIVED',
+        targetType: 'CATALOG_CATEGORY',
+        targetId: id,
+        details: `Catégorie ${category.code} désactivée sans supprimer ses dépendances.`,
+        correlationId,
+        ipAddress,
+        beforeState: { isActive: before?.isActive, parentCategoryId: before?.parentCategoryId },
+        afterState: { isActive: category.isActive, parentCategoryId: category.parentCategoryId },
+      });
+      return category;
     } catch (err: any) {
       throw new AppError(err.statusCode || 400, err.message, err.message);
     }
   }
 
+  public restoreCatalogCategoryService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
+  ): ProductCategoryRecord {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_CATEGORY_MANAGEMENT', 'Seul un Administrateur peut restaurer une catégorie.');
+    }
+    const category = this.repo.restoreCatalogCategory(id);
+    this.recordCatalogAudit({
+      actor,
+      action: 'CATALOG_CATEGORY_RESTORED',
+      targetType: 'CATALOG_CATEGORY',
+      targetId: id,
+      details: `Catégorie ${category.code} réactivée.`,
+      correlationId,
+      ipAddress,
+      afterState: { isActive: category.isActive, parentCategoryId: category.parentCategoryId },
+    });
+    return category;
+  }
   public hasActiveOrdersForProduct(productId: string): boolean {
     const orders = this.repo.getSnapshot().orders;
     return orders.some(
@@ -9402,84 +13001,112 @@ export class TradeLinkDomainServices {
     criteria: CatalogFilterCriteria,
     actor?: ServerRequestContext['user']
   ): CatalogSearchResult {
-    defaultCatalogEngine.syncProducts(
-      this.repo.getSnapshot().products.filter((p) => !p.deletedAt),
-      false
+    return this.createScopedCatalogEngine().searchProducts(
+      criteria,
+      actor?.role || 'CLIENT',
+      actor?.id
     );
-    const role = actor?.role || 'CLIENT';
-    const userId = actor?.id;
-    return defaultCatalogEngine.searchProducts(criteria, role, userId);
   }
 
   public getCatalogProductDetailService(
     id: string,
     actor?: ServerRequestContext['user']
   ): ProductItem {
-    defaultCatalogEngine.syncProducts(
-      this.repo.getSnapshot().products.filter((p) => !p.deletedAt),
-      false
-    );
-    const product = defaultCatalogEngine.getProductById(id);
+    const product = this.createScopedCatalogEngine().getProductById(id);
     if (!product) {
       throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
     }
-    if ((!actor || actor.role === 'CLIENT' || actor.role === 'VISITEUR') && product.status !== 'PUBLISHED') {
+    const status = product.status || (product.isPublished ? 'PUBLISHED' : 'DRAFT');
+    const isExpired = Boolean(product.expiresAt && Date.parse(product.expiresAt) <= Date.now());
+    const isPublic = status === 'PUBLISHED' && product.isPublished !== false &&
+      product.visibility !== 'PRIVATE' && !isExpired;
+    if ((!actor || actor.role !== 'ADMIN') && !isPublic &&
+      !(actor?.role === 'FOURNISSEUR' && product.supplierId === actor.id)) {
       throw new AppError(403, 'FORBIDDEN_UNPUBLISHED_PRODUCT', 'Ce produit n’est pas encore publié au catalogue.');
-    }
-    if (actor?.role === 'FOURNISSEUR' && product.status !== 'PUBLISHED' && product.supplierId !== actor.id) {
-      throw new AppError(403, 'FORBIDDEN_UNPUBLISHED_PRODUCT', 'Ce produit appartient à un tiers et n’est pas publié.');
     }
     return product;
   }
 
   public createCatalogProductService(
     actor: NonNullable<ServerRequestContext['user']>,
-    payload: any,
+    payload: CatalogProductCreateInput,
     correlationId = 'cid-catalog',
-    ipAddress = '127.0.0.1'
+    ipAddress = 'NOT_COLLECTED'
   ): ProductItem {
     if (actor.role !== 'FOURNISSEUR' && actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN_PRODUCT_CREATION', 'Seul un Fournisseur ou Admin peut créer un produit.');
     }
 
-    const supplierId = actor.role === 'FOURNISSEUR' ? actor.id : payload.supplierId || actor.id;
-    const supplierName = actor.role === 'FOURNISSEUR' ? (actor.companyName || actor.email || 'Fournisseur') : (payload.supplierName || 'Fournisseur Certifié');
+    let supplierId = actor.id;
+    let supplierName = actor.companyName || actor.email;
+    if (actor.role === 'FOURNISSEUR') {
+      supplierName = actor.companyName || actor.email;
+    } else {
+      if (!payload.supplierId) {
+        throw new AppError(400, 'SUPPLIER_REQUIRED', 'Un fournisseur TradeLink doit être sélectionné pour créer un produit au nom d’un tiers.');
+      }
+      const supplierAccount = this.findAccountByIdOrEmail(payload.supplierId);
+      if (!supplierAccount || supplierAccount.role !== 'FOURNISSEUR') {
+        throw new AppError(400, 'INVALID_SUPPLIER', 'Le fournisseur indiqué est introuvable ou ne possède pas le rôle Fournisseur.');
+      }
+      supplierId = supplierAccount.userId;
+      supplierName = supplierAccount.companyName;
+    }
     const resolvedOrgId =
       actor.role === 'FOURNISSEUR'
         ? this.resolveActorOrganizationId(actor)
-        : payload.organizationId ??
-          this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(supplierId)) ??
+        : this.resolveAccountOrganizationId(this.findAccountByIdOrEmail(supplierId)) ??
           this.resolveActorOrganizationId(actor);
 
     try {
-      const createdProduct = defaultCatalogEngine.createProduct({
+      const categories = this.repo.listCatalogCategories(true);
+      const category = payload.categoryId
+        ? this.repo.getCatalogCategoryById(payload.categoryId)
+        : categories.find((entry) => entry.code.toUpperCase() === payload.category.toUpperCase()) ?? null;
+      if (!category || !category.isActive || category.parentCategoryId) {
+        throw new AppError(400, 'INVALID_PRODUCT_CATEGORY', 'La catégorie racine sélectionnée est absente ou désactivée.');
+      }
+      let subcategoryCode = payload.subcategory;
+      if (payload.subcategoryId) {
+        const subcategory = this.repo.getCatalogCategoryById(payload.subcategoryId);
+        if (!subcategory || subcategory.parentCategoryId !== category.id || !subcategory.isActive) {
+          throw new AppError(400, 'INVALID_PRODUCT_SUBCATEGORY', 'La sous-catégorie ne dépend pas de la catégorie sélectionnée.');
+        }
+        subcategoryCode = subcategory.code;
+      }
+      const createdProduct = this.createScopedCatalogEngine().createProduct({
         ...payload,
         supplierId,
         supplierName,
+        category: category.code,
+        categoryId: category.id,
+        subcategory: subcategoryCode,
         originalLanguage: payload.originalLanguage || 'fr',
-      }) as ProductItem & { organizationId?: string };
+      });
       createdProduct.organizationId = resolvedOrgId;
 
       this.repo.executeTransaction((tx) => {
         tx.products.unshift(createdProduct);
-        tx.auditLogs.unshift({
-          id: `aud-${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          actorName: actor.companyName || actor.email,
-          actorRole: actor.role,
-          action: 'CATALOG_PRODUCT_CREATED',
-          targetType: 'CATALOG_PRODUCT',
-          targetId: createdProduct.id,
-          result: 'SUCCESS',
-          correlationId,
-          ipAddress,
-          details: `Produit ${createdProduct.sku} (${createdProduct.id}) créé dans le catalogue.`,
-        });
+      });
+      this.recordCatalogAudit({
+        actor,
+        action: 'CATALOG_PRODUCT_CREATED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: createdProduct.id,
+        details: `Brouillon ${createdProduct.sku} créé dans le catalogue.`,
+        correlationId,
+        ipAddress,
+        afterState: { status: createdProduct.status, categoryId: createdProduct.categoryId, visibility: createdProduct.visibility },
       });
 
       return createdProduct;
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'
+        ? err.statusCode
+        : 400;
+      const message = err instanceof Error ? err.message : 'INVALID_PRODUCT';
+      throw new AppError(statusCode, message, message);
     }
   }
 
@@ -9488,17 +13115,40 @@ export class TradeLinkDomainServices {
     id: string,
     updates: Partial<ProductItem>,
     correlationId = 'cid-catalog',
-    ipAddress = '127.0.0.1'
+    ipAddress = 'NOT_COLLECTED'
   ): ProductItem {
-    defaultCatalogEngine.syncProducts(
-      this.repo.getSnapshot().products.filter((p) => !p.deletedAt),
-      false
-    );
-    const existing = defaultCatalogEngine.getProductById(id);
-    if (existing && this.hasActiveOrdersForProduct(id)) {
-      const locksSku = updates.sku !== undefined && updates.sku.toUpperCase() !== existing.sku.toUpperCase();
-      const locksCurrency = updates.currency !== undefined && updates.currency.toUpperCase() !== existing.currency.toUpperCase();
-      const locksUnit = updates.unit !== undefined && updates.unit !== existing.unit;
+    const engine = this.createScopedCatalogEngine();
+    const existing = engine.getProductById(id);
+    if (!existing) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+    const safeUpdates = { ...updates };
+    if (safeUpdates.categoryId) {
+      const category = this.repo.getCatalogCategoryById(safeUpdates.categoryId);
+      if (!category || !category.isActive || category.parentCategoryId) {
+        throw new AppError(400, 'INVALID_PRODUCT_CATEGORY', 'La catégorie sélectionnée est absente ou désactivée.');
+      }
+      safeUpdates.category = category.code;
+    } else if (safeUpdates.category && safeUpdates.category !== existing.category) {
+      const category = this.repo.listCatalogCategories(true).find(
+        (entry) => entry.code.toUpperCase() === safeUpdates.category!.toUpperCase()
+      );
+      if (!category || !category.isActive || category.parentCategoryId) {
+        throw new AppError(400, 'INVALID_PRODUCT_CATEGORY', 'La catégorie doit correspondre à une catégorie racine active.');
+      }
+      safeUpdates.categoryId = category.id;
+      safeUpdates.category = category.code;
+    }
+    if (safeUpdates.subcategoryId) {
+      const subcategory = this.repo.getCatalogCategoryById(safeUpdates.subcategoryId);
+      const categoryId = safeUpdates.categoryId || existing.categoryId;
+      if (!subcategory || subcategory.parentCategoryId !== categoryId || !subcategory.isActive) {
+        throw new AppError(400, 'INVALID_PRODUCT_SUBCATEGORY', 'La sous-catégorie ne dépend pas de la catégorie sélectionnée.');
+      }
+      safeUpdates.subcategory = subcategory.code;
+    }
+    if (this.hasActiveOrdersForProduct(id)) {
+      const locksSku = safeUpdates.sku !== undefined && safeUpdates.sku.toUpperCase() !== existing.sku.toUpperCase();
+      const locksCurrency = safeUpdates.currency !== undefined && safeUpdates.currency.toUpperCase() !== existing.currency.toUpperCase();
+      const locksUnit = safeUpdates.unit !== undefined && safeUpdates.unit !== existing.unit;
       if (locksSku || locksCurrency || locksUnit) {
         throw new AppError(
           409,
@@ -9508,31 +13158,27 @@ export class TradeLinkDomainServices {
       }
     }
     try {
-      const updated = defaultCatalogEngine.updateProduct(id, actor.id, actor.role, updates);
-
-      this.repo.executeTransaction((tx) => {
-        const idx = tx.products.findIndex((p) => p.id === id);
-        if (idx !== -1) {
-          tx.products[idx] = { ...tx.products[idx], ...updated };
-        }
-        tx.auditLogs.unshift({
-          id: `aud-${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          actorName: actor.companyName || actor.email,
-          actorRole: actor.role,
-          action: 'CATALOG_PRODUCT_UPDATED',
-          targetType: 'CATALOG_PRODUCT',
-          targetId: id,
-          result: 'SUCCESS',
-          correlationId,
-          ipAddress,
-          details: `Produit ${updated.sku} (${id}) mis à jour.`,
-        });
+      const updated = engine.updateProduct(id, actor.id, actor.role, safeUpdates);
+      this.persistCatalogProduct(updated);
+      this.recordCatalogAudit({
+        actor,
+        action: updated.status !== existing.status ? 'CATALOG_PRODUCT_RESUBMISSION_REQUIRED' : 'CATALOG_PRODUCT_UPDATED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: `Produit ${updated.sku} (${id}) mis à jour.`,
+        correlationId,
+        ipAddress,
+        beforeState: { status: existing.status, sku: existing.sku, categoryId: existing.categoryId },
+        afterState: { status: updated.status, sku: updated.sku, categoryId: updated.categoryId },
       });
-
       return updated;
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number'
+        ? err.statusCode
+        : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_UPDATE_FAILED';
+      throw new AppError(statusCode, message, message);
     }
   }
 
@@ -9542,34 +13188,60 @@ export class TradeLinkDomainServices {
     params: { stockAvailable?: number; unitPrice?: string }
   ): ProductItem {
     try {
-      const updated = defaultCatalogEngine.updateStockAndPriceQuick(id, actor.id, actor.role, params);
-      this.repo.executeTransaction((tx) => {
-        const idx = tx.products.findIndex((p) => p.id === id);
-        if (idx !== -1) {
-          tx.products[idx] = { ...tx.products[idx], ...updated };
-        }
+      const engine = this.createScopedCatalogEngine();
+      const before = engine.getProductById(id);
+      if (!before) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+      const updated = engine.updateStockAndPriceQuick(id, actor.id, actor.role, params);
+      this.persistCatalogProduct(updated);
+      this.recordCatalogAudit({
+        actor,
+        action: 'CATALOG_PRODUCT_QUICK_UPDATED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: `Prix ou stock du produit ${updated.sku} modifié.`,
+        correlationId: 'cid-catalog',
+        ipAddress: 'NOT_COLLECTED',
+        beforeState: { unitPrice: before.unitPrice, stockAvailable: before.stockAvailable },
+        afterState: { unitPrice: updated.unitPrice, stockAvailable: updated.stockAvailable },
       });
       return updated;
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_QUICK_UPDATE_FAILED';
+      throw new AppError(statusCode, message, message);
     }
   }
 
   public archiveCatalogProductService(
     actor: NonNullable<ServerRequestContext['user']>,
-    id: string
+    id: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
   ): ProductItem {
     try {
-      const updated = defaultCatalogEngine.archiveProduct(id, actor.id, actor.role);
-      this.repo.executeTransaction((tx) => {
-        const idx = tx.products.findIndex((p) => p.id === id);
-        if (idx !== -1) {
-          tx.products[idx] = { ...tx.products[idx], ...updated };
-        }
+      const engine = this.createScopedCatalogEngine();
+      const before = engine.getProductById(id);
+      if (!before) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+      const updated = engine.archiveProduct(id, actor.id, actor.role);
+      this.persistCatalogProduct(updated);
+      this.recordCatalogAudit({
+        actor,
+        action: 'CATALOG_PRODUCT_ARCHIVED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: `Produit ${updated.sku} archivé.`,
+        correlationId,
+        ipAddress,
+        beforeState: { status: before.status, isPublished: before.isPublished },
+        afterState: { status: updated.status, isPublished: updated.isPublished },
       });
       return updated;
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_ARCHIVE_FAILED';
+      throw new AppError(statusCode, message, message);
     }
   }
 
@@ -9585,56 +13257,109 @@ export class TradeLinkDomainServices {
       );
     }
     try {
-      const result = defaultCatalogEngine.deleteProduct(id, actor.id, actor.role);
+      const engine = this.createScopedCatalogEngine();
+      const existing = engine.getProductById(id);
+      if (!existing) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+      const result = engine.deleteProduct(id, actor.id, actor.role);
       this.repo.softDeleteProduct(id);
+      this.recordCatalogAudit({
+        actor,
+        action: 'CATALOG_PRODUCT_SOFT_DELETED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: `Produit ${existing.sku} supprimé logiquement.`,
+        correlationId: 'cid-catalog',
+        ipAddress: 'NOT_COLLECTED',
+        beforeState: { status: existing.status, sku: existing.sku },
+      });
       return result;
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_DELETE_FAILED';
+      throw new AppError(statusCode, message, message);
     }
   }
 
   public moderateCatalogProductService(
     actor: NonNullable<ServerRequestContext['user']>,
     id: string,
-    action: 'APPROVE' | 'REJECT',
-    reason?: string
+    action: 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES',
+    reason?: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
   ): ProductItem {
     if (actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN_MODERATION', 'Seul un Administrateur peut modérer les produits.');
     }
     try {
-      const updated = defaultCatalogEngine.moderateProductPublication(id, action, reason);
-      this.repo.executeTransaction((tx) => {
-        const idx = tx.products.findIndex((p) => p.id === id);
-        if (idx !== -1) {
-          tx.products[idx] = { ...tx.products[idx], ...updated };
-        }
+      const engine = this.createScopedCatalogEngine();
+      const before = engine.getProductById(id);
+      if (!before) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+      const updated = engine.moderateProductPublication(id, action, reason);
+      this.persistCatalogProduct(updated);
+      this.recordCatalogAudit({
+        actor,
+        action: action === 'APPROVE' ? 'CATALOG_PRODUCT_APPROVED' : 'CATALOG_PRODUCT_REJECTED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: action === 'APPROVE'
+          ? `Produit ${updated.sku} approuvé et publié.`
+          : `Produit ${updated.sku} refusé : ${reason?.trim()}`,
+        correlationId,
+        ipAddress,
+        beforeState: { status: before.status, isPublished: before.isPublished },
+        afterState: { status: updated.status, isPublished: updated.isPublished },
       });
       return updated;
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_MODERATION_FAILED';
+      throw new AppError(statusCode, message, message);
     }
   }
 
   public reportCatalogProductService(
-    _actor: NonNullable<ServerRequestContext['user']>,
+    actor: NonNullable<ServerRequestContext['user']>,
     id: string,
-    reason: string
+    reason: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
   ): ProductItem {
     if (!reason?.trim()) {
       throw new AppError(400, 'REPORT_REASON_MANDATORY', 'Le motif de signalement est obligatoire.');
     }
     try {
-      return defaultCatalogEngine.reportProduct(id, reason);
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+      const engine = this.createScopedCatalogEngine();
+      const product = this.getCatalogProductDetailService(id, actor);
+      const reported = engine.reportProduct(id, reason);
+      this.persistCatalogProduct(reported);
+      this.recordCatalogAudit({
+        actor,
+        action: 'CATALOG_PRODUCT_REPORTED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: `Produit ${product.sku} signalé.`,
+        correlationId,
+        ipAddress,
+        metadata: { reason },
+      });
+      return reported;
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_REPORT_FAILED';
+      throw new AppError(statusCode, message, message);
     }
   }
 
   public suspendCatalogProductService(
     actor: NonNullable<ServerRequestContext['user']>,
     id: string,
-    reason: string
+    reason: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
   ): ProductItem {
     if (actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN_SUSPENSION', 'Seul un Administrateur peut suspendre un produit.');
@@ -9643,31 +13368,153 @@ export class TradeLinkDomainServices {
       throw new AppError(400, 'SUSPENSION_REASON_MANDATORY', 'Le motif de suspension est obligatoire.');
     }
     try {
-      const updated = defaultCatalogEngine.suspendProduct(id, reason);
-      this.repo.executeTransaction((tx) => {
-        const idx = tx.products.findIndex((p) => p.id === id);
-        if (idx !== -1) {
-          tx.products[idx] = { ...tx.products[idx], ...updated };
-        }
+      const engine = this.createScopedCatalogEngine();
+      const before = engine.getProductById(id);
+      if (!before) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+      const updated = engine.suspendProduct(id, reason);
+      this.persistCatalogProduct(updated);
+      this.recordCatalogAudit({
+        actor,
+        action: 'CATALOG_PRODUCT_SUSPENDED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: `Produit ${updated.sku} suspendu : ${reason.trim()}`,
+        correlationId,
+        ipAddress,
+        beforeState: { status: before.status },
+        afterState: { status: updated.status },
       });
       return updated;
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_SUSPENSION_FAILED';
+      throw new AppError(statusCode, message, message);
     }
   }
 
-  public compareCatalogProductsService(productIds: string[]): ProductComparisonMatrix {
+  public compareCatalogProductsService(
+    productIds: string[],
+    actor?: ServerRequestContext['user']
+  ): ProductComparisonMatrix {
     try {
-      return defaultCatalogEngine.compareProducts(productIds);
-    } catch (err: any) {
-      throw new AppError(err.statusCode || 400, err.message, err.message);
+      if (productIds.length > 4) {
+        throw new AppError(400, 'COMPARATOR_MAX_4_PRODUCTS', 'Le comparateur est limité à 4 produits.');
+      }
+      for (const productId of productIds) this.getCatalogProductDetailService(productId, actor);
+      return this.createScopedCatalogEngine().compareProducts(productIds);
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_COMPARISON_FAILED';
+      throw new AppError(statusCode, message, message);
     }
+  }
+
+  public submitCatalogProductService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
+  ): { product: ProductItem; missingFields: string[] } {
+    const engine = this.createScopedCatalogEngine();
+    const before = engine.getProductById(id);
+    if (!before) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+    try {
+      const result = engine.submitProduct(id, actor.id, actor.role);
+      this.persistCatalogProduct(result.product);
+      this.recordCatalogAudit({
+        actor,
+        action: result.product.status === 'INCOMPLETE' ? 'CATALOG_PRODUCT_SUBMISSION_INCOMPLETE' : 'CATALOG_PRODUCT_SUBMITTED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: result.missingFields.length
+          ? `Soumission incomplète du produit ${result.product.sku}.`
+          : `Produit ${result.product.sku} soumis à la modération.`,
+        correlationId,
+        ipAddress,
+        beforeState: { status: before.status },
+        afterState: { status: result.product.status },
+        metadata: { missingFields: result.missingFields },
+      });
+      return result;
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_SUBMISSION_FAILED';
+      throw new AppError(statusCode, message, message);
+    }
+  }
+
+  public restoreCatalogProductService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
+  ): ProductItem {
+    const engine = this.createScopedCatalogEngine();
+    const before = engine.getProductById(id);
+    if (!before) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+    const restored = engine.restoreArchivedProduct(id, actor.id, actor.role);
+    this.persistCatalogProduct(restored);
+    this.recordCatalogAudit({
+      actor,
+      action: 'CATALOG_PRODUCT_RESTORED',
+      targetType: 'CATALOG_PRODUCT',
+      targetId: id,
+      details: `Produit ${restored.sku} restauré en brouillon.`,
+      correlationId,
+      ipAddress,
+      beforeState: { status: before.status },
+      afterState: { status: restored.status },
+    });
+    return restored;
+  }
+
+  public reactivateCatalogProductService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
+  ): ProductItem {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_REACTIVATION', 'Seul un Administrateur peut réactiver un produit suspendu.');
+    }
+    const engine = this.createScopedCatalogEngine();
+    const before = engine.getProductById(id);
+    if (!before) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+    const reactivated = engine.reactivateSuspendedProduct(id);
+    this.persistCatalogProduct(reactivated);
+    this.recordCatalogAudit({
+      actor,
+      action: 'CATALOG_PRODUCT_REACTIVATED',
+      targetType: 'CATALOG_PRODUCT',
+      targetId: id,
+      details: `Produit ${reactivated.sku} réactivé et publié.`,
+      correlationId,
+      ipAddress,
+      beforeState: { status: before.status },
+      afterState: { status: reactivated.status },
+    });
+    return reactivated;
+  }
+
+  public getCatalogProductHistoryService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string
+  ): AuditLogRecord[] {
+    this.getCatalogProductDetailService(id, actor);
+    return this.repo.getSnapshot().auditLogs
+      .filter((entry) => entry.targetType === 'CATALOG_PRODUCT' && entry.targetId === id)
+      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+      .map((entry) => structuredClone(entry));
   }
 
   public toggleCatalogFavoriteService(
     actor: NonNullable<ServerRequestContext['user']>,
     productId: string
   ): { isFavorite: boolean; totalFavorites: number } {
+    this.getCatalogProductDetailService(productId, actor);
     return this.repo.toggleCatalogFavorite(actor.id, productId);
   }
 
@@ -9684,10 +13531,22 @@ export class TradeLinkDomainServices {
     if (actor.role !== 'FOURNISSEUR' && actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN_BULK_IMPORT', 'Seul un Fournisseur ou Admin peut importer par lot.');
     }
-    const supplierId = actor.role === 'FOURNISSEUR' ? actor.id : 'sup-admin-bulk';
-    const supplierName = actor.companyName || actor.email || 'Fournisseur B2B';
+    const supplierId = actor.id;
+    const supplierName = actor.companyName || actor.email;
+    const importItems = actor.role === 'FOURNISSEUR'
+      ? items.map((item) => ({ ...item, supplierId, supplierName }))
+      : items.map((item) => {
+          if (!item.supplierId) {
+            throw new AppError(400, 'SUPPLIER_REQUIRED', 'Chaque ligne importée par un Admin doit désigner un fournisseur existant.');
+          }
+          const supplierAccount = this.findAccountByIdOrEmail(item.supplierId);
+          if (!supplierAccount || supplierAccount.role !== 'FOURNISSEUR') {
+            throw new AppError(400, 'INVALID_SUPPLIER', `Fournisseur invalide pour la ligne SKU ${item.sku || 'inconnue'}.`);
+          }
+          return { ...item, supplierId: supplierAccount.userId, supplierName: supplierAccount.companyName };
+        });
 
-    const result = defaultCatalogEngine.importProductsBulk(items, supplierId, supplierName);
+    const result = this.createScopedCatalogEngine().importProductsBulk(importItems, supplierId, supplierName);
 
     if (result.importedProducts.length > 0) {
       this.repo.executeTransaction((tx) => {
@@ -9695,6 +13554,18 @@ export class TradeLinkDomainServices {
           tx.products.unshift(p);
         }
       });
+      for (const product of result.importedProducts) {
+        this.recordCatalogAudit({
+          actor,
+          action: 'CATALOG_PRODUCT_IMPORTED',
+          targetType: 'CATALOG_PRODUCT',
+          targetId: product.id,
+          details: `Produit ${product.sku} importé comme brouillon.`,
+          correlationId: 'cid-catalog-import',
+          ipAddress: 'NOT_COLLECTED',
+          afterState: { status: product.status, categoryId: product.categoryId },
+        });
+      }
     }
 
     return result;
@@ -9706,7 +13577,7 @@ export class TradeLinkDomainServices {
     if (actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN_STATS', 'Seul un Administrateur peut consulter les statistiques globales du catalogue.');
     }
-    return defaultCatalogEngine.getCatalogStatistics();
+    return this.createScopedCatalogEngine().getCatalogStatistics();
   }
 
   // ============================================================================
@@ -10654,6 +14525,55 @@ export class TradeLinkDomainServices {
     document: CommercialDocumentRecord,
     action: 'VIEW' | 'DOWNLOAD' | 'CREATE_CREDIT_NOTE' | 'ARCHIVE'
   ): void {
+    const permission =
+      action === 'CREATE_CREDIT_NOTE' || action === 'ARCHIVE'
+        ? 'company:invoices:manage'
+        : document.documentType === 'COMMERCIAL_INVOICE' || document.documentType === 'CREDIT_NOTE'
+        ? 'company:invoices:view'
+        : 'company:documents:view';
+    this.assertCompanyPermissionService(actor, permission);
+    const relatedOrder = document.orderId
+      ? this.repo.findActiveOrderById(document.orderId) as
+          | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+          | null
+      : null;
+    const shipment = document.shipmentId
+      ? this.repo.findShipmentById(document.shipmentId) as
+          | (ShipmentRecord & { organizationId?: string; supplierOrganizationId?: string; carrierOrganizationId?: string })
+          | null
+      : null;
+    const invoice = document.originalInvoiceId
+      ? this.repo.getSnapshot().invoices.find((entry) => entry.id === document.originalInvoiceId) as
+          | (InvoiceRecord & { organizationId?: string; supplierOrganizationId?: string })
+          | undefined
+      : undefined;
+    const clientSide = actor.role === 'CLIENT';
+    const isInvoiceDocument =
+      document.documentType === 'COMMERCIAL_INVOICE' || document.documentType === 'CREDIT_NOTE';
+    const resource: CompanyResource = isInvoiceDocument ? 'invoices' : 'documents';
+    const resourceOrgId = isInvoiceDocument
+      ? clientSide
+        ? relatedOrder?.organizationId ?? invoice?.organizationId ?? (document.recipient.id === actor.id ? this.resolveActorOrganizationId(actor) : undefined)
+        : actor.role === 'FOURNISSEUR'
+        ? relatedOrder?.supplierOrganizationId ?? invoice?.supplierOrganizationId ?? (document.issuer.id === actor.id ? this.resolveActorOrganizationId(actor) : undefined)
+        : relatedOrder?.organizationId ?? shipment?.carrierOrganizationId ?? (document.createdByUserId === actor.id ? this.resolveActorOrganizationId(actor) : undefined)
+      : clientSide
+      ? relatedOrder?.organizationId ?? shipment?.organizationId ?? (document.createdByUserId === actor.id ? this.resolveActorOrganizationId(actor) : undefined)
+      : actor.role === 'FOURNISSEUR'
+      ? relatedOrder?.supplierOrganizationId ?? shipment?.supplierOrganizationId ?? (document.createdByUserId === actor.id ? this.resolveActorOrganizationId(actor) : undefined)
+      : shipment?.carrierOrganizationId ?? (document.createdByUserId === actor.id ? this.resolveActorOrganizationId(actor) : undefined);
+    this.assertCompanyResourceScopeService({
+      actor,
+      resource,
+      action: action === 'CREATE_CREDIT_NOTE' || action === 'ARCHIVE' ? 'MUTATE' : 'VIEW',
+      resourceId: document.id,
+      organizationId: resourceOrgId,
+      ownerUserIds: [
+        document.createdByUserId,
+        ...(relatedOrder ? [clientSide ? relatedOrder.clientId : relatedOrder.supplierId] : []),
+      ],
+      assignedUserIds: shipment?.carrierId ? [shipment.carrierId] : undefined,
+    });
     const resolvedOrgId = this.resolveActorOrganizationId(actor);
     const scopedActor = {
       id: actor.id,
@@ -10715,6 +14635,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): CommercialDocumentRecord {
+    this.assertCompanyPermissionService(params.actor, 'company:documents:upload');
     // RBAC: Comptable en lecture seule (Stage 3)
     if (params.actor.role === 'COMPTABLE') {
       throw new AppError(403, 'COMPTABLE_STAGE3_READONLY_SOURCE_DATA', 'Le profil COMPTABLE est en lecture seule sur les documents légaux.');
@@ -10849,6 +14770,22 @@ export class TradeLinkDomainServices {
         ? actorOrgId
         : this.resolveAccountOrganizationId(carrierAccount));
 
+    const isInvoiceDocument = params.documentType === 'COMMERCIAL_INVOICE' || params.documentType === 'CREDIT_NOTE';
+    const documentResource: CompanyResource = isInvoiceDocument ? 'invoices' : 'documents';
+    this.assertCompanyResourceScopeService({
+      actor: params.actor,
+      resource: documentResource,
+      action: 'MUTATE',
+      resourceId: `new-document:${params.orderId ?? params.quoteId ?? params.shipmentId ?? Date.now()}`,
+      organizationId: params.actor.role === 'CLIENT'
+        ? organizationId
+        : params.actor.role === 'FOURNISSEUR'
+        ? supplierOrganizationId ?? organizationId
+        : carrierOrganizationId ?? organizationId,
+      ownerUserIds: [params.actor.id],
+    });
+    if (relatedShipment) this.assertShipmentResourceScope(params.actor, relatedShipment, 'MUTATE');
+
     let doc: ScopedCommercialDocumentRecord;
     try {
       doc = BillingDocumentEngine.createCommercialDocument({
@@ -10924,6 +14861,7 @@ export class TradeLinkDomainServices {
     correlationId: string;
     ipAddress: string;
   }): { creditNote: CommercialDocumentRecord; updatedOriginalInvoice: CommercialDocumentRecord } {
+    this.assertCompanyPermissionService(params.actor, 'company:invoices:manage');
     if (params.actor.role === 'COMPTABLE' || params.actor.role === 'CLIENT') {
       throw new AppError(403, 'FORBIDDEN_CREDIT_NOTE_CREATION', 'Seul le Fournisseur émetteur ou l’Administrateur peut émettre une facture d’avoir.');
     }
@@ -11105,19 +15043,24 @@ export class TradeLinkDomainServices {
     targetType: string,
     targetId: string,
     result: 'SUCCESS' | 'DENIED' | 'WARNING',
-    details: string
+    details: string,
+    correlationId?: string,
+    ipAddress?: string
   ): void {
     const entry: AuditLogRecord = {
       id: `audit-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       actorName: actor.companyName || actor.email || actor.id,
       actorRole: actor.role,
+      actorId: actor.id,
+      actorType: actor.role === 'ADMIN' ? 'ADMIN' : 'USER',
+      organizationId: actor.organizationId ?? actor.companyId,
       action,
       targetType,
       targetId,
       result,
-      correlationId: `corr-${Date.now()}`,
-      ipAddress: '127.0.0.1',
+      correlationId: correlationId || `corr-${Date.now()}`,
+      ipAddress: ipAddress || 'NOT_COLLECTED',
       details,
     };
     this.repo.addAuditLog(entry);
@@ -11494,30 +15437,91 @@ export class TradeLinkDomainServices {
     }
   ): DataExportResult {
     ImportExportEngine.enforceExportPermission(actor.role, params.entity);
+    if (params.entity === 'ORDERS') {
+      this.assertCompanyPermissionService(actor, 'company:orders:view');
+    } else if (params.entity === 'INVOICES') {
+      this.assertCompanyPermissionService(actor, 'company:invoices:view');
+    }
 
     let records: any[] = [];
     if (params.entity === 'PRODUCTS') {
       const allProducts = this.repo.getSnapshot().products.filter((p) => !p.deletedAt);
+      const actorOrgId = this.resolveActorOrganizationId(actor);
       records =
         actor.role === 'FOURNISSEUR'
-          ? allProducts.filter((p) => p.supplierId === actor.id)
+          ? allProducts.filter(
+              (p) =>
+                p.supplierId === actor.id ||
+                (Boolean(actorOrgId) && (p as ProductItem & { organizationId?: string }).organizationId === actorOrgId)
+            )
           : allProducts;
     } else if (params.entity === 'ORDERS') {
       const allOrders = this.repo.getSnapshot().orders.filter((o) => !o.deletedAt);
+      const actorOrgId = this.resolveActorOrganizationId(actor);
       records =
         actor.role === 'CLIENT'
-          ? allOrders.filter((o) => o.clientId === actor.id)
+          ? allOrders.filter(
+              (o) =>
+                o.clientId === actor.id ||
+                (Boolean(actorOrgId) && (o as OrderRecord & { organizationId?: string }).organizationId === actorOrgId)
+            )
           : actor.role === 'FOURNISSEUR'
-          ? allOrders.filter((o) => o.supplierId === actor.id)
+          ? allOrders.filter(
+              (o) =>
+                o.supplierId === actor.id ||
+                (Boolean(actorOrgId) &&
+                  (o as OrderRecord & { supplierOrganizationId?: string }).supplierOrganizationId === actorOrgId)
+            )
           : allOrders;
+      records = records.filter((order) => {
+        const clientSide = actor.role === 'CLIENT';
+        return this.hasCompanyResourceScopeService({
+          actor,
+          resource: 'orders',
+          action: 'VIEW',
+          resourceId: order.id,
+          organizationId: clientSide
+            ? (order as OrderRecord & { organizationId?: string }).organizationId ?? (order.clientId === actor.id ? actorOrgId : undefined)
+            : (order as OrderRecord & { supplierOrganizationId?: string }).supplierOrganizationId ?? (order.supplierId === actor.id ? actorOrgId : undefined),
+          ownerUserIds: [clientSide ? order.clientId : order.supplierId],
+          assignedUserIds: (order as OrderRecord & { assignedUserIds?: string[] }).assignedUserIds,
+        });
+      });
     } else if (params.entity === 'INVOICES') {
       const allInvoices = this.repo.getSnapshot().invoices;
+      const actorOrgId = this.resolveActorOrganizationId(actor);
       records =
         actor.role === 'CLIENT'
-          ? allInvoices.filter((i) => i.clientId === actor.id)
+          ? allInvoices.filter(
+              (i) =>
+                i.clientId === actor.id ||
+                (Boolean(actorOrgId) && (i as InvoiceRecord & { organizationId?: string }).organizationId === actorOrgId)
+            )
           : actor.role === 'FOURNISSEUR'
-          ? allInvoices.filter((i) => i.supplierId === actor.id)
+          ? allInvoices.filter(
+              (i) =>
+                i.supplierId === actor.id ||
+                (Boolean(actorOrgId) &&
+                  (i as InvoiceRecord & { supplierOrganizationId?: string }).supplierOrganizationId === actorOrgId)
+            )
           : allInvoices;
+      records = records.filter((invoice) => {
+        const clientSide = actor.role === 'CLIENT';
+        const order = this.repo.findActiveOrderById(invoice.orderId) as
+          | (OrderRecord & { organizationId?: string; supplierOrganizationId?: string })
+          | null;
+        return this.hasCompanyResourceScopeService({
+          actor,
+          resource: 'invoices',
+          action: 'VIEW',
+          resourceId: invoice.id,
+          organizationId: clientSide
+            ? (invoice as InvoiceRecord & { organizationId?: string }).organizationId ?? order?.organizationId ?? (invoice.clientId === actor.id ? actorOrgId : undefined)
+            : (invoice as InvoiceRecord & { supplierOrganizationId?: string }).supplierOrganizationId ?? order?.supplierOrganizationId ?? order?.organizationId ?? (invoice.supplierId === actor.id ? actorOrgId : undefined),
+          ownerUserIds: [clientSide ? invoice.clientId : invoice.supplierId],
+          assignedUserIds: (invoice as InvoiceRecord & { assignedUserIds?: string[] }).assignedUserIds,
+        });
+      });
     } else if (params.entity === 'ENTRIES') {
       records = this.repo.getSnapshot().accountingEntries;
     } else if (params.entity === 'AUDIT_LOGS') {
@@ -11549,6 +15553,84 @@ export class TradeLinkDomainServices {
   // PROMPT 16 : ADMINISTRATION AVANCÉE, SÉCURITÉ, AUDIT, KMS & SUPERVISION
   // ============================================================================
 
+  private assertAuditAdministrator(actor: NonNullable<ServerRequestContext['user']>): void {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN', 'Accès réservé aux administrateurs.');
+    }
+    if (!actor.mfaVerified) {
+      throw new AppError(403, 'ADMIN_MFA_MANDATORY', 'La MFA est obligatoire pour consulter le journal d’audit.');
+    }
+  }
+
+  public listAuditLogEventsService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    filters: AuditLogFilters
+  ): {
+    events: AdminAuditEvent[];
+    pagination: { page: number; limit: number; total: number; totalPages: number };
+  } {
+    this.assertAuditAdministrator(actor);
+    const result = filterAuditEvents(this.repo.listAuditLogs(), filters);
+    return {
+      events: result.events,
+      pagination: {
+        page: result.page,
+        limit: result.limit,
+        total: result.total,
+        totalPages: result.totalPages,
+      },
+    };
+  }
+
+  public getAuditLogEventService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    eventId: string
+  ): AdminAuditEvent {
+    this.assertAuditAdministrator(actor);
+    const event = this.repo.listAuditLogs().find((log) => log.id === eventId);
+    if (!event) throw new AppError(404, 'AUDIT_EVENT_NOT_FOUND', 'Événement d’audit introuvable.');
+    return filterAuditEvents([event], { page: 1, limit: 1 }).events[0];
+  }
+
+  public getAuditLogSummaryService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ): AuditLogSummary {
+    this.assertAuditAdministrator(actor);
+    return summarizeAuditEvents(this.repo.listAuditLogs());
+  }
+
+  public exportAuditLogEventsService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    filters: AuditLogFilters,
+    format: ExportFormatType,
+    correlationId: string,
+    ipAddress: string
+  ): DataExportResult {
+    this.assertAuditAdministrator(actor);
+    const matching = filterAuditEvents(this.repo.listAuditLogs(), { ...filters, page: 1, limit: 100 }, false);
+    if (matching.total > 10_000) {
+      throw new AppError(413, 'AUDIT_EXPORT_LIMIT_EXCEEDED', 'L’export est limité à 10 000 événements; ajoutez des filtres.');
+    }
+    const exported = ImportExportEngine.exportDataset({
+      entity: 'AUDIT_LOGS',
+      format,
+      records: matching.events,
+      preventFormulaInjection: true,
+    });
+    this.repo.saveDataExport(exported);
+    this.logAudit(
+      actor,
+      'AUDIT_LOGS_EXPORTED',
+      'AUDIT_LOG',
+      `${format}:${matching.total}`,
+      'SUCCESS',
+      `Export d’audit demandé (${matching.total} événement(s), format ${format}).`,
+      correlationId,
+      ipAddress
+    );
+    return exported;
+  }
+
   public listSecurityAlertsService(actor: NonNullable<ServerRequestContext['user']>): SecurityAlertRecord[] {
     if (actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN', 'Accès réservé aux administrateurs.');
@@ -11556,23 +15638,10 @@ export class TradeLinkDomainServices {
 
     const attempts = this.repo.getLoginAttempts();
     const auditLogs = this.repo.listAuditLogs();
-    const activeKek: KMSKeyRecord = {
-      id: 'kms-kek-master-01',
-      keyAlias: 'kms/tradelink-master-kek-eu-west-3',
-      keyType: 'KEK_MASTER',
-      algorithm: 'AES-256-GCM',
-      kmsProvider: 'AWS_KMS_HSM',
-      keyArnMasked: 'arn:aws:kms:eu-west-3:************:key/8a7b-****-42e1',
-      version: 4,
-      status: 'ACTIVE',
-      lastRotatedAt: '2026-10-15 10:00:00',
-      nextRotationAt: '2026-11-25',
-    };
 
     const detected = detectSecurityAnomalies({
       loginAttempts: attempts,
       auditLogs,
-      activeKek,
     });
 
     for (const d of detected) {
@@ -11838,6 +15907,7 @@ export class TradeLinkDomainServices {
     isChainIntact: boolean;
     totalEntriesVerified: number;
     chainLength: number;
+    verificationMode: 'RECOMPUTED_VIEW';
   } {
     if (actor.role !== 'ADMIN') {
       throw new AppError(403, 'FORBIDDEN', 'Accès réservé aux administrateurs.');
@@ -11851,6 +15921,7 @@ export class TradeLinkDomainServices {
       isChainIntact: verification.isChainIntact,
       totalEntriesVerified: verification.totalEntriesVerified,
       chainLength: chain.length,
+      verificationMode: 'RECOMPUTED_VIEW',
     };
   }
 
@@ -12371,19 +16442,297 @@ export class TradeLinkDomainServices {
   // PROMPT 18 : RECHERCHE GLOBALE ET ANALYSE INTELLIGENTE (ANALYTICS)
   // ==========================================================================
 
+  // ============================================================================
+  // ADMIN DASHBOARD SERVICE — LOT 3
+  // Agrégation centrale des KPIs réels pour le dashboard admin.
+  // Chaque indicateur est calculé depuis les données réelles du repository.
+  // ============================================================================
+
+  public getAdminDashboardKpis(actor: NonNullable<ServerRequestContext['user']>): {
+    users: {
+      total: number;
+      newThisPeriod: number;
+      clientsActive: number;
+      suppliersActive: number;
+      carriersActive: number;
+      pendingVerification: number;
+      frozenAccounts: number;
+      suspendedAccounts: number;
+      admins: number;
+    };
+    companies: { total: number; verified: number; pending: number; suspended: number };
+    marketplace: {
+      productsPublished: number;
+      productsPending: number;
+      productsRejected: number;
+      productsArchived: number;
+      categories: number;
+      reportsOpen: number;
+    };
+    commerce: {
+      ordersInProgress: number;
+      ordersTotal: number;
+      quotesPending: number;
+      invoicesIssued: number;
+      transactionsConfirmed: number;
+      transactionsPending: number;
+      disputesOpen: number;
+    };
+    kyc: {
+      pendingReview: number;
+      approved: number;
+      rejected: number;
+      expiringSoon: number;
+    };
+    logistics: { shipmentsActive: number; shipmentsDelivered: number; incidentsOpen: number };
+    support: { ticketsOpen: number; ticketsResolved: number; avgResolutionHours: number | null };
+    alerts: { securityOpen: number; criticalOpen: number };
+    period: string;
+    generatedAt: string;
+    dataSource: string;
+  } {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_ADMIN_ONLY', 'Dashboard administrateur réservé au rôle ADMIN.');
+    }
+
+    const snap = this.repo.getSnapshot();
+    const now = Date.now();
+    const period30d = now - 30 * 24 * 3600 * 1000;
+
+    // ── Utilisateurs ──
+    const allAccounts = Array.from(this.accountsByEmail.values()).filter((a) => !a.deletedAt);
+    const newThisPeriod = allAccounts.filter((a) => new Date(a.createdAt).getTime() >= period30d).length;
+    const frozenAccounts = allAccounts.filter((a) => a.lockedPermanently === true).length;
+    const suspendedAccounts = allAccounts.filter((a) => a.isSuspended === true).length;
+    const pendingVerification = allAccounts.filter((a) => !a.emailVerified || a.kycStatus === 'PENDING_OTP').length;
+
+    // ── Marketplace ──
+    const allProducts = (snap.products || []).filter((p: any) => !p.deletedAt);
+    const productsPublished = allProducts.filter((p: any) => p.status === 'PUBLISHED' || p.isPublished === true).length;
+    const productsPending = allProducts.filter((p: any) => p.status === 'PENDING_REVIEW').length;
+    const productsRejected = allProducts.filter((p: any) => p.status === 'REJECTED').length;
+    const productsArchived = allProducts.filter((p: any) => p.status === 'ARCHIVED' || p.status === 'EXPIRED').length;
+    const totalCategories = (this.repo as any).listCategories?.()?.length ?? (snap as any).productCategories?.length ?? 0;
+    const reportsOpen = allProducts.filter((p: any) => (p.reportedCount ?? 0) > 0 || p.isFlagged === true).length;
+
+    // ── Commerce ──
+    const allOrders = (snap.orders || []).filter((o: any) => !o.deletedAt);
+    const ordersInProgress = allOrders.filter((o: any) =>
+      ['PENDING', 'CONFIRMED', 'PROCESSING', 'SHIPPED', 'IN_TRANSIT'].includes(o.status)
+    ).length;
+    const allQuotes = snap.quotes || [];
+    const quotesPending = allQuotes.filter((q: any) => q.status === 'PENDING' || q.status === 'SENT').length;
+    const allInvoices = snap.invoices || [];
+    const invoicesIssued = allInvoices.filter((i: any) => !i.cancelledAt).length;
+    const allPayments = snap.payments || [];
+    const transactionsConfirmed = allPayments.filter((p: any) => ['CONFIRMED', 'COMPLETED', 'SUCCEEDED'].includes(p.status)).length;
+    const transactionsPending = allPayments.filter((p: any) => ['PENDING', 'PROCESSING', 'INITIATED'].includes(p.status)).length;
+    const allDisputes = (snap as any).disputes || (snap as any).commercialDisputes || [];
+    const disputesOpen = allDisputes.filter((d: any) => d.status === 'OPEN' || d.status === 'PENDING').length;
+
+    // ── KYC ──
+    const allKyc = (snap.kycDossiers || []).filter((d: any) => !d.deletedAt);
+    const kycPendingReview = allKyc.filter((d: any) => d.status === 'SUBMITTED_IN_TIME_PENDING_REVIEW' || d.status === 'UNDER_REVIEW').length;
+    const kycApproved = allKyc.filter((d: any) => d.status === 'VALIDATED').length;
+    const kycRejected = allKyc.filter((d: any) => d.status === 'REJECTED').length;
+    const kycExpiringSoon = allKyc.filter(
+      (d: any) => d.status === 'VALIDATED' && d.deadlineAt && new Date(d.deadlineAt).getTime() < now + 7 * 24 * 3600 * 1000
+    ).length;
+
+    // ── Logistique ──
+    const allShipments = (snap.shipments || []).filter((s: any) => !s.deletedAt);
+    const shipmentsActive = allShipments.filter((s: any) =>
+      ['TO_ASSIGN', 'ASSIGNED', 'PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(s.status)
+    ).length;
+    const shipmentsDelivered = allShipments.filter((s: any) => s.status === 'DELIVERED').length;
+    const allIncidents = snap.incidents || [];
+    const incidentsOpen = allIncidents.filter((i: any) => i.status === 'OPEN' || i.status === 'INVESTIGATING').length;
+
+    // ── Support ──
+    const allTickets = this.repo.listSupportTickets() || [];
+    const ticketsOpen = allTickets.filter((t: any) => ['OPEN', 'ASSIGNED', 'IN_PROGRESS', 'WAITING_USER'].includes(t.status)).length;
+    const ticketsResolved = allTickets.filter((t: any) => t.status === 'RESOLVED' || t.status === 'CLOSED').length;
+    const resolvedWithTime = allTickets.filter(
+      (t: any) => (t.status === 'RESOLVED' || t.status === 'CLOSED') && t.createdAt && t.updatedAt
+    );
+    const avgResolutionHours = resolvedWithTime.length > 0
+      ? Math.round(
+          (resolvedWithTime.reduce(
+            (sum: number, t: any) => sum + (new Date(t.updatedAt).getTime() - new Date(t.createdAt).getTime()) / 3600000,
+            0
+          ) / resolvedWithTime.length) * 10
+        ) / 10
+      : null;
+
+    // ── Alertes (temps réel) ──
+    const securityAlerts = detectSecurityAnomalies({
+      loginAttempts: this.repo.getLoginAttempts(),
+      auditLogs: snap.auditLogs || [],
+    });
+    const securityOpen = securityAlerts.filter((a) => a.status === 'OPEN' || a.status === 'ACKNOWLEDGED').length;
+    const criticalOpen = securityAlerts.filter((a) => a.severity === 'CRITICAL' && a.status === 'OPEN').length;
+
+    // ── Entreprises ──
+    const companies = (this.companyEngine as any).listCompanies?.() ?? [];
+    const companiesVerified = companies.filter((c: any) => c.status === 'ACTIVE' || c.status === 'VERIFIED').length;
+    const companiesPending = companies.filter((c: any) => c.status === 'PENDING_KYC' || c.status === 'PENDING').length;
+    const companiesSuspended = companies.filter((c: any) => c.status === 'SUSPENDED').length;
+
+    return {
+      users: {
+        total: allAccounts.length,
+        newThisPeriod,
+        clientsActive: allAccounts.filter((a) => a.role === 'CLIENT' && !a.isSuspended).length,
+        suppliersActive: allAccounts.filter((a) => a.role === 'FOURNISSEUR' && !a.isSuspended).length,
+        carriersActive: allAccounts.filter((a) => a.role === 'TRANSPORTEUR' && !a.isSuspended).length,
+        pendingVerification,
+        frozenAccounts,
+        suspendedAccounts,
+        admins: allAccounts.filter((a) => a.role === 'ADMIN').length,
+      },
+      companies: { total: companies.length, verified: companiesVerified, pending: companiesPending, suspended: companiesSuspended },
+      marketplace: {
+        productsPublished,
+        productsPending,
+        productsRejected,
+        productsArchived,
+        categories: totalCategories,
+        reportsOpen,
+      },
+      commerce: {
+        ordersInProgress,
+        ordersTotal: allOrders.length,
+        quotesPending,
+        invoicesIssued,
+        transactionsConfirmed,
+        transactionsPending,
+        disputesOpen,
+      },
+      kyc: { pendingReview: kycPendingReview, approved: kycApproved, rejected: kycRejected, expiringSoon: kycExpiringSoon },
+      logistics: { shipmentsActive, shipmentsDelivered, incidentsOpen },
+      support: { ticketsOpen, ticketsResolved, avgResolutionHours },
+      alerts: { securityOpen, criticalOpen },
+      period: '30D',
+      generatedAt: new Date().toISOString(),
+      dataSource: this.repo.isProductionDatabaseConnected ? 'POSTGRESQL_PRISMA' : 'ISOLATED_SANDBOX_STORE',
+    };
+  }
+
+  // 30D-bis. Série temporelle des inscriptions (pour graphique dashboard)
+  public getRegistrationTimeSeries(actor: NonNullable<ServerRequestContext['user']>): Array<{ date: string; count: number }> {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_ADMIN_ONLY', 'Réservé aux administrateurs.');
+    }
+    const allAccounts = Array.from(this.accountsByEmail.values()).filter((a) => !a.deletedAt);
+    const byDay = new Map<string, number>();
+    for (const acc of allAccounts) {
+      const day = acc.createdAt.slice(0, 10);
+      byDay.set(day, (byDay.get(day) ?? 0) + 1);
+    }
+    return Array.from(byDay, ([date, count]) => ({ date, count })).sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  /**
+   * Service admin : récupérer la liste des utilisateurs avec filtres
+   * Source : accountsByEmail (in-memory, cohérent avec le repo)
+   */
+  public getAdminUsersList(params: {
+    role?: string;
+    search?: string;
+    isSuspended?: boolean;
+    isFrozen?: boolean;
+    page?: number;
+    limit?: number;
+  }): {
+    users: Array<{
+      userId: string;
+      email: string;
+      fullName: string;
+      companyName: string;
+      role: string;
+      requestedRole: string;
+      kycStatus: string;
+      emailVerified: boolean;
+      isSuspended: boolean;
+      isFrozen: boolean;
+      createdAt: string;
+    }>;
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  } {
+    const page = Math.max(1, params.page ?? 1);
+    const limit = Math.min(100, Math.max(1, params.limit ?? 20));
+    const search = params.search?.toLowerCase().trim();
+
+    let accounts = Array.from(this.accountsByEmail.values()).filter((a) => !a.deletedAt);
+
+    if (params.role) {
+      accounts = accounts.filter((a) => a.role === params.role || a.requestedRole === params.role);
+    }
+    if (params.isSuspended !== undefined) {
+      accounts = accounts.filter((a) => Boolean(a.isSuspended) === params.isSuspended);
+    }
+    if (params.isFrozen !== undefined) {
+      accounts = accounts.filter((a) => Boolean(a.lockedPermanently) === params.isFrozen);
+    }
+    if (search) {
+      accounts = accounts.filter((a) =>
+        a.email.toLowerCase().includes(search) ||
+        a.fullName.toLowerCase().includes(search) ||
+        a.companyName.toLowerCase().includes(search)
+      );
+    }
+
+    // Sort: newest first
+    accounts.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const total = accounts.length;
+    const totalPages = Math.ceil(total / limit);
+    const paginated = accounts.slice((page - 1) * limit, page * limit);
+
+    return {
+      users: paginated.map((a) => ({
+        userId: a.userId,
+        email: a.email,
+        fullName: a.fullName,
+        companyName: a.companyName,
+        role: a.role,
+        requestedRole: a.requestedRole,
+        kycStatus: a.kycStatus,
+        emailVerified: Boolean(a.emailVerified),
+        isSuspended: Boolean(a.isSuspended),
+        isFrozen: Boolean(a.lockedPermanently),
+        createdAt: a.createdAt,
+      })),
+      total,
+      page,
+      limit,
+      totalPages,
+    };
+  }
+
   private buildDatasetSnapshotForAnalytics(
     actor?: NonNullable<ServerRequestContext['user']>
   ): DatasetRepositorySnapshot {
     const snap = this.repo.getSnapshot();
     const tickets = this.repo.listSupportTickets();
-    const directory = [
-      { id: 'usr-admin-01', name: 'Super Admin TradeLink', email: 'admin@tradelink.com', role: 'ADMIN' as UserRoleCode, companyName: 'TradeLink International', country: 'FR' },
-      { id: 'usr-client-01', name: 'Sarah Benali', email: 'sarah.benali@casablanca-import.ma', role: 'CLIENT' as UserRoleCode, companyName: 'Casablanca Import SAS', country: 'MA' },
-      { id: 'usr-supp-01', name: 'Atlas Agri Export', email: 'contact@atlas-agri.ma', role: 'FOURNISSEUR' as UserRoleCode, companyName: 'Atlas Agri SARL', country: 'MA' },
-      { id: 'usr-carrier-01', name: 'TransMaghreb Logistics', email: 'dispatch@transmaghreb.com', role: 'TRANSPORTEUR' as UserRoleCode, companyName: 'TransMaghreb Express', country: 'MA' },
-      { id: 'usr-agent-01', name: 'Support Agent Jean', email: 'support.jean@tradelink.com', role: 'ADMIN' as UserRoleCode, companyName: 'TradeLink Helpdesk', country: 'FR' },
-      { id: 'usr-compta-01', name: 'Cabinet Fiduciaire Atlas', email: 'compta@atlas-fiduciaire.com', role: 'COMPTABLE' as UserRoleCode, companyName: 'Atlas Fiduciaire', country: 'FR' },
-    ];
+    const directory = Array.from(this.accountsByEmail.values())
+      .filter((account) => !account.deletedAt && (actor?.role === 'ADMIN' || account.userId === actor?.id))
+      .map((account) => ({
+        id: account.userId,
+        name: account.fullName,
+        email: account.email,
+        role: account.role,
+        companyName:
+          this.companyEngine.findCompanyByUserId(
+            account.userId,
+            account.email,
+            this.resolveAccountOrganizationId(account)
+          )?.legalName ?? account.companyName,
+        country: account.country,
+      }));
 
     const allActiveProducts = (snap.products || []).filter((p: any) => !p.deletedAt);
     const allActiveOrders = (snap.orders || []).filter((o: any) => !o.deletedAt);
@@ -12485,23 +16834,103 @@ export class TradeLinkDomainServices {
       scopedShipments = [];
     }
 
+    scopedOrders = scopedOrders.filter((order: any) => {
+      const clientSide = actor.role === 'CLIENT';
+      return this.hasCompanyResourceScopeService({
+        actor,
+        resource: 'orders',
+        action: 'VIEW',
+        resourceId: order.id,
+        organizationId: clientSide
+          ? order.organizationId ?? (order.clientId === actor.id ? actorOrgId : undefined)
+          : order.supplierOrganizationId ?? (order.supplierId === actor.id ? actorOrgId : undefined),
+        ownerUserIds: [clientSide ? order.clientId : order.supplierId],
+        assignedUserIds: order.assignedUserIds,
+      });
+    });
+    scopedQuotes = scopedQuotes.filter((quote: any) => {
+      const clientSide = actor.role === 'CLIENT';
+      return this.hasCompanyResourceScopeService({
+        actor,
+        resource: 'quotes',
+        action: 'VIEW',
+        resourceId: quote.id,
+        organizationId: clientSide
+          ? quote.organizationId ?? (quote.clientId === actor.id ? actorOrgId : undefined)
+          : quote.supplierOrganizationId ?? (quote.supplierId === actor.id ? actorOrgId : undefined),
+        ownerUserIds: [clientSide ? quote.clientId : quote.supplierId],
+        assignedUserIds: quote.assignedUserIds,
+      });
+    });
+    scopedInvoices = scopedInvoices.filter((invoice: any) => {
+      const clientSide = actor.role === 'CLIENT';
+      const linkedOrder = allActiveOrders.find((order: any) => order.id === invoice.orderId);
+      return this.hasCompanyResourceScopeService({
+        actor,
+        resource: 'invoices',
+        action: 'VIEW',
+        resourceId: invoice.id,
+        organizationId: clientSide
+          ? invoice.organizationId ?? linkedOrder?.organizationId ?? (invoice.clientId === actor.id ? actorOrgId : undefined)
+          : invoice.supplierOrganizationId ?? linkedOrder?.supplierOrganizationId ?? linkedOrder?.organizationId ?? (invoice.supplierId === actor.id ? actorOrgId : undefined),
+        ownerUserIds: [clientSide ? invoice.clientId : invoice.supplierId],
+        assignedUserIds: invoice.assignedUserIds,
+      });
+    });
+    scopedShipments = scopedShipments.filter((shipment: any) => {
+      const clientSide = actor.role === 'CLIENT';
+      const supplierSide = actor.role === 'FOURNISSEUR';
+      return this.hasCompanyResourceScopeService({
+        actor,
+        resource: 'logistics',
+        action: 'VIEW',
+        resourceId: shipment.id,
+        organizationId: clientSide
+          ? shipment.organizationId ?? (shipment.clientId === actor.id ? actorOrgId : undefined)
+          : supplierSide
+          ? shipment.supplierOrganizationId ?? (shipment.supplierId === actor.id ? actorOrgId : undefined)
+          : shipment.carrierOrganizationId ?? (shipment.carrierId === actor.id ? actorOrgId : undefined),
+        ownerUserIds: [clientSide ? shipment.clientId : supplierSide ? shipment.supplierId : shipment.carrierId],
+        assignedUserIds: [...(shipment.assignedUserIds ?? []), shipment.carrierId],
+      });
+    });
+
     const accessibleOrderIds = new Set(scopedOrders.map((o) => o.id));
     const accessibleInvoiceIds = new Set(scopedInvoices.map((i) => i.id));
     const accessibleShipmentIds = new Set(scopedShipments.map((s) => s.id));
 
     const scopedDocuments = allDocuments.filter((doc: any) => {
-      if (doc.uploadedById === actor.id) return true;
+      const requiredPermission: CompanyInternalPermission =
+        doc.documentType === 'COMMERCIAL_INVOICE' || doc.documentType === 'CREDIT_NOTE'
+          ? 'company:invoices:view'
+          : 'company:documents:view';
+      if (!this.hasCompanyPermissionService(actor, requiredPermission)) return false;
+      let isVisible = doc.uploadedById === actor.id;
       if (actor.role === 'CLIENT') {
-        if (doc.clientId === actor.id || (Boolean(actorOrgId) && doc.organizationId === actorOrgId)) return true;
+        if (doc.clientId === actor.id || (Boolean(actorOrgId) && doc.organizationId === actorOrgId)) isVisible = true;
       } else if (actor.role === 'FOURNISSEUR') {
-        if (doc.supplierId === actor.id || (Boolean(actorOrgId) && doc.supplierOrganizationId === actorOrgId)) return true;
+        if (doc.supplierId === actor.id || (Boolean(actorOrgId) && doc.supplierOrganizationId === actorOrgId)) isVisible = true;
       } else if (actor.role === 'TRANSPORTEUR') {
-        if (doc.carrierId === actor.id || (Boolean(actorOrgId) && doc.carrierOrganizationId === actorOrgId)) return true;
+        if (doc.carrierId === actor.id || (Boolean(actorOrgId) && doc.carrierOrganizationId === actorOrgId)) isVisible = true;
       }
-      if (doc.orderId && accessibleOrderIds.has(doc.orderId)) return true;
-      if (doc.invoiceId && accessibleInvoiceIds.has(doc.invoiceId)) return true;
-      if (doc.shipmentId && accessibleShipmentIds.has(doc.shipmentId)) return true;
-      return false;
+      if (doc.orderId && accessibleOrderIds.has(doc.orderId)) isVisible = true;
+      if (doc.invoiceId && accessibleInvoiceIds.has(doc.invoiceId)) isVisible = true;
+      if (doc.shipmentId && accessibleShipmentIds.has(doc.shipmentId)) isVisible = true;
+      if (!isVisible) return false;
+      const invoiceDocument = doc.documentType === 'COMMERCIAL_INVOICE' || doc.documentType === 'CREDIT_NOTE';
+      return this.hasCompanyResourceScopeService({
+        actor,
+        resource: invoiceDocument ? 'invoices' : 'documents',
+        action: 'VIEW',
+        resourceId: doc.id,
+        organizationId: actor.role === 'CLIENT'
+          ? doc.organizationId ?? (doc.clientId === actor.id ? actorOrgId : undefined)
+          : actor.role === 'FOURNISSEUR'
+          ? doc.supplierOrganizationId ?? (doc.supplierId === actor.id ? actorOrgId : undefined)
+          : doc.carrierOrganizationId ?? (doc.carrierId === actor.id ? actorOrgId : undefined),
+        ownerUserIds: [doc.uploadedById ?? doc.createdByUserId ?? (actor.role === 'CLIENT' ? doc.clientId : actor.role === 'FOURNISSEUR' ? doc.supplierId : doc.carrierId)].filter(Boolean),
+        assignedUserIds: doc.assignedUserIds,
+      });
     });
 
     const scopedTickets = (tickets || []).filter(
@@ -12557,10 +16986,11 @@ export class TradeLinkDomainServices {
   ): GlobalSearchResponse {
     const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
     const actorOrgId = this.resolveActorOrganizationId(actor);
+    const domains = this.resolveGlobalSearchDomains(actor, params.domains);
     return GlobalSearchEngine.executeGlobalSearch({
       query: {
         query: params.query || '',
-        domains: params.domains,
+        domains,
         limit: params.limit,
         page: params.page,
         sortBy: params.sortBy,
@@ -12582,15 +17012,48 @@ export class TradeLinkDomainServices {
     query: string,
     domain?: GlobalSearchDomain
   ): { suggestions: AutocompleteSuggestion[] } {
-    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
-    const actorOrgId = this.resolveActorOrganizationId(actor);
-    const suggestions = GlobalSearchEngine.getAutocompleteSuggestions(
-      { id: actor.id, role: actor.role as UserRoleCode, organizationId: actorOrgId },
-      query || '',
-      snapshot,
-      domain
-    );
-    return { suggestions };
+    const result = this.executeGlobalSearchService(actor, {
+      query: query || '',
+      domains: domain ? [domain] : undefined,
+      limit: 10,
+    });
+    return { suggestions: result.suggestions };
+  }
+
+  private resolveGlobalSearchDomains(
+    actor: NonNullable<ServerRequestContext['user']>,
+    requestedDomains?: GlobalSearchDomain[]
+  ): GlobalSearchDomain[] {
+    const roleDefaults: Record<UserRoleCode, GlobalSearchDomain[]> = {
+      ADMIN: ['PRODUCTS', 'ORDERS', 'QUOTES', 'INVOICES', 'SUPPLIERS', 'CLIENTS', 'DOCUMENTS', 'SHIPMENTS', 'TICKETS', 'MESSAGES'],
+      SUPPORT: ['PRODUCTS', 'TICKETS', 'MESSAGES'],
+      COMPTABLE: ['ORDERS', 'INVOICES', 'DOCUMENTS', 'TICKETS', 'MESSAGES'],
+      CLIENT: ['PRODUCTS', 'ORDERS', 'QUOTES', 'INVOICES', 'SUPPLIERS', 'DOCUMENTS', 'SHIPMENTS', 'TICKETS', 'MESSAGES'],
+      FOURNISSEUR: ['PRODUCTS', 'ORDERS', 'QUOTES', 'INVOICES', 'CLIENTS', 'DOCUMENTS', 'SHIPMENTS', 'TICKETS', 'MESSAGES'],
+      TRANSPORTEUR: ['SHIPMENTS'],
+      VISITEUR: ['PRODUCTS'],
+    };
+    const requiredPermission: Partial<Record<GlobalSearchDomain, CompanyInternalPermission>> = {
+      ORDERS: 'company:orders:view',
+      QUOTES: 'company:quotes:view',
+      INVOICES: 'company:invoices:view',
+      DOCUMENTS: 'company:documents:view',
+      SHIPMENTS: 'company:logistics:view',
+    };
+    const candidates = requestedDomains?.length ? requestedDomains : roleDefaults[actor.role];
+    if (actor.role !== 'CLIENT' && actor.role !== 'FOURNISSEUR') return candidates;
+    const allowed = candidates.filter((domain) => {
+      const permission = requiredPermission[domain];
+      return !permission || this.hasCompanyPermissionService(actor, permission);
+    });
+    if (requestedDomains?.length && allowed.length === 0) {
+      throw new AppError(
+        403,
+        'COMPANY_INTERNAL_PERMISSION_DENIED',
+        'Aucun domaine de recherche demandé n’est autorisé pour l’organisation active.'
+      );
+    }
+    return allowed;
   }
 
   public getRoleAnalyticsDashboardService(
@@ -12612,6 +17075,10 @@ export class TradeLinkDomainServices {
       );
     }
     const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    if (!this.hasCompanyPermissionService(actor, 'company:orders:view')) snapshot.orders = [];
+    if (!this.hasCompanyPermissionService(actor, 'company:quotes:view')) snapshot.quotes = [];
+    if (!this.hasCompanyPermissionService(actor, 'company:invoices:view')) snapshot.invoices = [];
+    if (!this.hasCompanyPermissionService(actor, 'company:logistics:view')) snapshot.shipments = [];
     const period = params?.period || '30D';
     const targetRole = actor.role === 'ADMIN' && params?.roleOverride ? params.roleOverride : (actor.role as UserRoleCode);
 
@@ -12678,7 +17145,637 @@ export class TradeLinkDomainServices {
       checksumSha256: exported.sha256,
     };
   }
+
+  // ============================================================================
+  // ROOM LIVE V2 — GOOGLE MEET REST API V2 (SERVICES MÉTIER)
+  // ============================================================================
+
+  /**
+   * Statut de connexion Google d'un utilisateur.
+   */
+  public getGoogleConnectionStatusService(userId: string) {
+    const { googleOAuthService: oauthSvc } = require('../../services/integrations/googleOAuth.service');
+    return oauthSvc.getConnectionState(userId);
+  }
+
+  /**
+   * Génère l'URL de connexion Google OAuth 2.0 pour un utilisateur.
+   */
+  public getGoogleOAuthConnectUrlService(
+    userId: string,
+    redirectUri: string,
+    additionalScopes?: string[]
+  ) {
+    const { googleOAuthService: oauthSvc } = require('../../services/integrations/googleOAuth.service');
+    return oauthSvc.generateAuthorizationUrl({
+      userId,
+      redirectUri,
+      additionalScopes: additionalScopes as any,
+    });
+  }
+
+  /**
+   * Traite le callback OAuth Google (échange du code d'autorisation).
+   */
+  public async handleGoogleOAuthCallbackService(params: {
+    code: string;
+    state: string;
+    redirectUri: string;
+  }) {
+    const { googleOAuthService: oauthSvc } = require('../../services/integrations/googleOAuth.service');
+    return oauthSvc.handleOAuthCallback(params);
+  }
+
+  /**
+   * Déconnecte le compte Google d'un utilisateur.
+   */
+  public async disconnectGoogleService(userId: string) {
+    const { googleOAuthService: oauthSvc } = require('../../services/integrations/googleOAuth.service');
+    return oauthSvc.revokeGoogleConnection(userId);
+  }
+
+  /**
+   * Génère une URL de consentement additionnel pour un scope spécifique.
+   */
+  public requestAdditionalGoogleConsentService(
+    userId: string,
+    capability: string,
+    redirectUri: string
+  ) {
+    const { googleOAuthService: oauthSvc } = require('../../services/integrations/googleOAuth.service');
+    return oauthSvc.generateAdditionalConsentUrl({
+      userId,
+      redirectUri,
+      capability: capability as any,
+    });
+  }
+
+  /**
+   * Dashboard Room Live V2 : réunions en cours, à venir, invitations reçues.
+   */
+  public getRoomLiveDashboardService(actor: NonNullable<ServerRequestContext['user']>) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    const { googleOAuthService: oauthSvc } = require('../../services/integrations/googleOAuth.service');
+
+    const accessible = svc.getUserAccessibleRooms({
+      userId: actor.id,
+      organizationId: actor.organizationId,
+      role: actor.role,
+    });
+
+    const now = new Date().toISOString();
+    const live = accessible.filter((r: any) => r.status === 'LIVE');
+    const upcoming = accessible.filter(
+      (r: any) => r.status === 'SCHEDULED' && r.scheduledAt && r.scheduledAt > now
+    );
+    const today = accessible.filter((r: any) => {
+      if (!r.scheduledAt) return false;
+      const d = new Date(r.scheduledAt);
+      const todayDate = new Date();
+      return (
+        d.getFullYear() === todayDate.getFullYear() &&
+        d.getMonth() === todayDate.getMonth() &&
+        d.getDate() === todayDate.getDate()
+      );
+    });
+
+    const invitations = svc.listInvitationsForUser(actor.id);
+    const pendingInvitations = invitations.filter((i: any) => i.status === 'PENDING');
+    const googleStatus = oauthSvc.getConnectionState(actor.id);
+
+    return {
+      live,
+      upcoming: upcoming.slice(0, 5),
+      today,
+      pendingInvitations,
+      googleConnectionStatus: googleStatus.status,
+      googleEmail: googleStatus.googleEmail,
+    };
+  }
+
+  /**
+   * Liste des réunions accessibles par l'utilisateur connecté.
+   */
+  public listLiveRoomsService(actor: NonNullable<ServerRequestContext['user']>) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return svc.getUserAccessibleRooms({
+      userId: actor.id,
+      organizationId: actor.organizationId,
+      role: actor.role,
+    });
+  }
+
+  /**
+   * Crée une nouvelle réunion Room Live V2 avec espace Google Meet.
+   */
+  public async createLiveRoomService(params: {
+    actor: NonNullable<ServerRequestContext['user']>;
+    body: Record<string, unknown>;
+    correlationId: string;
+    ipAddress: string;
+  }) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+
+    // CLIENT interdit en création (sauf délégation explicite)
+    if (params.actor.role === 'CLIENT' || params.actor.role === 'VISITEUR') {
+      throw new AppError(
+        403,
+        'CLIENT_ROOM_CREATION_FORBIDDEN',
+        'Interdit : Le profil Client ne peut pas créer une réunion Room Live.'
+      );
+    }
+
+    const result = await svc.createLiveRoom({
+      title: String(params.body.title || 'Réunion B2B'),
+      description: params.body.description ? String(params.body.description) : undefined,
+      type: params.body.type as any,
+      organizerId: params.actor.id,
+      organizerName: params.actor.email,
+      organizerEmail: params.actor.email,
+      organizationId: params.actor.organizationId,
+      scheduledAt: params.body.scheduledAt ? String(params.body.scheduledAt) : undefined,
+      scheduledEndAt: params.body.scheduledEndAt ? String(params.body.scheduledEndAt) : undefined,
+      timezone: params.body.timezone ? String(params.body.timezone) : undefined,
+      relatedEntityType: params.body.relatedEntityType ? String(params.body.relatedEntityType) : undefined,
+      relatedEntityId: params.body.relatedEntityId ? String(params.body.relatedEntityId) : undefined,
+      googleAccessType: params.body.googleAccessType as any,
+      isImmediate: Boolean(params.body.isImmediate),
+    });
+
+    return result;
+  }
+
+  /**
+   * Finalise la configuration Google Meet pour une réunion en attente.
+   */
+  public async setupGoogleMeetForRoomService(roomId: string, organizerId: string) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return svc.setupGoogleMeetForRoom({ roomId, organizerId });
+  }
+
+  /**
+   * Démarre une réunion Room Live V2.
+   */
+  public async startLiveRoomService(roomId: string, actorId: string) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return svc.startRoom({ roomId, actorId });
+  }
+
+  /**
+   * Termine une réunion Room Live V2 (et clôture Google Meet).
+   */
+  public async endLiveRoomService(roomId: string, actorId: string) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return svc.endRoom({ roomId, actorId, endGoogleConference: true });
+  }
+
+  /**
+   * Annule une réunion Room Live V2.
+   */
+  public cancelLiveRoomService(roomId: string, actorId: string, reason?: string) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return svc.cancelRoom({ roomId, actorId, reason });
+  }
+
+  /**
+   * Autorise un utilisateur à rejoindre une réunion et retourne le lien Google Meet.
+   */
+  public joinLiveRoomService(
+    roomId: string,
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    const result = svc.authorizeJoinGoogleMeet({
+      roomId,
+      userId: actor.id,
+      role: actor.role,
+    });
+
+    if (!result.authorized) {
+      throw new AppError(403, 'FORBIDDEN_JOIN_ROOM', result.reason || 'Accès refusé.');
+    }
+
+    return {
+      authorized: true,
+      meetingUri: result.meetingUri,
+      message: 'Accès autorisé. Cliquez sur le lien pour rejoindre Google Meet.',
+    };
+  }
+
+  /**
+   * Détails d'une réunion Room Live V2.
+   */
+  public getLiveRoomDetailsService(
+    roomId: string,
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    const room = svc.getRoomWithDetails(roomId);
+
+    if (!room) {
+      throw new AppError(404, 'ROOM_NOT_FOUND', `Réunion introuvable : ${roomId}`);
+    }
+
+    // Vérifier l'accès
+    const accessible = svc.getUserAccessibleRooms({
+      userId: actor.id,
+      organizationId: actor.organizationId,
+      role: actor.role,
+    });
+
+    const hasAccess = actor.role === 'ADMIN' ||
+      accessible.some((r: any) => r.id === roomId);
+
+    if (!hasAccess) {
+      throw new AppError(403, 'FORBIDDEN_ROOM_ACCESS', 'Accès refusé à cette réunion.');
+    }
+
+    return room;
+  }
+
+  /**
+   * Liste des participants d'une réunion Room Live V2.
+   */
+  public listLiveRoomParticipantsService(
+    roomId: string,
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return svc.listParticipants(roomId);
+  }
+
+  /**
+   * Synchronise un participant TradeLink avec un membre Google Meet.
+   */
+  public async syncParticipantWithGoogleMeetService(params: {
+    roomId: string;
+    targetUserId: string;
+    organizerId: string;
+    assignAsCoHost?: boolean;
+  }) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    const participants = svc.listParticipants(params.roomId);
+    const target = participants.find((p: any) => p.userId === params.targetUserId);
+
+    if (!target) {
+      throw new AppError(404, 'PARTICIPANT_NOT_FOUND', 'Participant introuvable.');
+    }
+
+    return svc.syncParticipantWithGoogleMember({
+      roomId: params.roomId,
+      userId: params.targetUserId,
+      userEmail: target.userEmail,
+      organizerId: params.organizerId,
+      assignAsCoHost: params.assignAsCoHost,
+    });
+  }
+
+  /**
+   * Liste des invitations reçues par l'utilisateur connecté.
+   */
+  public listUserLiveRoomInvitationsService(userId: string) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return svc.listInvitationsForUser(userId);
+  }
+
+  /**
+   * Envoie une invitation à rejoindre une réunion Room Live V2.
+   */
+  public sendLiveRoomInvitationService(params: {
+    roomId: string;
+    invitedById: string;
+    invitedByName: string;
+    body: Record<string, unknown>;
+  }) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+
+    if (!params.body.invitedUserId || !params.body.invitedUserEmail) {
+      throw new AppError(400, 'VALIDATION_INVITATION', 'invitedUserId et invitedUserEmail sont requis.');
+    }
+
+    return svc.sendInvitation({
+      roomId: params.roomId,
+      invitedUserId: String(params.body.invitedUserId),
+      invitedUserName: String(params.body.invitedUserName || params.body.invitedUserEmail),
+      invitedUserEmail: String(params.body.invitedUserEmail),
+      invitedById: params.invitedById,
+      invitedByName: params.invitedByName,
+      message: params.body.message ? String(params.body.message) : undefined,
+      expiresInHours: params.body.expiresInHours ? Number(params.body.expiresInHours) : undefined,
+    });
+  }
+
+  /**
+   * Réponse à une invitation (accepter ou refuser).
+   */
+  public respondToLiveRoomInvitationService(
+    invitationId: string,
+    userId: string,
+    response: 'ACCEPTED' | 'DECLINED'
+  ) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+
+    // Trouver la réunion contenant cette invitation
+    // Note : en production, cette recherche serait faite via Prisma
+    const allRooms = svc.getUserAccessibleRooms({ userId, role: 'ADMIN' });
+    for (const room of allRooms) {
+      const invitations = svc.listInvitationsForUser(userId);
+      const inv = invitations.find((i: any) => i.id === invitationId);
+      if (inv) {
+        return svc.respondToInvitation({
+          roomId: inv.roomId,
+          invitedUserId: userId,
+          response,
+        });
+      }
+    }
+
+    throw new AppError(404, 'INVITATION_NOT_FOUND', 'Invitation introuvable.');
+  }
+
+  /**
+   * Historique des réunions terminées pour l'utilisateur.
+   */
+  public getLiveRoomHistoryService(actor: NonNullable<ServerRequestContext['user']>) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    const accessible = svc.getUserAccessibleRooms({
+      userId: actor.id,
+      organizationId: actor.organizationId,
+      role: actor.role,
+    });
+
+    return accessible.filter(
+      (r: any) => r.status === 'COMPLETED' || r.status === 'CANCELLED'
+    );
+  }
+
+  /**
+   * Synchronise les artefacts Google Meet après une réunion.
+   */
+  public async syncLiveRoomArtifactsService(roomId: string, organizerId: string) {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return svc.syncPostMeetingArtifacts({ roomId, organizerId });
+  }
+
+  /**
+   * Vue générale admin Room Live V2.
+   */
+  public getAdminRoomLiveOverviewService() {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    const { googleOAuthService: oauthSvc } = require('../../services/integrations/googleOAuth.service');
+    return {
+      rooms: svc.getAdminStats(),
+      googleConnections: oauthSvc.getConnectionStats(),
+    };
+  }
+
+  /**
+   * Liste toutes les réunions (admin).
+   */
+  public getAdminRoomLiveMeetingsService() {
+    const { roomLiveService: svc } = require('../../services/integrations/roomLive.service');
+    return Array.from((svc as any).getUserAccessibleRooms({ userId: 'admin', role: 'ADMIN' }));
+  }
+
+  /**
+   * Statistiques des connexions Google (admin).
+   */
+  public getAdminGoogleConnectionsService() {
+    const { googleOAuthService: oauthSvc } = require('../../services/integrations/googleOAuth.service');
+    return oauthSvc.getConnectionStats();
+  }
+
+  // ============================================================================
+  // NOTIFICATIONS PERSISTÉES (Prisma — modèle 70)
+  // Fire-and-forget: ne bloque jamais la réponse principale.
+  // ============================================================================
+
+  /**
+   * Persiste une notification dans PostgreSQL de façon asynchrone.
+   * Appelée après chaque dispatch de notificationEngine.ts.
+   * Si Prisma n'est pas disponible, échoue silencieusement.
+   */
+  public persistNotificationAsync(params: {
+    userId: string;
+    organizationId?: string;
+    category: string;
+    priority?: string;
+    title: string;
+    message: string;
+    actionUrl?: string;
+    channels?: string[];
+    dedupeKey?: string;
+    metadata?: Record<string, unknown>;
+    expiresAt?: Date;
+  }): void {
+    setImmediate(async () => {
+      try {
+        const prisma = TradeLinkPostgresManager.getPrismaClient();
+        if (!prisma) return;
+
+        // Supprimer les doublons actifs (même dedupeKey < 5 min)
+        if (params.dedupeKey) {
+          const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
+          const existing = await (prisma as any).notification.findFirst({
+            where: {
+              dedupeKey: params.dedupeKey,
+              createdAt: { gte: fiveMinAgo },
+            },
+          });
+          if (existing) return; // dédupliqué — ne pas persister
+        }
+
+        await (prisma as any).notification.create({
+          data: {
+            userId: params.userId,
+            organizationId: params.organizationId,
+            category: params.category,
+            priority: params.priority ?? 'NORMAL',
+            title: params.title,
+            message: params.message,
+            actionUrl: params.actionUrl,
+            channels: params.channels ?? ['IN_APP'],
+            dedupeKey: params.dedupeKey,
+            metadata: params.metadata,
+            expiresAt: params.expiresAt,
+          },
+        });
+      } catch {
+        // Non-critical — the notification was already dispatched in-memory
+      }
+    });
+  }
+
+  /**
+   * Récupère les notifications persistées pour un utilisateur.
+   * Retourne un tableau vide si Prisma n'est pas disponible (graceful degradation).
+   */
+  public async getPersistedNotificationsService(
+    userId: string,
+    params?: { unreadOnly?: boolean; limit?: number; category?: string }
+  ): Promise<Array<{
+    id: string;
+    category: string;
+    priority: string;
+    title: string;
+    message: string;
+    actionUrl?: string;
+    isRead: boolean;
+    createdAt: string;
+    channels: string[];
+    metadata?: unknown;
+  }>> {
+    try {
+      const prisma = TradeLinkPostgresManager.getPrismaClient();
+      if (!prisma) return [];
+
+      const where: Record<string, unknown> = { userId };
+      if (params?.unreadOnly) where['isRead'] = false;
+      if (params?.category) where['category'] = params.category;
+
+      const records = await (prisma as any).notification.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: params?.limit ?? 50,
+        select: {
+          id: true,
+          category: true,
+          priority: true,
+          title: true,
+          message: true,
+          actionUrl: true,
+          isRead: true,
+          createdAt: true,
+          channels: true,
+          metadata: true,
+        },
+      });
+
+      return (records as any[]).map((r) => ({
+        ...r,
+        createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Marque une ou toutes les notifications comme lues.
+   */
+  public async markNotificationsReadService(
+    userId: string,
+    notificationIds?: string[]
+  ): Promise<{ updated: number }> {
+    try {
+      const prisma = TradeLinkPostgresManager.getPrismaClient();
+      if (!prisma) return { updated: 0 };
+
+      const where: Record<string, unknown> = { userId, isRead: false };
+      if (notificationIds && notificationIds.length > 0) {
+        where['id'] = { in: notificationIds };
+      }
+
+      const result = await (prisma as any).notification.updateMany({
+        where,
+        data: { isRead: true, readAt: new Date() },
+      });
+
+      return { updated: result.count as number };
+    } catch {
+      return { updated: 0 };
+    }
+  }
+
+  // ============================================================================
+  // RBAC CRUD — Gestion des rôles et permissions via ROLE_GRANULAR_PERMISSIONS
+  // ============================================================================
+
+  public getRbacMatrixService(): {
+    roles: Array<{
+      code: string;
+      permissions: string[];
+      description: string;
+      isSystem: boolean;
+    }>;
+  } {
+    const { ROLE_GRANULAR_PERMISSIONS } = require('../../services/securityCrypto');
+    const descriptions: Record<string, string> = {
+      ADMIN: 'Super administrateur — accès global',
+      CLIENT: 'Acheteur B2B — commandes, devis, catalogue',
+      FOURNISSEUR: 'Vendeur — catalogue, stocks, commandes',
+      TRANSPORTEUR: 'Logistique — missions assignées',
+      COMPTABLE: 'Finance — lecture seule données source',
+      SUPPORT: 'Helpdesk — tickets assignés',
+      VISITEUR: 'Pré-inscrit — vérification OTP uniquement',
+    };
+    return {
+      roles: Object.entries(ROLE_GRANULAR_PERMISSIONS as Record<string, string[]>).map(([code, permissions]) => ({
+        code,
+        permissions: [...permissions],
+        description: descriptions[code] || code,
+        isSystem: code === 'ADMIN',
+      })),
+    };
+  }
+
+  public addPermissionToRoleService(roleCode: string, permission: string, actor: NonNullable<ServerRequestContext['user']>): { code: string; permissions: string[] } {
+    if (actor.role !== 'ADMIN') throw new AppError(403, 'RBAC_ADMIN_ONLY', 'Seul un administrateur peut modifier les permissions.');
+    if (roleCode === 'ADMIN') throw new AppError(400, 'RBAC_SYSTEM_ROLE', 'Le rôle ADMIN est système — ses permissions ne peuvent pas être modifiées via l\'interface.');
+    if (!permission || permission.length < 3) throw new AppError(400, 'RBAC_INVALID_PERMISSION', 'Permission invalide.');
+
+    const { ROLE_GRANULAR_PERMISSIONS } = require('../../services/securityCrypto');
+    const perms: string[] = ROLE_GRANULAR_PERMISSIONS[roleCode];
+    if (!perms) throw new AppError(404, 'RBAC_ROLE_NOT_FOUND', `Rôle inconnu : ${roleCode}`);
+    if (perms.includes(permission)) throw new AppError(409, 'RBAC_PERMISSION_EXISTS', 'Cette permission est déjà attribuée à ce rôle.');
+
+    perms.push(permission);
+
+    this.repo.addAuditLog({
+      id: `aud-rbac-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      actorName: actor.email,
+      actorRole: actor.role,
+      action: 'RBAC_PERMISSION_ADDED',
+      targetType: 'Role',
+      targetId: roleCode,
+      result: 'SUCCESS',
+      correlationId: `rbac-${Date.now()}`,
+      ipAddress: '::1',
+      details: `Permission "${permission}" ajoutée au rôle ${roleCode} par ${actor.email}.`,
+    });
+
+    return { code: roleCode, permissions: [...perms] };
+  }
+
+  public removePermissionFromRoleService(roleCode: string, permission: string, actor: NonNullable<ServerRequestContext['user']>): { code: string; permissions: string[] } {
+    if (actor.role !== 'ADMIN') throw new AppError(403, 'RBAC_ADMIN_ONLY', 'Seul un administrateur peut modifier les permissions.');
+    if (roleCode === 'ADMIN') throw new AppError(400, 'RBAC_SYSTEM_ROLE', 'Le rôle ADMIN est système.');
+
+    const { ROLE_GRANULAR_PERMISSIONS } = require('../../services/securityCrypto');
+    const perms: string[] = ROLE_GRANULAR_PERMISSIONS[roleCode];
+    if (!perms) throw new AppError(404, 'RBAC_ROLE_NOT_FOUND', `Rôle inconnu : ${roleCode}`);
+
+    const idx = perms.indexOf(permission);
+    if (idx === -1) throw new AppError(404, 'RBAC_PERMISSION_NOT_FOUND', `Permission "${permission}" introuvable sur le rôle ${roleCode}.`);
+
+    perms.splice(idx, 1);
+
+    this.repo.addAuditLog({
+      id: `aud-rbac-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      actorName: actor.email,
+      actorRole: actor.role,
+      action: 'RBAC_PERMISSION_REMOVED',
+      targetType: 'Role',
+      targetId: roleCode,
+      result: 'SUCCESS',
+      correlationId: `rbac-${Date.now()}`,
+      ipAddress: '::1',
+      details: `Permission "${permission}" retirée du rôle ${roleCode} par ${actor.email}.`,
+    });
+
+    return { code: roleCode, permissions: [...perms] };
+  }
 }
-
-
 

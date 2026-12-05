@@ -81,8 +81,8 @@ async function runCatalogCentralTestSuite() {
     // 2. Création d'une catégorie temporaire isolée
     const tempCat = catalog.createCategory({
       code: 'TEMP_ISOLATED',
-      name: { fr: 'Catégorie Temporaire', en: 'Temporary Category', ar: 'فئة مؤقتة' },
-      description: { fr: 'Test suppression', en: 'Delete test', ar: 'اختبار الحذف' },
+      name: { fr: 'Catégorie Temporaire', en: 'Temporary Category', ar: 'فئة مؤقتة', es: 'temporary category' },
+      description: { fr: 'Test suppression', en: 'Delete test', ar: 'اختبار الحذف', es: 'delete test' },
     });
     assert.ok(tempCat.id.startsWith('cat-temp-isolated'));
 
@@ -112,11 +112,13 @@ async function runCatalogCentralTestSuite() {
         fr: 'Conteneur Isotherme Test Pro',
         en: 'Test Pro Insulated Container',
         ar: 'حاوية اختبار معزولة',
+        es: 'pro de prueba contenedor isotérmico',
       },
       description: {
         fr: 'Description de test en français avec conformité GDP.',
         en: 'Test description in English.',
         ar: 'وصف الاختبار بالعربية.',
+        es: 'prueba descripción in inglés.',
       },
       unitPrice: '1250.00',
       currency: 'EUR',
@@ -141,8 +143,8 @@ async function runCatalogCentralTestSuite() {
           supplierId: otherSupplierActor.id,
           supplierName: otherSupplierActor.companyName,
           category: 'COLD_CHAIN',
-          name: { fr: 'Doublon SKU', en: 'Duplicate SKU', ar: 'مكرر' },
-          description: { fr: 'Erreur', en: 'Error', ar: 'خطأ' },
+          name: { fr: 'Doublon SKU', en: 'Duplicate SKU', ar: 'مكرر', es: 'duplicate sku' },
+          description: { fr: 'Erreur', en: 'Error', ar: 'خطأ', es: 'error' },
           unitPrice: '100.00',
           currency: 'EUR',
           unit: 'Lot',
@@ -163,8 +165,8 @@ async function runCatalogCentralTestSuite() {
           supplierId: supplierActor.id,
           supplierName: supplierActor.companyName,
           category: 'COLD_CHAIN',
-          name: { fr: 'Prix négatif', en: 'Negative price', ar: 'سعر سالب' },
-          description: { fr: 'Test', en: 'Test', ar: 'اختبار' },
+          name: { fr: 'Prix négatif', en: 'Negative price', ar: 'سعر سالب', es: 'negative price' },
+          description: { fr: 'Test', en: 'Test', ar: 'اختبار', es: 'test' },
           unitPrice: '-50.00',
           currency: 'EUR',
           unit: 'Lot',
@@ -241,6 +243,11 @@ async function runCatalogCentralTestSuite() {
     assert.strictEqual(updated.variants?.[1].priceDelta, '350.00');
     assert.strictEqual(updated.variants?.[1].stockAvailable, 20);
 
+    const submission = catalog.submitProduct(createdProduct.id, supplierActor.id, supplierActor.role);
+    assert.strictEqual(submission.missingFields.length, 0);
+    createdProduct = catalog.moderateProductPublication(createdProduct.id, 'APPROVE');
+    assert.strictEqual(createdProduct.status, 'PUBLISHED');
+
     console.log('  ✅ [CAT-04] Variantes B2B et stocks configurés.');
   }
 
@@ -255,8 +262,9 @@ async function runCatalogCentralTestSuite() {
       supplierId: supplierActor.id,
       supplierName: supplierActor.companyName,
       category: 'INDUSTRIAL_EQUIPMENT',
-      name: { fr: 'Compresseur Industriel 10 bars', en: 'Industrial Compressor', ar: 'ضاغط صناعي' },
-      description: { fr: 'Attente revue', en: 'Pending review', ar: 'قيد المراجعة' },
+      categoryId: 'cat-industrial',
+      name: { fr: 'Compresseur Industriel 10 bars', en: 'Industrial Compressor', ar: 'ضاغط صناعي', es: 'industrial compressor' },
+      description: { fr: 'Attente revue', en: 'Pending review', ar: 'قيد المراجعة', es: 'pending review' },
       unitPrice: '3200.00',
       currency: 'EUR',
       unit: 'Unité',
@@ -266,8 +274,11 @@ async function runCatalogCentralTestSuite() {
       leadTimeDays: 7,
       requireAdminReview: true,
     });
-    assert.strictEqual(pendingProduct.status, 'PENDING_REVIEW');
+    assert.strictEqual(pendingProduct.status, 'DRAFT');
     assert.strictEqual(pendingProduct.isPublished, false);
+    const submission = catalog.submitProduct(pendingProduct.id, supplierActor.id, supplierActor.role);
+    assert.deepStrictEqual(submission.missingFields, []);
+    assert.strictEqual(submission.product.status, 'PENDING_REVIEW');
 
     // 2. Rejet par l'Admin SANS motif -> Erreur REJECTION_REASON_MANDATORY
     assert.throws(
@@ -282,7 +293,7 @@ async function runCatalogCentralTestSuite() {
       'REJECT',
       'Veuillez joindre le certificat CE et préciser la tension triphasée.'
     );
-    assert.strictEqual(rejectedProduct.status, 'DRAFT');
+    assert.strictEqual(rejectedProduct.status, 'REJECTED');
     assert.strictEqual(rejectedProduct.isPublished, false);
     assert.strictEqual(
       rejectedProduct.adminRejectionReason,
@@ -290,6 +301,15 @@ async function runCatalogCentralTestSuite() {
     );
 
     // 4. Correction par le fournisseur et Approbation par l'Admin
+    const correctedProduct = catalog.updateProduct(
+      pendingProduct.id,
+      supplierActor.id,
+      supplierActor.role,
+      { description: { ...rejectedProduct.description, fr: 'Fiche corrigée', en: 'Corrected description', ar: 'وصف مصحح', es: '' } }
+    );
+    assert.strictEqual(correctedProduct.status, 'DRAFT');
+    const resubmission = catalog.submitProduct(correctedProduct.id, supplierActor.id, supplierActor.role);
+    assert.strictEqual(resubmission.product.status, 'PENDING_REVIEW');
     const approvedProduct = catalog.moderateProductPublication(pendingProduct.id, 'APPROVE');
     assert.strictEqual(approvedProduct.status, 'PUBLISHED');
     assert.strictEqual(approvedProduct.isPublished, true);
@@ -361,7 +381,7 @@ async function runCatalogCentralTestSuite() {
   }
 
   // --------------------------------------------------------------------------
-  // TEST 08 : Traduction Automatique IA Trilingue (FR / EN / AR)
+  // TEST 08 : Les traductions fournisseur ne sont pas inventées par le catalogue
   // --------------------------------------------------------------------------
   console.log('🔹 [CAT-08] Traduction Automatique IA Trilingue (FR / EN / AR)...');
   {
@@ -375,11 +395,13 @@ async function runCatalogCentralTestSuite() {
         fr: '',
         en: '',
         ar: 'تمور المجهول الفاخرة تصدير كرتون 5 كغ',
+        es: '',
       },
       description: {
         fr: '',
         en: '',
         ar: 'تمور مغربية ممتازة مصنفة حجم جامبو معتمدة بيولوجيا.',
+        es: '',
       },
       unitPrice: '45.00',
       currency: 'EUR',
@@ -392,9 +414,9 @@ async function runCatalogCentralTestSuite() {
     });
 
     assert.strictEqual(arabicOnlyProduct.originalLanguage, 'ar');
-    assert.strictEqual(arabicOnlyProduct.isAutoTranslated, true);
-    assert.ok(arabicOnlyProduct.name.fr.length > 0, 'Nom auto-traduit en français');
-    assert.ok(arabicOnlyProduct.name.en.length > 0, 'Nom auto-traduit en anglais');
+    assert.strictEqual(arabicOnlyProduct.isAutoTranslated, false);
+    assert.strictEqual(arabicOnlyProduct.name.fr, '');
+    assert.strictEqual(arabicOnlyProduct.name.en, '');
 
     // Surcharge manuelle autorisée par le fournisseur
     const customized = catalog.updateProduct(arabicOnlyProduct.id, supplierActor.id, supplierActor.role, {
@@ -405,7 +427,7 @@ async function runCatalogCentralTestSuite() {
     });
     assert.strictEqual(customized.name.fr, 'Dattes Medjool Jumbo Export Premium (Carton 5 kg)');
 
-    console.log('  ✅ [CAT-08] Traduction automatique et personnalisation fournisseur validées.');
+    console.log('  ✅ [CAT-08] Absence de traduction inventée et personnalisation fournisseur validées.');
   }
 
   // --------------------------------------------------------------------------
@@ -457,17 +479,29 @@ async function runCatalogCentralTestSuite() {
     const bulkPayload = [
       {
         sku: 'TL-BULK-001',
-        name: { fr: 'Moteur Asynchrone 15kW' },
+        category: 'COLD_CHAIN',
+        categoryId: 'cat-cold-chain',
+        name: { fr: 'Moteur Asynchrone 15kW', en: '15kW Asynchronous Motor', ar: 'محرك غير متزامن 15 كيلوواط', es: '' },
+        description: { fr: 'Moteur importé', en: 'Imported motor', ar: 'محرك مستورد', es: '' },
         unitPrice: '890.00',
+        currency: 'EUR',
+        unit: 'Unité',
         stockAvailable: 12,
         originCountry: 'DE',
+        incoterm: 'DAP',
+        leadTimeDays: 7,
       },
       {
         sku: 'TL-BULK-002',
-        name: { fr: 'Variateur de Fréquence Triphasé' },
+        name: { fr: 'Variateur de Fréquence Triphasé', en: 'Three-phase Frequency Inverter', ar: 'محول تردد ثلاثي الطور', es: '' },
+        description: { fr: 'Variateur importé', en: 'Imported inverter', ar: 'محول مستورد', es: '' },
         unitPrice: '450.00',
+        currency: 'EUR',
+        unit: 'Unité',
         stockAvailable: 25,
         originCountry: 'DE',
+        incoterm: 'DAP',
+        leadTimeDays: 7,
       },
       {
         // SKU manquant -> Erreur attendue
@@ -484,10 +518,12 @@ async function runCatalogCentralTestSuite() {
     );
 
     assert.strictEqual(bulkResult.totalProcessed, 3);
-    assert.strictEqual(bulkResult.successfulImports, 2);
-    assert.strictEqual(bulkResult.failedImports, 1);
-    assert.strictEqual(bulkResult.errors[0].row, 3);
-    assert.strictEqual(bulkResult.errors[0].error, 'SKU_OBLIGATOIRE');
+    assert.strictEqual(bulkResult.successfulImports, 1);
+    assert.strictEqual(bulkResult.failedImports, 2);
+    assert.strictEqual(bulkResult.errors[0].row, 2);
+    assert.strictEqual(bulkResult.errors[0].error, 'CHAMPS_CATALOGUE_OBLIGATOIRES_MANQUANTS');
+    assert.strictEqual(bulkResult.errors[1].row, 3);
+    assert.strictEqual(bulkResult.errors[1].error, 'SKU_OBLIGATOIRE');
 
     console.log('  ✅ [CAT-11] Importation par lot avec rapport d’erreurs ligne par ligne validée.');
   }
@@ -569,8 +605,8 @@ async function runCatalogCentralTestSuite() {
       user: adminActor,
       body: {
         code: 'SOLAR_ENERGY',
-        name: { fr: 'Énergie Solaire & Photovoltaïque', en: 'Solar Energy', ar: 'الطاقة الشمسية' },
-        description: { fr: 'Panneaux et onduleurs', en: 'Panels & inverters', ar: 'ألواح ومحولات' },
+        name: { fr: 'Énergie Solaire & Photovoltaïque', en: 'Solar Energy', ar: 'الطاقة الشمسية', es: 'solar energy' },
+        description: { fr: 'Panneaux et onduleurs', en: 'Panels & inverters', ar: 'ألواح ومحولات', es: 'panels & inverters' },
       },
     }));
     if (createCatRes.statusCode !== 201) console.log('createCatRes error:', createCatRes);
@@ -596,8 +632,9 @@ async function runCatalogCentralTestSuite() {
       body: {
         sku: 'TL-API-REST-001',
         category: 'COLD_CHAIN',
-        name: { fr: 'Sonde de Température IoT Bluetooth' },
-        description: { fr: 'Enregistreur conforme EN 12830' },
+        categoryId: 'cat-cold-chain',
+        name: { fr: 'Sonde de Température IoT Bluetooth', en: 'Bluetooth IoT Temperature Probe', ar: 'مسبار حرارة إنترنت الأشياء', es: '' },
+        description: { fr: 'Enregistreur conforme EN 12830', en: 'EN 12830 compliant logger', ar: 'مسجل متوافق مع EN 12830', es: '' },
         unitPrice: '85.00',
         currency: 'EUR',
         unit: 'Unité',
@@ -612,7 +649,33 @@ async function runCatalogCentralTestSuite() {
     assert.strictEqual(createProdRes.statusCode, 201);
     const apiProdId = (createProdRes.body.data as any).id;
 
-    // 5. GET /api/v1/catalog/products/:id
+    // 5. A supplier-created product starts as a private draft; clients cannot read it.
+    assert.strictEqual((createProdRes.body.data as any).status, 'DRAFT');
+    const privateDraftRes = app.handleRequest(req({
+      method: 'GET',
+      path: `/api/v1/catalog/products/${apiProdId}`,
+      user: clientActor,
+    }));
+    assert.strictEqual(privateDraftRes.statusCode, 403);
+
+    // 6. Only a valid submission enters admin review.
+    const submitRes = app.handleRequest(req({
+      method: 'POST',
+      path: `/api/v1/catalog/products/${apiProdId}/submit`,
+      user: supplierActor,
+    }));
+    assert.strictEqual(submitRes.statusCode, 200);
+    assert.strictEqual((submitRes.body.data as any).product.status, 'PENDING_REVIEW');
+    const approvalRes = app.handleRequest(req({
+      method: 'PUT',
+      path: `/api/v1/catalog/products/${apiProdId}/moderate`,
+      user: adminActor,
+      body: { action: 'APPROVE' },
+    }));
+    assert.strictEqual(approvalRes.statusCode, 200);
+    assert.strictEqual((approvalRes.body.data as any).status, 'PUBLISHED');
+
+    // 7. GET /api/v1/catalog/products/:id
     const getProdDetailRes = app.handleRequest(req({
       method: 'GET',
       path: `/api/v1/catalog/products/${apiProdId}`,
@@ -622,7 +685,7 @@ async function runCatalogCentralTestSuite() {
     assert.strictEqual(getProdDetailRes.statusCode, 200);
     assert.strictEqual((getProdDetailRes.body.data as any).sku, 'TL-API-REST-001');
 
-    // 6. PUT /api/v1/catalog/products/:id/quick-update
+    // 8. PUT /api/v1/catalog/products/:id/quick-update
     const quickUpdateRes = app.handleRequest(req({
       method: 'PUT',
       path: `/api/v1/catalog/products/${apiProdId}/quick-update`,
@@ -637,7 +700,7 @@ async function runCatalogCentralTestSuite() {
     assert.strictEqual((quickUpdateRes.body.data as any).stockAvailable, 140);
     assert.strictEqual((quickUpdateRes.body.data as any).unitPrice, '79.90');
 
-    // 7. POST /api/v1/catalog/compare
+    // 9. POST /api/v1/catalog/compare
     const compareRes = app.handleRequest(req({
       method: 'POST',
       path: '/api/v1/catalog/compare',
@@ -648,7 +711,7 @@ async function runCatalogCentralTestSuite() {
     assert.strictEqual(compareRes.statusCode, 200);
     assert.ok(Array.isArray((compareRes.body.data as any).attributes));
 
-    // 8. POST /api/v1/catalog/favorites/:id/toggle & GET /api/v1/catalog/favorites
+    // 10. POST /api/v1/catalog/favorites/:id/toggle & GET /api/v1/catalog/favorites
     const toggleFavRes = app.handleRequest(req({
       method: 'POST',
       path: `/api/v1/catalog/favorites/${apiProdId}/toggle`,
@@ -665,7 +728,7 @@ async function runCatalogCentralTestSuite() {
     assert.strictEqual(listFavRes.statusCode, 200);
     assert.strictEqual((listFavRes.body.data as any).length, 1);
 
-    // 9. GET /api/v1/catalog/stats (Admin)
+    // 11. GET /api/v1/catalog/stats (Admin)
     const statsRes = app.handleRequest(req({
       method: 'GET',
       path: '/api/v1/catalog/stats',
@@ -674,7 +737,16 @@ async function runCatalogCentralTestSuite() {
     assert.strictEqual(statsRes.statusCode, 200);
     assert.ok(Number((statsRes.body.data as any).totalReferences) >= 1);
 
-    // 10. Protection IDOR sur suppression de produit
+    // 12. Product audit history is scoped to the product.
+    const historyRes = app.handleRequest(req({
+      method: 'GET',
+      path: `/api/v1/catalog/products/${apiProdId}/history`,
+      user: supplierActor,
+    }));
+    assert.strictEqual(historyRes.statusCode, 200);
+    assert.ok((historyRes.body.data as any[]).some((entry) => entry.action === 'CATALOG_PRODUCT_APPROVED'));
+
+    // 13. Protection IDOR sur suppression de produit
     const deleteIdorRes = app.handleRequest(req({
       method: 'DELETE',
       path: `/api/v1/catalog/products/${apiProdId}`,

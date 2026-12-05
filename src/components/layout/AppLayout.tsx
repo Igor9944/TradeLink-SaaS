@@ -6,28 +6,24 @@
 import React, { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
-  AlertTriangle,
   Bell,
   Bot,
   ChevronRight,
   Lock,
-  LogOut,
   Menu,
   Mic,
   Moon,
   Plus,
   Minus,
-  ShieldCheck,
   ShoppingCart,
   Sun,
   Trash2,
   X,
   Send,
   Volume2,
-  Layers,
   Sparkles,
 } from 'lucide-react';
-import { useApp, DEMO_USERS, DemoUserKey, UXPreviewState } from '../../contexts/AppContext';
+import { useApp } from '../../contexts/AppContext';
 import { formatCurrency } from '../../i18n/translations';
 import { Icon3D } from '../ui/Icon3D';
 import {
@@ -38,7 +34,6 @@ import {
   Drawer,
   EmptyState,
   Modal,
-  Skeleton,
   ToastNotification,
 } from '../ui/DesignSystem';
 import { Icon3DName, Locale, UserRoleCode } from '../../types';
@@ -77,79 +72,79 @@ interface NavItem {
 
 export const ROLE_NAVIGATION: Record<UserRoleCode, NavItem[]> = {
   VISITEUR: [
-    { label: { fr: 'Accueil Public', en: 'Public Home', ar: 'الرئيسية' }, path: '/', icon3d: 'global-reach' },
-    { label: { fr: 'Inscription KYC', en: 'Register KYC', ar: 'التسجيل' }, path: '/register', icon3d: 'customs-stamp' },
+    { label: { fr: 'Accueil Public', en: 'Public Home', ar: 'الرئيسية', es: 'Public Home' }, path: '/', icon3d: 'global-reach' },
+    { label: { fr: 'Inscription KYC', en: 'Register KYC', ar: 'التسجيل', es: 'Register KYC' }, path: '/register', icon3d: 'customs-stamp' },
   ],
   ADMIN: [
-    { label: { fr: '1. Dashboard Admin', en: 'Admin Dashboard', ar: 'لوحة التحكم' }, path: '/admin/dashboard', icon3d: 'analytics' },
-    { label: { fr: '2. Utilisateurs & Sessions', en: 'Users & Sessions', ar: 'المستخدمون والجلسات' }, path: '/admin/users', icon3d: 'fleet-keys' },
-    { label: { fr: '3. Validation KYC (J+7)', en: 'KYC Validation (D+7)', ar: 'اعتماد KYC' }, path: '/admin/kyc', icon3d: 'customs-stamp', badge: '3' },
-    { label: { fr: '4. Gestion Commerciale', en: 'Commercial Admin', ar: 'الإدارة التجارية' }, path: '/admin/commercial', icon3d: 'pallet-load' },
-    { label: { fr: '5. Comptabilité & Finance', en: 'Finance & Accounts', ar: 'المالية والمحاسبة' }, path: '/admin/finance', icon3d: 'payment' },
-    { label: { fr: '6. Logistique & Flotte', en: 'Logistics Overview', ar: 'إشراف اللوجستيات' }, path: '/admin/logistique', icon3d: 'route-map' },
-    { label: { fr: '7. Config IA & OCR', en: 'AI & OCR Config', ar: 'إعدادات الذكاء الاصطناعي' }, path: '/admin/ai-config', icon3d: 'warehouse-robot' },
-    { label: { fr: '8. Room Live Gouvernance', en: 'Room Live Governance', ar: 'غرف الاجتماعات' }, path: '/admin/room-live', icon3d: 'support' },
-    { label: { fr: '9. Sécurité & Clés KMS', en: 'Security & KMS Keys', ar: 'الأمان ومفاتيح KMS' }, path: '/admin/security', icon3d: 'secure-parcel' },
-    { label: { fr: 'Import Sandbox Isolée', en: 'SQL/BAK Sandbox Import', ar: 'استيراد معزول Sandbox' }, path: '/admin/import-export', icon3d: 'conveyor' },
-    { label: { fr: 'Boutons Flottants', en: 'Floating Buttons', ar: 'الأزرار العائمة' }, path: '/admin/floating-buttons', icon3d: 'live-tracking' },
-    { label: { fr: 'Audit Logs Immuables', en: 'Immutable Audit Logs', ar: 'سجل التدقيق' }, path: '/admin/audit', icon3d: 'checklist' },
-    { label: { fr: 'Sauvegardes (2x Admin)', en: 'Backups (Dual Admin)', ar: 'النسخ الاحتياطي' }, path: '/admin/backups', icon3d: 'insured', badge: '2x' },
-    { label: { fr: 'Rapports & Exports', en: 'Admin Reports', ar: 'التقارير' }, path: '/admin/reports', icon3d: 'invoice' },
-    { label: { fr: '10. Paramètres Généraux', en: 'Platform Settings', ar: 'إعدادات المنصة' }, path: '/admin/parametres', icon3d: 'fleet-keys' },
+    { label: { fr: '1. Dashboard Admin', en: 'Admin Dashboard', ar: 'لوحة التحكم', es: 'Admin Dashboard' }, path: '/admin/dashboard', icon3d: 'analytics' },
+    { label: { fr: '2. Utilisateurs & Sessions', en: 'Users & Sessions', ar: 'المستخدمون والجلسات', es: 'Users & Sessions' }, path: '/admin/users', icon3d: 'fleet-keys' },
+    { label: { fr: '3. Validation KYC (J+7)', en: 'KYC Validation (D+7)', ar: 'اعتماد KYC', es: 'KYC Validation (D+7)' }, path: '/admin/kyc', icon3d: 'customs-stamp' },
+    { label: { fr: '4. Gestion Commerciale', en: 'Commercial Admin', ar: 'الإدارة التجارية', es: 'Commercial Admin' }, path: '/admin/commercial', icon3d: 'pallet-load' },
+    { label: { fr: '5. Comptabilité & Finance', en: 'Finance & Accounts', ar: 'المالية والمحاسبة', es: 'Finance & Accounts' }, path: '/admin/finance', icon3d: 'payment' },
+    { label: { fr: '6. Logistique & Flotte', en: 'Logistics Overview', ar: 'إشراف اللوجستيات', es: 'Logistics Overview' }, path: '/admin/logistique', icon3d: 'semi-truck' },
+    { label: { fr: '7. Config IA & OCR', en: 'AI & OCR Config', ar: 'إعدادات الذكاء الاصطناعي', es: 'AI & OCR Config' }, path: '/admin/ai-config', icon3d: 'warehouse-robot' },
+    { label: { fr: '8. Room Live Gouvernance', en: 'Room Live Governance', ar: 'غرف الاجتماعات', es: 'Room Live Governance' }, path: '/admin/room-live', icon3d: 'support' },
+    { label: { fr: '9. Sécurité & Clés KMS', en: 'Security & KMS Keys', ar: 'الأمان ومفاتيح KMS', es: 'Security & KMS Keys' }, path: '/admin/security', icon3d: 'secure-parcel' },
+    { label: { fr: 'Import Sandbox Isolée', en: 'SQL/BAK Sandbox Import', ar: 'استيراد معزول Sandbox', es: 'SQL/BAK Sandbox Import' }, path: '/admin/import-export', icon3d: 'conveyor' },
+    { label: { fr: 'Boutons Flottants', en: 'Floating Buttons', ar: 'الأزرار العائمة', es: 'Floating Buttons' }, path: '/admin/floating-buttons', icon3d: 'live-tracking' },
+    { label: { fr: 'Audit Logs Immuables', en: 'Immutable Audit Logs', ar: 'سجل التدقيق', es: 'Immutable Audit Logs' }, path: '/admin/audit', icon3d: 'checklist' },
+    { label: { fr: 'Sauvegardes (2x Admin)', en: 'Backups (Dual Admin)', ar: 'النسخ الاحتياطي', es: 'Backups (Dual Admin)' }, path: '/admin/backups', icon3d: 'insured', badge: '2x' },
+    { label: { fr: 'Rapports & Exports', en: 'Admin Reports', ar: 'التقارير', es: 'Admin Reports' }, path: '/admin/reports', icon3d: 'invoice' },
+    { label: { fr: '10. Paramètres Généraux', en: 'Platform Settings', ar: 'إعدادات المنصة', es: 'Platform Settings' }, path: '/admin/parametres', icon3d: 'fleet-keys' },
   ],
   CLIENT: [
-    { label: { fr: 'Dashboard Client', en: 'Client Dashboard', ar: 'لوحة العميل' }, path: '/client/dashboard', icon3d: 'analytics' },
-    { label: { fr: 'Mon KYC (Échéance J+7)', en: 'My KYC (D+7 Timer)', ar: 'ملف التحقق KYC' }, path: '/client/kyc', icon3d: 'customs-stamp', badge: 'J+4' },
-    { label: { fr: 'Catalogue B2B', en: 'B2B Catalog', ar: 'كتالوج المنتجات' }, path: '/client/catalogue', icon3d: 'pallet-load' },
-    { label: { fr: 'Panier & Checkout', en: 'Cart & Checkout', ar: 'سلة المشتريات' }, path: '/client/panier', icon3d: 'hand-truck' },
-    { label: { fr: 'Mes Commandes', en: 'My Orders', ar: 'طلباتي' }, path: '/client/commandes', icon3d: 'parcel-stack' },
-    { label: { fr: 'Mes Devis', en: 'My Quotes', ar: 'عروض الأسعار' }, path: '/client/devis', icon3d: 'checklist' },
-    { label: { fr: 'Factures & Paiements', en: 'Invoices & Payments', ar: 'الفواتير والمدفوعات' }, path: '/client/factures', icon3d: 'payment' },
-    { label: { fr: 'Suivi Logistique', en: 'Logistics Tracking', ar: 'تتبع الشحنات' }, path: '/client/logistique', icon3d: 'route-map' },
-    { label: { fr: 'Mes Documents & OCR', en: 'My Documents & OCR', ar: 'مستنداتي' }, path: '/client/documents', icon3d: 'scanner' },
-    { label: { fr: 'Room Live (Invité)', en: 'Room Live (Invited)', ar: 'غرف الاجتماعات' }, path: '/client/room-live', icon3d: 'support' },
-    { label: { fr: 'Paramètres', en: 'Settings', ar: 'الإعدادات' }, path: '/client/parametres', icon3d: 'fleet-keys' },
+    { label: { fr: 'Dashboard Client', en: 'Client Dashboard', ar: 'لوحة العميل', es: 'Client Dashboard' }, path: '/client/dashboard', icon3d: 'analytics' },
+    { label: { fr: 'Mon dossier KYC', en: 'My KYC file', ar: 'ملف التحقق KYC', es: 'Mi expediente KYC' }, path: '/client/kyc', icon3d: 'customs-stamp' },
+    { label: { fr: 'Catalogue B2B', en: 'B2B Catalog', ar: 'كتالوج المنتجات', es: 'B2B Catalog' }, path: '/client/catalogue', icon3d: 'pallet-load' },
+    { label: { fr: 'Panier & Checkout', en: 'Cart & Checkout', ar: 'سلة المشتريات', es: 'Cart & Checkout' }, path: '/client/panier', icon3d: 'hand-truck' },
+    { label: { fr: 'Mes Commandes', en: 'My Orders', ar: 'طلباتي', es: 'My Orders' }, path: '/client/commandes', icon3d: 'parcel-stack' },
+    { label: { fr: 'Mes Devis', en: 'My Quotes', ar: 'عروض الأسعار', es: 'My Quotes' }, path: '/client/devis', icon3d: 'checklist' },
+    { label: { fr: 'Factures & Paiements', en: 'Invoices & Payments', ar: 'الفواتير والمدفوعات', es: 'Invoices & Payments' }, path: '/client/factures', icon3d: 'payment' },
+    { label: { fr: 'Suivi Logistique', en: 'Shipment Events', ar: 'أحداث الشحنات', es: 'Shipment Events' }, path: '/client/logistique', icon3d: 'semi-truck' },
+    { label: { fr: 'Mes Documents & OCR', en: 'My Documents & OCR', ar: 'مستنداتي', es: 'My Documents & OCR' }, path: '/client/documents', icon3d: 'scanner' },
+    { label: { fr: 'Room Live (Invité)', en: 'Room Live (Invited)', ar: 'غرف الاجتماعات', es: 'Room Live (Invited)' }, path: '/client/room-live', icon3d: 'support' },
+    { label: { fr: 'Paramètres', en: 'Settings', ar: 'الإعدادات', es: 'Settings' }, path: '/client/parametres', icon3d: 'fleet-keys' },
   ],
   FOURNISSEUR: [
-    { label: { fr: 'Dashboard Fournisseur', en: 'Supplier Dashboard', ar: 'لوحة المورد' }, path: '/fournisseur/dashboard', icon3d: 'warehouse' },
-    { label: { fr: 'Mon KYC Fournisseur', en: 'Supplier KYC', ar: 'تحقق المورد KYC' }, path: '/fournisseur/kyc', icon3d: 'customs-stamp' },
-    { label: { fr: 'Catalogue & Création', en: 'Products Catalog', ar: 'إدارة المنتجات' }, path: '/fournisseur/catalogue', icon3d: 'shipping-label' },
-    { label: { fr: 'Gestion des Stocks', en: 'Inventory & Stock', ar: 'المخزون والحركات' }, path: '/fournisseur/stocks', icon3d: 'shelving-rack' },
-    { label: { fr: 'Commandes Reçues', en: 'Received Orders', ar: 'الطلبات الواردة' }, path: '/fournisseur/commandes', icon3d: 'forklift' },
-    { label: { fr: 'Devis à Chiffrer', en: 'Quotes to Price', ar: 'عروض الأسعار' }, path: '/fournisseur/devis', icon3d: 'checklist' },
-    { label: { fr: 'Factures & Bons', en: 'Issued Documents', ar: 'الفواتير الصادرة' }, path: '/fournisseur/documents', icon3d: 'invoice' },
-    { label: { fr: 'Paiements Reçus', en: 'Received Payments', ar: 'المدفوعات المستلمة' }, path: '/fournisseur/paiements', icon3d: 'payment' },
-    { label: { fr: 'Room Live (Créateur)', en: 'Room Live (Host)', ar: 'غرف الاجتماعات' }, path: '/fournisseur/room-live', icon3d: 'support' },
-    { label: { fr: 'Paramètres', en: 'Settings', ar: 'الإعدادات' }, path: '/fournisseur/parametres', icon3d: 'fleet-keys' },
+    { label: { fr: 'Dashboard Fournisseur', en: 'Supplier Dashboard', ar: 'لوحة المورد', es: 'Supplier Dashboard' }, path: '/fournisseur/dashboard', icon3d: 'warehouse' },
+    { label: { fr: 'Mon KYC Fournisseur', en: 'Supplier KYC', ar: 'تحقق المورد KYC', es: 'Supplier KYC' }, path: '/fournisseur/kyc', icon3d: 'customs-stamp' },
+    { label: { fr: 'Catalogue & Création', en: 'Products Catalog', ar: 'إدارة المنتجات', es: 'Products Catalog' }, path: '/fournisseur/catalogue', icon3d: 'shipping-label' },
+    { label: { fr: 'Gestion des Stocks', en: 'Inventory & Stock', ar: 'المخزون والحركات', es: 'Inventory & Stock' }, path: '/fournisseur/stocks', icon3d: 'shelving-rack' },
+    { label: { fr: 'Commandes Reçues', en: 'Received Orders', ar: 'الطلبات الواردة', es: 'Received Orders' }, path: '/fournisseur/commandes', icon3d: 'forklift' },
+    { label: { fr: 'Devis à Chiffrer', en: 'Quotes to Price', ar: 'عروض الأسعار', es: 'Quotes to Price' }, path: '/fournisseur/devis', icon3d: 'checklist' },
+    { label: { fr: 'Factures & Bons', en: 'Issued Documents', ar: 'الفواتير الصادرة', es: 'Issued Documents' }, path: '/fournisseur/documents', icon3d: 'invoice' },
+    { label: { fr: 'Paiements Reçus', en: 'Received Payments', ar: 'المدفوعات المستلمة', es: 'Received Payments' }, path: '/fournisseur/paiements', icon3d: 'payment' },
+    { label: { fr: 'Room Live (Créateur)', en: 'Room Live (Host)', ar: 'غرف الاجتماعات', es: 'Room Live (Host)' }, path: '/fournisseur/room-live', icon3d: 'support' },
+    { label: { fr: 'Paramètres', en: 'Settings', ar: 'الإعدادات', es: 'Settings' }, path: '/fournisseur/parametres', icon3d: 'fleet-keys' },
   ],
   TRANSPORTEUR: [
-    { label: { fr: 'Dashboard Transporteur', en: 'Carrier Dashboard', ar: 'لوحة الناقل' }, path: '/transporteur/dashboard', icon3d: 'semi-truck' },
-    { label: { fr: 'KYC Flotte & Assurance', en: 'Carrier KYC & Fleet', ar: 'وثائق الناقل KYC' }, path: '/transporteur/kyc', icon3d: 'customs-stamp' },
-    { label: { fr: 'Missions & POD', en: 'Missions & POD', ar: 'المهام وإثبات التسليم' }, path: '/transporteur/missions', icon3d: 'proof-of-delivery' },
-    { label: { fr: 'Carte des Expéditions', en: 'Shipments Map', ar: 'خريطة الشحنات' }, path: '/transporteur/expeditions', icon3d: 'route-map' },
-    { label: { fr: 'Documents CMR / Douane', en: 'CMR & Customs Docs', ar: 'وثائق الشحن والجمارك' }, path: '/transporteur/documents', icon3d: 'shipping-label' },
-    { label: { fr: 'Signalement Incidents', en: 'Incidents Reporting', ar: 'البلاغات والحوادث' }, path: '/transporteur/incidents', icon3d: 'hazardous-goods' },
-    { label: { fr: 'Room Live Logistique', en: 'Logistics Room Live', ar: 'غرفة التنسيق المباشر' }, path: '/transporteur/room-live', icon3d: 'support' },
-    { label: { fr: 'Paramètres Véhicules', en: 'Vehicle Settings', ar: 'إعدادات الأسطول' }, path: '/transporteur/parametres', icon3d: 'fuel' },
+    { label: { fr: 'Dashboard Transporteur', en: 'Carrier Dashboard', ar: 'لوحة الناقل', es: 'Carrier Dashboard' }, path: '/transporteur/dashboard', icon3d: 'semi-truck' },
+    { label: { fr: 'KYC Flotte & Assurance', en: 'Carrier KYC & Fleet', ar: 'وثائق الناقل KYC', es: 'Carrier KYC & Fleet' }, path: '/transporteur/kyc', icon3d: 'customs-stamp' },
+    { label: { fr: 'Missions & POD', en: 'Missions & POD', ar: 'المهام وإثبات التسليم', es: 'Missions & POD' }, path: '/transporteur/missions', icon3d: 'proof-of-delivery' },
+    { label: { fr: 'Expéditions', en: 'Shipments', ar: 'الشحنات', es: 'Shipments' }, path: '/transporteur/expeditions', icon3d: 'semi-truck' },
+    { label: { fr: 'Documents CMR / Douane', en: 'CMR & Customs Docs', ar: 'وثائق الشحن والجمارك', es: 'CMR & Customs Docs' }, path: '/transporteur/documents', icon3d: 'shipping-label' },
+    { label: { fr: 'Signalement Incidents', en: 'Incidents Reporting', ar: 'البلاغات والحوادث', es: 'Incidents Reporting' }, path: '/transporteur/incidents', icon3d: 'hazardous-goods' },
+    { label: { fr: 'Room Live Logistique', en: 'Logistics Room Live', ar: 'غرفة التنسيق المباشر', es: 'Logistics Room Live' }, path: '/transporteur/room-live', icon3d: 'support' },
+    { label: { fr: 'Paramètres Véhicules', en: 'Vehicle Settings', ar: 'إعدادات الأسطول', es: 'Vehicle Settings' }, path: '/transporteur/parametres', icon3d: 'fuel' },
   ],
   COMPTABLE: [
-    { label: { fr: 'Dashboard Comptable', en: 'Accounting Dashboard', ar: 'لوحة المحاسبة' }, path: '/comptable/dashboard', icon3d: 'analytics' },
-    { label: { fr: 'Moteur de Calcul (ACT)', en: 'Financial Calc Engine', ar: 'محرك الحساب المالي' }, path: '/comptable/calcul', icon3d: 'weight-check', badge: 'Decimal' },
-    { label: { fr: 'Factures (Lecture Seule)', en: 'Invoices (Read-Only)', ar: 'الفواتير (قراءة فقط)' }, path: '/comptable/factures', icon3d: 'invoice' },
-    { label: { fr: 'Journaux Comptables', en: 'Accounting Journals', ar: 'اليوميات المحاسبية' }, path: '/comptable/journaux', icon3d: 'checklist' },
-    { label: { fr: 'Grand Livre & Balance', en: 'General Ledger', ar: 'دفتر الأستاذ والميزان' }, path: '/comptable/grand-livre', icon3d: 'shelving-rack' },
-    { label: { fr: 'Bilan & États Financiers', en: 'Financial Statements', ar: 'القوائم المالية' }, path: '/comptable/etats-financiers', icon3d: 'payment' },
-    { label: { fr: 'Paramètres Référentiel', en: 'Chart Settings', ar: 'إعدادات المحاسبة' }, path: '/comptable/parametres', icon3d: 'fleet-keys' },
+    { label: { fr: 'Dashboard Comptable', en: 'Accounting Dashboard', ar: 'لوحة المحاسبة', es: 'Accounting Dashboard' }, path: '/comptable/dashboard', icon3d: 'analytics' },
+    { label: { fr: 'Moteur de Calcul (ACT)', en: 'Financial Calc Engine', ar: 'محرك الحساب المالي', es: 'Financial Calc Engine' }, path: '/comptable/calcul', icon3d: 'weight-check', badge: 'Decimal' },
+    { label: { fr: 'Factures (Lecture Seule)', en: 'Invoices (Read-Only)', ar: 'الفواتير (قراءة فقط)', es: 'Invoices (Read-Only)' }, path: '/comptable/factures', icon3d: 'invoice' },
+    { label: { fr: 'Journaux Comptables', en: 'Accounting Journals', ar: 'اليوميات المحاسبية', es: 'Accounting Journals' }, path: '/comptable/journaux', icon3d: 'checklist' },
+    { label: { fr: 'Grand Livre & Balance', en: 'General Ledger', ar: 'دفتر الأستاذ والميزان', es: 'General Ledger' }, path: '/comptable/grand-livre', icon3d: 'shelving-rack' },
+    { label: { fr: 'Bilan & États Financiers', en: 'Financial Statements', ar: 'القوائم المالية', es: 'Financial Statements' }, path: '/comptable/etats-financiers', icon3d: 'payment' },
+    { label: { fr: 'Paramètres Référentiel', en: 'Chart Settings', ar: 'إعدادات المحاسبة', es: 'Chart Settings' }, path: '/comptable/parametres', icon3d: 'fleet-keys' },
   ],
   SUPPORT: [
-    { label: { fr: 'Dashboard Support', en: 'Support Dashboard', ar: 'لوحة الدعم الفني' }, path: '/support/dashboard', icon3d: 'support' },
-    { label: { fr: 'Tickets & SLA', en: 'Tickets & SLA', ar: 'تذاكر الدعم' }, path: '/support/tickets', icon3d: 'mailbox', badge: '5' },
-    { label: { fr: 'Annuaire Utilisateurs', en: 'Users Directory', ar: 'دليل المستخدمين' }, path: '/support/utilisateurs', icon3d: 'checklist' },
-    { label: { fr: 'Communication & Modèles', en: 'Communication', ar: 'المراسلات والنماذج' }, path: '/support/communication', icon3d: 'handover' },
-    { label: { fr: 'Base de Connaissances', en: 'Knowledge Base', ar: 'قاعدة المعرفة' }, path: '/support/base-connaissances', icon3d: 'shelving-rack' },
-    { label: { fr: 'Assistant IA Support', en: 'AI Support Assistant', ar: 'مساعد الدعم الذكي' }, path: '/support/ia', icon3d: 'live-tracking' },
-    { label: { fr: 'Room Live Assistance', en: 'Support Room Live', ar: 'غرفة الدعم المرئي' }, path: '/support/room-live', icon3d: 'route-map' },
-    { label: { fr: 'Paramètres Agent', en: 'Agent Settings', ar: 'إعدادات الوكيل' }, path: '/support/parametres', icon3d: 'fleet-keys' },
+    { label: { fr: 'Dashboard Support', en: 'Support Dashboard', ar: 'لوحة الدعم الفني', es: 'Support Dashboard' }, path: '/support/dashboard', icon3d: 'support' },
+    { label: { fr: 'Tickets & SLA', en: 'Tickets & SLA', ar: 'تذاكر الدعم', es: 'Tickets & SLA' }, path: '/support/tickets', icon3d: 'mailbox' },
+    { label: { fr: 'Annuaire Utilisateurs', en: 'Users Directory', ar: 'دليل المستخدمين', es: 'Users Directory' }, path: '/support/utilisateurs', icon3d: 'checklist' },
+    { label: { fr: 'Communication & Modèles', en: 'Communication', ar: 'المراسلات والنماذج', es: 'Communication' }, path: '/support/communication', icon3d: 'handover' },
+    { label: { fr: 'Base de Connaissances', en: 'Knowledge Base', ar: 'قاعدة المعرفة', es: 'Knowledge Base' }, path: '/support/base-connaissances', icon3d: 'shelving-rack' },
+    { label: { fr: 'Assistant IA Support', en: 'AI Support Assistant', ar: 'مساعد الدعم الذكي', es: 'AI Support Assistant' }, path: '/support/ia', icon3d: 'live-tracking' },
+    { label: { fr: 'Room Live Assistance', en: 'Support Room Live', ar: 'غرفة الدعم المرئي', es: 'Support Room Live' }, path: '/support/room-live', icon3d: 'route-map' },
+    { label: { fr: 'Paramètres Agent', en: 'Agent Settings', ar: 'إعدادات الوكيل', es: 'Agent Settings' }, path: '/support/parametres', icon3d: 'fleet-keys' },
   ],
 };
 
@@ -160,10 +155,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
     t,
     resolvedDark,
     toggleQuickTheme,
-    uxPreviewState,
-    setUxPreviewState,
     currentUser,
-    switchUserAccount,
     cart,
     updateCartQuantity,
     removeFromCart,
@@ -206,24 +198,6 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
   const navItems = ROLE_NAVIGATION[currentUser.role] ?? ROLE_NAVIGATION.CLIENT;
   const unreadNotifCount = notificationsList.filter((n) => !n.isRead).length;
 
-  const handleRoleSwitchAndNavigate = (userKey: DemoUserKey) => {
-    if (import.meta.env.PROD) return;
-    const target = DEMO_USERS[userKey];
-    if (!target) return;
-    switchUserAccount(userKey);
-    const targetRole = target.role;
-    const defaultPaths: Record<UserRoleCode, string> = {
-      ADMIN: '/admin/dashboard',
-      CLIENT: '/client/dashboard',
-      FOURNISSEUR: '/fournisseur/dashboard',
-      TRANSPORTEUR: '/transporteur/dashboard',
-      COMPTABLE: '/comptable/dashboard',
-      SUPPORT: '/support/dashboard',
-      VISITEUR: '/',
-    };
-    navigate(defaultPaths[targetRole]);
-  };
-
   // Fil d'Ariane dynamique à partir de l'URL active
   const pathSegments = location.pathname.split('/').filter(Boolean);
   const breadcrumbItems = [
@@ -250,87 +224,6 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#071E21] text-slate-900 dark:text-slate-100">
       <ToastNotification toast={toastMessage} />
-
-      {/* BARRE DE SIMULATION MULTI-RÔLES (Désactivée en production) */}
-      {!import.meta.env.PROD && (
-        <div className="bg-[#062023] text-slate-200 border-b border-teal-800/80 px-4 py-2 text-xs">
-          <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#E85D22] text-white font-bold">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                SIMULATEUR RBAC V6.0
-              </span>
-              <span className="text-slate-400 hidden xl:inline">
-                Testez les 6 espaces métier + la double validation Admin :
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { key: 'ADMIN_1', label: 'Admin #1 (Karim)' },
-                  { key: 'ADMIN_2', label: 'Admin #2 (Sophie - 2x Approb.)' },
-                  { key: 'CLIENT', label: 'Client B2B' },
-                  { key: 'FOURNISSEUR', label: 'Fournisseur' },
-                  { key: 'TRANSPORTEUR', label: 'Transporteur' },
-                  { key: 'COMPTABLE', label: 'Comptable (Lecture Seule)' },
-                  { key: 'SUPPORT', label: 'Support' },
-                ] as const
-              ).map((u) => {
-                const active = currentUser.id === DEMO_USERS[u.key]?.id;
-                return (
-                  <button
-                    key={u.key}
-                    type="button"
-                    onClick={() => handleRoleSwitchAndNavigate(u.key)}
-                    className={`px-2.5 py-1 rounded-lg font-semibold transition-all ${
-                      active
-                        ? 'bg-[#E85D22] text-white shadow-sm ring-1 ring-orange-300'
-                        : 'bg-teal-950/90 hover:bg-teal-900 text-slate-300 border border-teal-800/70'
-                    }`}
-                  >
-                    {u.label}
-                  </button>
-                );
-              })}
-              <Link
-                to="/"
-                className="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 font-semibold"
-              >
-                Landing Public ↗
-              </Link>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* BANDEAU STATUT KYC (Composant 30 : KYCBanner) */}
-      {(currentUser.role === 'CLIENT' ||
-        currentUser.role === 'FOURNISSEUR' ||
-        currentUser.role === 'TRANSPORTEUR') && (
-        <div className="bg-gradient-to-r from-[#0B3438] via-[#12464B] to-[#0B3438] text-white px-4 py-2 border-b border-teal-700/60 text-xs">
-          <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <Icon3D name="customs-stamp" size="xs" />
-              <span className="font-semibold">{t('kyc.banner.submitted_in_time')}</span>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 font-mono">
-                Soumis à J+4 / Échéance J+7 protégée
-              </span>
-            </div>
-            <Link
-              to={
-                currentUser.role === 'CLIENT'
-                  ? '/client/kyc'
-                  : currentUser.role === 'FOURNISSEUR'
-                  ? '/fournisseur/kyc'
-                  : '/transporteur/kyc'
-              }
-              className="underline font-semibold text-orange-300 hover:text-orange-200"
-            >
-              Consulter mon dossier KYC chiffré →
-            </Link>
-          </div>
-        </div>
-      )}
 
       {/* BANDEAU LECTURE SEULE STAGE 3 POUR COMPTABLE */}
       {currentUser.role === 'COMPTABLE' && (
@@ -379,7 +272,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
           {/* Carte Profil & Session Unique Redis avec Avatar (#19) */}
           <div className="p-4 mx-3 my-3 rounded-2xl bg-slate-100/80 dark:bg-[#0D353A] border border-slate-200/80 dark:border-teal-700/50">
             <div className="flex items-center gap-3">
-              <Avatar initials={currentUser.avatarInitials} status="online" />
+              <Avatar initials={currentUser.avatarInitials} />
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-bold truncate">
                   {currentUser.firstName} {currentUser.lastName}
@@ -391,12 +284,14 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
             </div>
             <div className="mt-3 pt-2.5 border-t border-slate-200 dark:border-teal-800 flex items-center justify-between text-[11px]">
               <Badge variant="orange">{t(`role.${currentUser.role}`)}</Badge>
-              <span
-                className="font-mono text-emerald-700 dark:text-emerald-300 ltr-preserve"
-                title="Session unique active (Redis)"
-              >
-                ● {currentUser.activeSessionId}
-              </span>
+              {currentUser.activeSessionId && (
+                <span
+                  className="font-mono text-emerald-700 dark:text-emerald-300 ltr-preserve"
+                  title="Session authentifiée"
+                >
+                  ● {currentUser.activeSessionId}
+                </span>
+              )}
             </div>
           </div>
 
@@ -445,14 +340,6 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
                 <span>{t('common.ocr_studio')}</span>
               </Link>
               <Link
-                to="/room/room-01"
-                onClick={() => setMobileMenuOpen(false)}
-                className="group flex items-center gap-3 px-3 py-2 rounded-xl text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-900/50"
-              >
-                <Icon3D name="support" size="sm" />
-                <span>{t('common.room_active')}</span>
-              </Link>
-              <Link
                 to="/notifications"
                 onClick={() => setMobileMenuOpen(false)}
                 className="group flex items-center gap-3 px-3 py-2 rounded-xl text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-900/50"
@@ -469,7 +356,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
               to="/login"
               className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-teal-900/60"
             >
-              <LogOut className="w-4 h-4" />
+              <Lock className="w-4 h-4" />
               <span>{t('common.auth_portal')}</span>
             </Link>
           </div>
@@ -505,31 +392,8 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
                 </div>
               </div>
 
-              {/* Actions Topbar : Sélecteur d'État UX, Assistant IA, Dictée Vocale, FR/EN/AR, Thème, Panier Drawer, Notifications */}
+              {/* Actions Topbar : Assistant IA, Dictée Vocale, langue, thème, panier et notifications */}
               <div className="flex flex-wrap items-center gap-2">
-                {/* Sélecteur d'états UX (Normal / Skeleton / Vide / Erreur) */}
-                <div
-                  role="group"
-                  aria-label="Simulateur d'états UX"
-                  className="hidden xl:inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-teal-800 bg-slate-50 dark:bg-[#062023] px-2 py-1 text-[11px]"
-                >
-                  <Layers className="w-3.5 h-3.5 text-[#E85D22]" />
-                  {(['normal', 'loading', 'empty', 'error'] as UXPreviewState[]).map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => setUxPreviewState(st)}
-                      className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
-                        uxPreviewState === st
-                          ? 'bg-[#0B3438] text-white dark:bg-[#E85D22]'
-                          : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
-                      }`}
-                    >
-                      {t(`ux.state.${st}`)}
-                    </button>
-                  ))}
-                </div>
-
                 <Button
                   variant="secondary"
                   size="sm"
@@ -626,53 +490,10 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
             </div>
           </header>
 
-          {/* CONTENU DE LA PAGE AVEC FIL D'ARIANE & GESTION DES ÉTATS UX (Skeleton / EmptyState / Error) */}
+          {/* Contenu de la page avec fil d’Ariane */}
           <main className="flex-1 p-4 lg:p-8 max-w-[1600px] w-full mx-auto space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Breadcrumb items={breadcrumbItems} />
-              {uxPreviewState !== 'normal' && (
-                <button
-                  type="button"
-                  onClick={() => setUxPreviewState('normal')}
-                  className="text-xs font-bold text-[#E85D22] underline"
-                >
-                  Quitter le mode d’aperçu « {t(`ux.state.${uxPreviewState}`)} » →
-                </button>
-              )}
-            </div>
-
-            {uxPreviewState === 'loading' ? (
-              <div className="space-y-4">
-                <Skeleton rows={2} />
-                <Skeleton rows={5} />
-              </div>
-            ) : uxPreviewState === 'empty' ? (
-              <EmptyState
-                title="Aucune donnée disponible dans cet état de prévisualisation"
-                description="Cet écran démontre le composant EmptyState standardisé du Design System TradeLink V6.0 (Chapitre 5.1 #21)."
-                actionLabel="Restaurer les données actives"
-                onAction={() => setUxPreviewState('normal')}
-              />
-            ) : uxPreviewState === 'error' ? (
-              <div className="p-6 rounded-2xl bg-red-500/10 border border-red-500/30 text-red-900 dark:text-red-200 space-y-3">
-                <div className="flex items-center gap-3">
-                  <AlertTriangle className="w-6 h-6 text-red-500 shrink-0" />
-                  <div>
-                    <h3 className="text-base font-bold">
-                      Erreur de communication API simulée (Corrélation : corr-err-99201)
-                    </h3>
-                    <p className="text-xs opacity-80">
-                      Conformément au chapitre 9.20, aucun secret ni stack trace interne n’est exposé à l’utilisateur.
-                    </p>
-                  </div>
-                </div>
-                <Button size="sm" variant="primary" onClick={() => setUxPreviewState('normal')}>
-                  Réessayer & Recharger les données
-                </Button>
-              </div>
-            ) : (
-              children
-            )}
+            <Breadcrumb items={breadcrumbItems} />
+            {children}
           </main>
         </div>
       </div>
@@ -680,21 +501,13 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
       {/* BOUTONS FLOTTANTS COMPLÉMENTAIRES (WhatsApp, Dictée Vocale) */}
       <div className="fixed bottom-24 inset-inline-end-6 z-40 flex flex-col gap-2">
         {floatingButtons
-          .filter((fb) => fb.isEnabled && fb.code !== 'AI_ASSISTANT')
+          .filter((fb) => fb.isEnabled && fb.code === 'VOICE_DICTATION')
           .sort((a, b) => a.displayOrder - b.displayOrder)
           .map((fb) => (
             <button
               key={fb.id}
               type="button"
-              onClick={() => {
-                if (fb.code === 'AI_ASSISTANT') setAiDrawerOpen(true);
-                else if (fb.code === 'VOICE_DICTATION') setVoiceModalOpen(true);
-                else
-                  notifyToast(
-                    'Canal WhatsApp B2B ouvert (Consentement vérifié & Journalisé)',
-                    'success'
-                  );
-              }}
+              onClick={() => setVoiceModalOpen(true)}
               className="group flex items-center gap-2.5 ps-2.5 pe-4 py-2 rounded-2xl bg-white/95 dark:bg-[#0B3438]/95 text-slate-900 dark:text-white shadow-xl border border-slate-200 dark:border-teal-600/60 hover:border-[#E85D22] transition-all"
             >
               <Icon3D name={fb.icon3d} size="sm" />
@@ -837,20 +650,22 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
               </div>
 
               {/* Jauge de Quota et Rate Limit */}
-              <div className="space-y-1 pt-1 border-t border-slate-200 dark:border-teal-800/80">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-600 dark:text-teal-300">Quota Journalier de Jetons :</span>
-                  <span className="font-mono font-bold text-[#E85D22]">
-                    {aiQuota.dailyTokensConsumed.toLocaleString()} / {aiQuota.dailyTokensLimit.toLocaleString()} ({Math.min(100, Math.round((aiQuota.dailyTokensConsumed / aiQuota.dailyTokensLimit) * 100))}%)
-                  </span>
+              {!import.meta.env.PROD && (
+                <div className="space-y-1 pt-1 border-t border-slate-200 dark:border-teal-800/80">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-600 dark:text-teal-300">Quota Journalier de Jetons :</span>
+                    <span className="font-mono font-bold text-[#E85D22]">
+                      {aiQuota.dailyTokensConsumed.toLocaleString()} / {aiQuota.dailyTokensLimit.toLocaleString()} ({Math.min(100, Math.round((aiQuota.dailyTokensConsumed / aiQuota.dailyTokensLimit) * 100))}%)
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full bg-slate-200 dark:bg-black/40 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-[#E85D22] transition-all duration-300"
+                      style={{ width: `${Math.min(100, (aiQuota.dailyTokensConsumed / aiQuota.dailyTokensLimit) * 100)}%` }}
+                    />
+                  </div>
                 </div>
-                <div className="h-1.5 w-full bg-slate-200 dark:bg-black/40 rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-[#E85D22] transition-all duration-300"
-                    style={{ width: `${Math.min(100, (aiQuota.dailyTokensConsumed / aiQuota.dailyTokensLimit) * 100)}%` }}
-                  />
-                </div>
-              </div>
+              )}
 
               {/* Sélecteur de Fils de discussion */}
               {aiThreads.length > 1 && (
@@ -874,7 +689,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
 
             {/* Liste des messages de la conversation */}
             <div className="space-y-3.5 max-h-[calc(100vh-360px)] overflow-y-auto pe-1">
-              {activeThread.messages.map((m) => (
+              {activeThread ? activeThread.messages.map((m) => (
                 <div
                   key={m.id}
                   className={`p-3.5 rounded-2xl text-xs leading-relaxed ${
@@ -916,7 +731,11 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
                     </div>
                   )}
                 </div>
-              ))}
+              )) : (
+                <p className="rounded-xl bg-slate-100 p-3 text-xs text-slate-600 dark:bg-[#0E393E] dark:text-slate-300">
+                  {t('common.ai_empty_thread_notice')}
+                </p>
+              )}
               {isAiSending && (
                 <div className="p-3.5 rounded-2xl bg-slate-100 dark:bg-[#0E393E] text-slate-800 dark:text-slate-100 me-4 border border-slate-200 dark:border-teal-800 flex items-center gap-2 text-xs">
                   <div className="w-2 h-2 rounded-full bg-[#E85D22] animate-ping" />

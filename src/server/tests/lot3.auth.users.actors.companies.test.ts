@@ -7,6 +7,8 @@ import assert from 'assert';
 import { TradeLinkRepositoryStore, DatabaseStateSnapshot } from '../repositories/domain.repositories';
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
 import { ServerRequestContext, registerSingleActiveSession } from '../middlewares/errorAndSecurity.middleware';
+import { verifyJwtAccessToken } from '../../services/securityCrypto';
+import { loginWithMfa } from './helpers/authTestHelper';
 
 function buildTestContext(
   opts: Partial<ServerRequestContext> & { method: string; path: string }
@@ -489,6 +491,28 @@ async function runLot3AuthUsersActorsCompaniesTests() {
     assert.strictEqual(buyerEditComp.statusCode, 403);
     assert.strictEqual(buyerEditComp.body.error?.code, 'COMPANY_INTERNAL_PERMISSION_DENIED');
 
+    const bypassOwnerRoleRes = app.handleRequest(
+      buildTestContext({
+        method: 'PUT',
+        path: `/api/v1/companies/comp-atlas-01/members/${createdMember.memberId}/permissions`,
+        user: clientActor,
+        body: { internalRole: 'COMPANY_OWNER' },
+      })
+    );
+    assert.strictEqual(bypassOwnerRoleRes.statusCode, 400);
+    assert.strictEqual(bypassOwnerRoleRes.body.error?.code, 'COMPANY_OWNER_MUST_BE_TRANSFERRED');
+
+    const unauthorizedTransferRes = app.handleRequest(
+      buildTestContext({
+        method: 'PUT',
+        path: '/api/v1/companies/comp-atlas-01/ownership',
+        user: buyerMemberActor,
+        body: { newOwnerMemberId: createdMember.memberId },
+      })
+    );
+    assert.strictEqual(unauthorizedTransferRes.statusCode, 403);
+    assert.strictEqual(unauthorizedTransferRes.body.error?.code, 'COMPANY_INTERNAL_PERMISSION_DENIED');
+
     // 4.7 Protection du dernier propriétaire légal (COMPANY_OWNER) contre l'auto-suppression -> 400
     const removeOwnerAttempt = app.handleRequest(
       buildTestContext({
@@ -499,6 +523,105 @@ async function runLot3AuthUsersActorsCompaniesTests() {
     );
     assert.strictEqual(removeOwnerAttempt.statusCode, 400);
     assert.strictEqual(removeOwnerAttempt.body.error?.code, 'CANNOT_REMOVE_LAST_COMPANY_OWNER');
+
+    const transferOwnershipRes = app.handleRequest(
+      buildTestContext({
+        method: 'PUT',
+        path: '/api/v1/companies/comp-atlas-01/ownership',
+        user: clientActor,
+        body: { newOwnerMemberId: createdMember.memberId },
+      })
+    );
+    assert.strictEqual(transferOwnershipRes.statusCode, 200);
+    assert.strictEqual((transferOwnershipRes.body.data as any).ownerUserId, buyerMemberActor.id);
+    assert.strictEqual(
+      (transferOwnershipRes.body.data as any).members.find((member: any) => member.memberId === createdMember.memberId)
+        .internalRole,
+      'COMPANY_OWNER'
+    );
+    assert.strictEqual(
+      (transferOwnershipRes.body.data as any).members.find((member: any) => member.email === clientActor.email)
+        .internalRole,
+      'COMPANY_ADMIN'
+    );
+
+    const formerOwnerTransferRes = app.handleRequest(
+      buildTestContext({
+        method: 'PUT',
+        path: '/api/v1/companies/comp-atlas-01/ownership',
+        user: clientActor,
+        body: { newOwnerMemberId: 'mem-atlas-01' },
+      })
+    );
+    assert.strictEqual(formerOwnerTransferRes.statusCode, 403);
+    assert.strictEqual(formerOwnerTransferRes.body.error?.code, 'COMPANY_OWNERSHIP_TRANSFER_FORBIDDEN');
+
+    const suspendOwnerRes = app.handleRequest(
+      buildTestContext({
+        method: 'PATCH',
+        path: `/api/v1/companies/comp-atlas-01/members/${createdMember.memberId}/status`,
+        user: clientActor,
+        body: { status: 'SUSPENDED' },
+      })
+    );
+    assert.strictEqual(suspendOwnerRes.statusCode, 400);
+    assert.strictEqual(suspendOwnerRes.body.error?.code, 'COMPANY_OWNER_MUST_BE_TRANSFERRED');
+
+    const restoreOwnerRes = app.handleRequest(
+      buildTestContext({
+        method: 'PUT',
+        path: '/api/v1/companies/comp-atlas-01/ownership',
+        user: buyerMemberActor,
+        body: { newOwnerMemberId: 'mem-atlas-01' },
+      })
+    );
+    assert.strictEqual(restoreOwnerRes.statusCode, 200);
+
+    const suspendMemberRes = app.handleRequest(
+      buildTestContext({
+        method: 'PATCH',
+        path: `/api/v1/companies/comp-atlas-01/members/${createdMember.memberId}/status`,
+        user: clientActor,
+        body: { status: 'SUSPENDED' },
+      })
+    );
+    assert.strictEqual(suspendMemberRes.statusCode, 200);
+    assert.strictEqual((suspendMemberRes.body.data as any).status, 'SUSPENDED');
+
+    const reactivateMemberRes = app.handleRequest(
+      buildTestContext({
+        method: 'PATCH',
+        path: `/api/v1/companies/comp-atlas-01/members/${createdMember.memberId}/status`,
+        user: clientActor,
+        body: { status: 'ACTIVE' },
+      })
+    );
+    assert.strictEqual(reactivateMemberRes.statusCode, 200);
+    assert.strictEqual((reactivateMemberRes.body.data as any).status, 'ACTIVE');
+
+    const activateCompanyRes = app.handleRequest(
+      buildTestContext({
+        method: 'POST',
+        path: '/api/v1/companies/comp-atlas-01/activate',
+        user: clientActor,
+        body: {},
+      })
+    );
+    assert.strictEqual(activateCompanyRes.statusCode, 200);
+    const activeCompanyData = activateCompanyRes.body.data as any;
+    assert.strictEqual(activeCompanyData.company.id, 'comp-atlas-01');
+    assert.strictEqual(verifyJwtAccessToken(activeCompanyData.accessToken)?.organizationId, 'comp-atlas-01');
+
+    const crossCompanyActivationRes = app.handleRequest(
+      buildTestContext({
+        method: 'POST',
+        path: '/api/v1/companies/comp-eurotech-01/activate',
+        user: clientActor,
+        body: {},
+      })
+    );
+    assert.strictEqual(crossCompanyActivationRes.statusCode, 403);
+    assert.strictEqual(crossCompanyActivationRes.body.error?.code, 'COMPANY_ISOLATION_IDOR_VIOLATION');
 
     // Vérification de l'historique immuable de l'entreprise
     const historyRes = app.handleRequest(
@@ -563,8 +686,179 @@ async function runLot3AuthUsersActorsCompaniesTests() {
     console.log('  ✅ [LOT3-05] Espaces utilisateurs adaptés par acteur et synchronisation PostgreSQL 16 validés.');
   }
 
+  // ==========================================================================
+  // TEST 6 : APPARTENANCE À PLUSIEURS ORGANISATIONS SANS CHANGEMENT DE CONTEXTE IMPLICITE
+  // ==========================================================================
+  {
+    const multiOrgInviteRes = app.handleRequest(
+      buildTestContext({
+        method: 'POST',
+        path: '/api/v1/companies/comp-eurotech-01/invitations',
+        user: supplierActor,
+        body: {
+          invitedEmail: clientActor.email,
+          targetInternalRole: 'COMPANY_VIEWER',
+        },
+      })
+    );
+    assert.strictEqual(multiOrgInviteRes.statusCode, 201);
+    const { invitation: multiOrgInvitation, rawInvitationToken: multiOrgToken } = multiOrgInviteRes.body.data as any;
+
+    const multiOrgAcceptRes = app.handleRequest(
+      buildTestContext({
+        method: 'POST',
+        path: `/api/v1/companies/comp-eurotech-01/invitations/${multiOrgInvitation.id}/accept`,
+        user: clientActor,
+        body: { token: multiOrgToken },
+      })
+    );
+    assert.strictEqual(multiOrgAcceptRes.statusCode, 200);
+
+    await repo.syncToPostgresRelationalTables();
+    const restartedRepo = new TradeLinkRepositoryStore(initialSnapshot, true);
+    assert.strictEqual(await restartedRepo.reloadFromPostgresRelationalTables(), true);
+    const restartedApp = new TradeLinkApiApplication(restartedRepo);
+    const companiesAfterRestartRes = restartedApp.handleRequest(
+      buildTestContext({
+        method: 'GET',
+        path: '/api/v1/companies',
+        user: clientActor,
+      })
+    );
+    assert.strictEqual(companiesAfterRestartRes.statusCode, 200);
+    const companyIdsAfterRestart = (companiesAfterRestartRes.body.data as { id: string }[]).map((company) => company.id);
+    assert.ok(companyIdsAfterRestart.includes('comp-atlas-01'));
+    assert.ok(companyIdsAfterRestart.includes('comp-eurotech-01'));
+
+    const clientLoginAfterInvitation = loginWithMfa(restartedApp, {
+      email: clientActor.email,
+      password: 'ClientAtlas!2026',
+    });
+    assert.strictEqual(clientLoginAfterInvitation.user.organizationId, 'comp-atlas-01');
+    const activateSecondOrgRes = restartedApp.handleRequest(
+      buildTestContext({
+        method: 'POST',
+        path: '/api/v1/companies/comp-eurotech-01/activate',
+        user: clientLoginAfterInvitation.user,
+      })
+    );
+    assert.strictEqual(activateSecondOrgRes.statusCode, 200);
+    assert.strictEqual(
+      verifyJwtAccessToken((activateSecondOrgRes.body.data as any).accessToken)?.organizationId,
+      'comp-eurotech-01'
+    );
+    const switchedContext = verifyJwtAccessToken((activateSecondOrgRes.body.data as any).accessToken);
+    if (
+      !switchedContext?.sub ||
+      !switchedContext.email ||
+      !switchedContext.role ||
+      !switchedContext.sessionId ||
+      !switchedContext.companyName
+    ) {
+      throw new Error('L’activation doit retourner un contexte utilisateur complet.');
+    }
+    const switchedActor: NonNullable<ServerRequestContext['user']> = {
+      id: switchedContext.sub,
+      email: switchedContext.email,
+      role: switchedContext.role,
+      sessionId: switchedContext.sessionId,
+      companyName: switchedContext.companyName,
+      organizationId: switchedContext!.organizationId,
+      companyId: switchedContext!.companyId,
+      mfaVerified: switchedContext!.mfaVerified,
+    };
+    const switchedWorkspaceRes = restartedApp.handleRequest(
+      buildTestContext({
+        method: 'GET',
+        path: '/api/v1/workspace/me',
+        user: switchedActor,
+      })
+    );
+    assert.strictEqual(switchedWorkspaceRes.statusCode, 200);
+    assert.strictEqual((switchedWorkspaceRes.body.data as any).company.id, 'comp-eurotech-01');
+    console.log('  ✅ [LOT3-06] Invitation multi-organisation et changement explicite de contexte validés.');
+  }
+
+  // ==========================================================================
+  // TEST 7 : MISE À JOUR DE L’ADRESSE E-MAIL DANS TOUTES LES ADHÉSIONS
+  // ==========================================================================
+  {
+    const emailChangeRepo = new TradeLinkRepositoryStore(
+      {
+        ...initialSnapshot,
+        companyProfiles: repo.getCompanyProfiles(),
+      },
+      false
+    );
+    const emailChangeApp = new TradeLinkApiApplication(emailChangeRepo);
+    const authenticatedClient = loginWithMfa(emailChangeApp, {
+      email: clientActor.email,
+      password: 'ClientAtlas!2026',
+    });
+
+    const changeRequest = emailChangeApp.handleRequest(
+      buildTestContext({
+        method: 'POST',
+        path: '/api/v1/auth/change-email/request',
+        user: authenticatedClient.user,
+        body: {
+          newEmail: 's.mansouri.updated@atlas-import.ma',
+          currentPassword: 'ClientAtlas!2026',
+        },
+      })
+    );
+    assert.strictEqual(changeRequest.statusCode, 202);
+    const sandboxOtpCode = (changeRequest.body.data as { sandboxOtpCode?: string }).sandboxOtpCode;
+    assert.ok(sandboxOtpCode, 'Le code OTP sandbox doit être disponible pour la vérification d’intégration.');
+
+    const changeVerification = emailChangeApp.handleRequest(
+      buildTestContext({
+        method: 'POST',
+        path: '/api/v1/auth/change-email/verify',
+        user: authenticatedClient.user,
+        body: { code: sandboxOtpCode },
+      })
+    );
+    assert.strictEqual(changeVerification.statusCode, 200);
+    assert.strictEqual((changeVerification.body.data as { email: string }).email, 's.mansouri.updated@atlas-import.ma');
+    const refreshedActor = {
+      ...authenticatedClient.user,
+      email: 's.mansouri.updated@atlas-import.ma',
+    };
+
+    for (const companyId of ['comp-atlas-01', 'comp-eurotech-01']) {
+      const members = emailChangeApp.handleRequest(
+        buildTestContext({
+          method: 'GET',
+          path: `/api/v1/companies/${companyId}/members`,
+          user: refreshedActor,
+        })
+      );
+      assert.strictEqual(members.statusCode, 200);
+      const companyMembers = members.body.data as Array<{ userId: string; email: string }>;
+      assert.ok(
+        companyMembers.some(
+          (member) =>
+            member.userId === authenticatedClient.user.id &&
+            member.email === 's.mansouri.updated@atlas-import.ma'
+        ),
+        `L’adresse du membre doit être synchronisée dans ${companyId}: ${JSON.stringify(companyMembers)}`
+      );
+    }
+
+    const membershipUpdateAudit = emailChangeRepo
+      .getSnapshot()
+      .auditLogs.find(
+        (entry) =>
+          entry.action === 'AUTH_EMAIL_CHANGED' &&
+          entry.targetId === authenticatedClient.user.id
+      );
+    assert.ok(membershipUpdateAudit?.details.includes('2 adhésion(s)'));
+    console.log('  ✅ [LOT3-07] Changement d’e-mail synchronisé dans les deux adhésions organisationnelles.');
+  }
+
   console.log('\n================================================================================');
-  console.log('🎉 SUITE DE TESTS LOT 3 (COMPTES, ACTEURS & ENTREPRISES B2B) : 5/5 BLOCS RÉUSSIS !');
+  console.log('🎉 SUITE DE TESTS LOT 3 (COMPTES, ACTEURS & ENTREPRISES B2B) : 7/7 BLOCS RÉUSSIS !');
   console.log('================================================================================\n');
 }
 

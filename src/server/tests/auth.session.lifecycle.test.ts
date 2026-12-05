@@ -28,6 +28,7 @@ import {
   verifyJwtAccessToken,
 } from '../../services/securityCrypto';
 import {
+  registerSingleActiveSession,
   ServerRequestContext,
   ServerResponsePayload,
 } from '../middlewares/errorAndSecurity.middleware';
@@ -162,23 +163,68 @@ export function runAuthLifecycleTests(): {
       },
     });
 
+    const organizationsBeforeIndividualBuyer = repo.getSnapshot().organizations.length;
+    const individualBuyerReg = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/register',
+      correlationId: 'corr-reg-individual-client',
+      ipAddress: '196.200.10.13',
+      body: {
+        firstName: 'Nadia',
+        lastName: 'Amrani',
+        email: 'nadia.amrani@example.ma',
+        country: 'Maroc',
+        requestedRole: 'CLIENT',
+        password: 'SecurePasswordIndividual!2026',
+        termsAccepted: true,
+        privacyAccepted: true,
+      },
+    });
+    const individualKyc = repo.getSnapshot().kycDossiers.find(
+      (dossier) => dossier.userId === individualBuyerReg.body.data?.userId
+    );
+    const supplierWithoutOrganization = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/register',
+      correlationId: 'corr-reg-supplier-without-organization',
+      ipAddress: '196.200.10.14',
+      body: {
+        email: 'supplier.without.organization@example.ma',
+        country: 'Maroc',
+        requestedRole: 'FOURNISSEUR',
+        password: 'SecurePasswordSupplier!2026',
+        termsAccepted: true,
+        privacyAccepted: true,
+      },
+    });
+
+    const registeredAccounts = [clientReg, suppReg, transReg].map((registration) =>
+      repo.getSnapshot().kycDossiers.find((dossier) => dossier.userId === registration.body.data?.userId)
+    );
     const passed =
       clientReg.statusCode === 201 &&
       clientReg.body.data.role === 'VISITEUR' &&
       clientReg.body.data.requestedRole === 'CLIENT' &&
       clientReg.body.data.kycDaysRemaining === 7 &&
       clientReg.body.data.otpIssued === true &&
+      registeredAccounts.every((dossier) => dossier?.status === 'PENDING_SUBMISSION') &&
       suppReg.statusCode === 201 &&
       suppReg.body.data.requestedRole === 'FOURNISSEUR' &&
       transReg.statusCode === 201 &&
-      transReg.body.data.requestedRole === 'TRANSPORTEUR';
+      transReg.body.data.requestedRole === 'TRANSPORTEUR' &&
+      individualBuyerReg.statusCode === 201 &&
+      !individualBuyerReg.body.data.organizationId &&
+      repo.getSnapshot().organizations.length === organizationsBeforeIndividualBuyer &&
+      individualKyc?.companyName === 'Nadia Amrani' &&
+      supplierWithoutOrganization.statusCode === 400 &&
+      supplierWithoutOrganization.body.error?.code === 'ORGANIZATION_NAME_REQUIRED';
 
     results.push({
       testId: 'AUTH-01',
       title: 'Inscription des profils autorisés (Client, Fournisseur, Transporteur) avec Argon2id et orientation KYC J+7',
       passed,
       statusCode: clientReg.statusCode,
-      assertionSummary: `Client status=${clientReg.statusCode} (Role=${clientReg.body.data?.role}, KYC J+${clientReg.body.data?.kycDaysRemaining}) ; Fournisseur status=${suppReg.statusCode} ; Transporteur status=${transReg.statusCode}`,
+      assertionSummary: `Client status=${clientReg.statusCode} (Role=${clientReg.body.data?.role}, KYC J+${clientReg.body.data?.kycDaysRemaining}) ; Fournisseur status=${suppReg.statusCode} ; Transporteur status=${transReg.statusCode} ; Acheteur individuel sans organisation=${individualBuyerReg.statusCode} ; Fournisseur sans organisation=${supplierWithoutOrganization.statusCode} ; Dossiers KYC initiaux=${registeredAccounts.filter(Boolean).length}/3`,
     });
   }
 
@@ -353,20 +399,39 @@ export function runAuthLifecycleTests(): {
       },
     });
 
+    const visitorSessionId = 'sess-otp-pending-kyc';
+    const verifiedUser = goodCodeAttempt.body.data;
+    registerSingleActiveSession(verifiedUser.userId, visitorSessionId, true);
+    const businessMutation = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/products',
+      user: {
+        id: verifiedUser.userId,
+        email: verifiedUser.email,
+        role: verifiedUser.role,
+        sessionId: visitorSessionId,
+        companyName: 'Maghreb Tech Solutions',
+        mfaVerified: true,
+      },
+      body: {},
+    });
+
     const passed =
       badCodeAttempt.statusCode === 400 &&
       badCodeAttempt.body.error?.code === 'OTP_INVALID_CODE' &&
       goodCodeAttempt.statusCode === 200 &&
       goodCodeAttempt.body.data.emailVerified === true &&
-      goodCodeAttempt.body.data.role === 'CLIENT' &&
-      goodCodeAttempt.body.data.kycStatus === 'SUBMITTED';
+      goodCodeAttempt.body.data.role === 'VISITEUR' &&
+      goodCodeAttempt.body.data.kycStatus === 'SUBMITTED' &&
+      businessMutation.statusCode === 403 &&
+      businessMutation.body.error?.code === 'VISITOR_ACCOUNT_PENDING_APPROVAL';
 
     results.push({
       testId: 'AUTH-04',
-      title: 'Vérification de l’email par code OTP (Quota décrémenté, promotion Visiteur -> Client & KYC: SUBMITTED)',
+      title: 'Vérification OTP sans attribution du rôle métier avant validation KYC',
       passed,
       statusCode: goodCodeAttempt.statusCode,
-      assertionSummary: `Mauvais code=${badCodeAttempt.statusCode} (${badCodeAttempt.body.error?.message}) ; Bon code=${goodCodeAttempt.statusCode} (role=${goodCodeAttempt.body.data?.role}, KYC=${goodCodeAttempt.body.data?.kycStatus})`,
+      assertionSummary: `Mauvais code=${badCodeAttempt.statusCode} ; Bon code=${goodCodeAttempt.statusCode} (role=${verifiedUser.role}, KYC=${verifiedUser.kycStatus}) ; Mutation métier=${businessMutation.statusCode}`,
     });
   }
 
@@ -506,9 +571,22 @@ export function runAuthLifecycleTests(): {
   // --------------------------------------------------------------------------
   // TEST 07 : Protection anti-Brute-Force (Lockout 15 min après 5 échecs & traçage LoginAttempt)
   // --------------------------------------------------------------------------
+  // TEST 07 : Protection anti-Brute-Force — Gel permanent après 3 erreurs consécutives (LOT 3)
+  // --------------------------------------------------------------------------
   {
+    const trustedLogin = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      correlationId: 'corr-bf-trusted-login',
+      ipAddress: '203.0.113.50',
+      body: {
+        email: 's.mansouri@atlas-import.ma',
+        password: 'ClientAtlas!2026',
+      },
+    });
     let lastBadStatus = 0;
-    for (let i = 1; i <= 4; i++) {
+    // 2 premières erreurs → 401 avec message de décompte
+    for (let i = 1; i <= 2; i++) {
       const badAttempt = makeReq(app, {
         method: 'POST',
         path: '/api/v1/auth/login',
@@ -522,17 +600,19 @@ export function runAuthLifecycleTests(): {
       lastBadStatus = badAttempt.statusCode;
     }
 
-    const fifthAttempt = makeReq(app, {
+    // 3e erreur → gel permanent (403 AUTH_ACCOUNT_FROZEN)
+    const thirdAttempt = makeReq(app, {
       method: 'POST',
       path: '/api/v1/auth/login',
-      correlationId: 'corr-bf-5',
+      correlationId: 'corr-bf-3',
       ipAddress: '203.0.113.50',
       body: {
         email: 's.mansouri@atlas-import.ma',
-        password: 'WrongPassword#5',
+        password: 'WrongPassword#3',
       },
     });
 
+    // Tentative avec bon mot de passe sur compte gelé → toujours 403
     const lockedGoodAttempt = makeReq(app, {
       method: 'POST',
       path: '/api/v1/auth/login',
@@ -547,18 +627,20 @@ export function runAuthLifecycleTests(): {
     const recentAttempts = repo.getRecentFailedLoginAttempts('s.mansouri@atlas-import.ma', 15);
 
     const passed =
+      trustedLogin.statusCode === 200 &&
       lastBadStatus === 401 &&
-      fifthAttempt.statusCode === 429 &&
-      fifthAttempt.body.error?.code === 'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE' &&
-      lockedGoodAttempt.statusCode === 429 &&
-      recentAttempts.length >= 5;
+      thirdAttempt.statusCode === 403 &&
+      thirdAttempt.body.error?.code === 'AUTH_ACCOUNT_FROZEN' &&
+      lockedGoodAttempt.statusCode === 403 &&
+      lockedGoodAttempt.body.error?.code === 'AUTH_ACCOUNT_FROZEN' &&
+      recentAttempts.length >= 3;
 
     results.push({
       testId: 'AUTH-07',
-      title: 'Protection anti-Brute-Force (Lockout 15 min après 5 échecs consécutifs, blocage 429 et traçage LoginAttempt)',
+      title: 'Protection anti-Brute-Force (Gel permanent après 3 erreurs consécutives, blocage 403 et traçage LoginAttempt)',
       passed,
-      statusCode: fifthAttempt.statusCode,
-      assertionSummary: `Tentative 4=401 ; Tentative 5=${fifthAttempt.statusCode} (${fifthAttempt.body.error?.code}) ; Bon mdp verrouillé=${lockedGoodAttempt.statusCode} ; Tentatives tracées en base=${recentAttempts.length}`,
+      statusCode: thirdAttempt.statusCode,
+      assertionSummary: `Tentative 2=401 ; Tentative 3=${thirdAttempt.statusCode} (${thirdAttempt.body.error?.code}) ; Bon mdp verrouillé=${lockedGoodAttempt.statusCode} ; Tentatives tracées en base=${recentAttempts.length}`,
     });
   }
 
@@ -1050,6 +1132,128 @@ export function runAuthLifecycleTests(): {
       passed,
       statusCode: 200,
       assertionSummary: `Suspension=200 ; Connexion compte suspendu=${suspendedLoginAttempt.statusCode} (${suspendedLoginAttempt.body.error?.code}) ; Réactivation=200 ; CSRF header=${csrfRes.headers['X-CSRF-Token']?.slice(0, 15)}... ; Redirection=${redirectRes.body.data?.targetPath}`,
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // TEST 15 : Changement d’adresse e-mail authentifié et confirmé par OTP
+  // --------------------------------------------------------------------------
+  {
+    const registration = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/register',
+      correlationId: 'corr-email-change-register',
+      ipAddress: '196.200.10.100',
+      body: {
+        firstName: 'Salma',
+        lastName: 'Idrissi',
+        companyName: 'Idrissi Trading SARL',
+        email: 'salma.idrissi@idrissi-trading.ma',
+        country: 'Maroc',
+        requestedRole: 'CLIENT',
+        password: 'EmailChangePassword!2026',
+        termsAccepted: true,
+        privacyAccepted: true,
+      },
+    });
+    const emailVerified = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/verify-email',
+      correlationId: 'corr-email-change-verify-registration',
+      ipAddress: '196.200.10.100',
+      body: {
+        email: 'salma.idrissi@idrissi-trading.ma',
+        code: registration.body.data.sandboxOtpCode,
+      },
+    });
+    const sessionId = 'sess-authenticated-email-change';
+    const actor = {
+      id: emailVerified.body.data.userId,
+      email: emailVerified.body.data.email,
+      role: emailVerified.body.data.role as UserRoleCode,
+      sessionId,
+      companyName: emailVerified.body.data.companyName,
+      mfaVerified: true,
+    };
+    registerSingleActiveSession(actor.id, sessionId, true);
+
+    const wrongPassword = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/change-email/request',
+      correlationId: 'corr-email-change-wrong-password',
+      ipAddress: '196.200.10.100',
+      user: actor,
+      body: { newEmail: 'salma.new@example.ma', currentPassword: 'wrong-password' },
+    });
+    const duplicateEmail = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/change-email/request',
+      correlationId: 'corr-email-change-duplicate',
+      ipAddress: '196.200.10.100',
+      user: actor,
+      body: { newEmail: 'k.benali@tradelink-global.com', currentPassword: 'EmailChangePassword!2026' },
+    });
+    const requested = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/change-email/request',
+      correlationId: 'corr-email-change-request',
+      ipAddress: '196.200.10.100',
+      user: actor,
+      body: { newEmail: 'salma.new@example.ma', currentPassword: 'EmailChangePassword!2026' },
+    });
+    const invalidCode = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/change-email/verify',
+      correlationId: 'corr-email-change-invalid-code',
+      ipAddress: '196.200.10.100',
+      user: actor,
+      body: { code: '000000' },
+    });
+    const confirmed = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/change-email/verify',
+      correlationId: 'corr-email-change-confirm',
+      ipAddress: '196.200.10.100',
+      user: actor,
+      body: { code: requested.body.data.sandboxOtpCode },
+    });
+    const newAddressLogin = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      correlationId: 'corr-email-change-new-login',
+      ipAddress: '196.200.10.101',
+      body: { email: 'salma.new@example.ma', password: 'EmailChangePassword!2026' },
+    });
+    const oldAddressLogin = makeReq(app, {
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      correlationId: 'corr-email-change-old-login',
+      ipAddress: '196.200.10.102',
+      body: { email: 'salma.idrissi@idrissi-trading.ma', password: 'EmailChangePassword!2026' },
+    });
+    const auditEntries = repo.getSnapshot().auditLogs.filter(
+      (entry) => entry.action === 'AUTH_EMAIL_CHANGED' && entry.targetId === actor.id
+    );
+    const passed =
+      registration.statusCode === 201 &&
+      emailVerified.statusCode === 200 &&
+      wrongPassword.statusCode === 401 &&
+      duplicateEmail.statusCode === 409 &&
+      requested.statusCode === 202 &&
+      invalidCode.statusCode === 400 &&
+      confirmed.statusCode === 200 &&
+      confirmed.body.data.email === 'salma.new@example.ma' &&
+      Boolean(confirmed.headers['Set-Cookie']) &&
+      newAddressLogin.statusCode === 200 &&
+      oldAddressLogin.statusCode === 401 &&
+      auditEntries.length === 1;
+
+    results.push({
+      testId: 'AUTH-15',
+      title: 'Changement d’adresse e-mail avec mot de passe actuel et vérification OTP à usage unique',
+      passed,
+      statusCode: confirmed.statusCode,
+      assertionSummary: `Mot de passe incorrect=${wrongPassword.statusCode} ; adresse déjà utilisée=${duplicateEmail.statusCode} ; demande=${requested.statusCode} ; mauvais OTP=${invalidCode.statusCode} ; confirmation=${confirmed.statusCode} ; nouvelle adresse login=${newAddressLogin.statusCode} ; ancienne adresse login=${oldAddressLogin.statusCode}`,
     });
   }
 

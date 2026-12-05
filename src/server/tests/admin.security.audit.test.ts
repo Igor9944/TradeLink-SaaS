@@ -109,8 +109,8 @@ function createInitialTestDatabase(): DatabaseStateSnapshot {
         supplierId: 'usr-supp-sec-01',
         supplierName: 'EuroTech Industrial GmbH',
         category: 'Capteurs & IoT',
-        name: { fr: 'Capteur Température PT100', en: 'PT100 Sensor', ar: 'مستشعر حرارة' },
-        description: { fr: 'Sonde industrielle classe A', en: 'Industrial probe', ar: 'مسبار صناعي' },
+        name: { fr: 'Capteur Température PT100', en: 'PT100 Sensor', ar: 'مستشعر حرارة', es: 'pt100 sensor' },
+        description: { fr: 'Sonde industrielle classe A', en: 'Industrial probe', ar: 'مسبار صناعي', es: 'industrial sonda' },
         unitPrice: '145.00',
         currency: 'EUR',
         taxRate: '20.0',
@@ -533,11 +533,11 @@ export async function runAdminSecurityAuditTestSuite() {
 
   // 6A. Détection force brute (5 échecs consécutifs)
   const suspiciousAttempts: LoginAttemptRecord[] = [
-    { id: 'att-1', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: '2026-11-19 10:00:00', userAgent: 'curl/8.0', correlationId: 'c1' },
-    { id: 'att-2', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: '2026-11-19 10:01:00', userAgent: 'curl/8.0', correlationId: 'c2' },
-    { id: 'att-3', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: '2026-11-19 10:02:00', userAgent: 'curl/8.0', correlationId: 'c3' },
-    { id: 'att-4', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: '2026-11-19 10:03:00', userAgent: 'curl/8.0', correlationId: 'c4' },
-    { id: 'att-5', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: '2026-11-19 10:04:00', userAgent: 'curl/8.0', correlationId: 'c5' },
+    { id: 'att-1', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: new Date(Date.now() - 5 * 60_000).toISOString(), userAgent: 'curl/8.0', correlationId: 'c1' },
+    { id: 'att-2', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: new Date(Date.now() - 4 * 60_000).toISOString(), userAgent: 'curl/8.0', correlationId: 'c2' },
+    { id: 'att-3', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: new Date(Date.now() - 3 * 60_000).toISOString(), userAgent: 'curl/8.0', correlationId: 'c3' },
+    { id: 'att-4', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: new Date(Date.now() - 2 * 60_000).toISOString(), userAgent: 'curl/8.0', correlationId: 'c4' },
+    { id: 'att-5', emailAttempted: 'victim@tradelink-saas.com', ipAddress: '198.51.100.42', isSuccess: false, attemptedAt: new Date(Date.now() - 60_000).toISOString(), userAgent: 'curl/8.0', correlationId: 'c5' },
   ];
 
   // Audit log avec action refusée (simulation IDOR)
@@ -588,6 +588,25 @@ export async function runAdminSecurityAuditTestSuite() {
 
   const kmsAlert = detectedAlerts.find((a) => a.type === 'SECRET_ROTATION_DUE');
   assert(kmsAlert !== undefined, 'Alerte SECRET_ROTATION_DUE détectée pour clé arrivant à échéance');
+
+  const genericDeniedAlert = detectSecurityAnomalies({
+    loginAttempts: [],
+    auditLogs: [{
+      ...deniedAuditLogs[0],
+      action: 'GENERIC_PERMISSION_DENIED',
+      details: 'Une permission a été refusée.',
+    }],
+  });
+  assert(!genericDeniedAlert.some((alert) => alert.type === 'IDOR_ATTEMPT'), 'Un refus RBAC générique n’est pas faussement classé IDOR');
+
+  const staleBruteForceAlert = detectSecurityAnomalies({
+    loginAttempts: suspiciousAttempts.map((attempt) => ({
+      ...attempt,
+      attemptedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    })),
+    auditLogs: [],
+  });
+  assert(!staleBruteForceAlert.some((alert) => alert.type === 'BRUTE_FORCE_ATTEMPT'), 'Les échecs hors fenêtre de 15 minutes ne créent pas d’alerte brute force');
 
   console.log('  -> [PASS] Détection automatique des 3 types d\'anomalies de sécurité validée.\n');
   passedTests++;
@@ -694,6 +713,26 @@ export async function runAdminSecurityAuditTestSuite() {
   console.log('TEST 11 : [PROMPT-15-16-HTTP] Contrôleurs API REST (Imports 12 étapes, Sandbox, KMS, Sécurité)...');
 
   const store = new TradeLinkRepositoryStore(createInitialTestDatabase());
+  store.addAuditLog({
+    id: 'audit-sanitize-test',
+    timestamp: new Date().toISOString(),
+    actorName: 'admin@example.test',
+    actorRole: 'ADMIN',
+    actorId: 'usr-admin-sec-01',
+    organizationId: 'org-tradelink-hq',
+    action: 'AUDIT_SANITIZATION_TEST',
+    targetType: 'AuditLog',
+    targetId: 'audit-sanitize-test',
+    result: 'SUCCESS',
+    correlationId: 'corr-sanitize-test',
+    ipAddress: '127.0.0.1',
+    details: 'token=TEST_ONLY password=PLACEHOLDER',
+  });
+  const sanitizedLog = store.listAuditLogs().find((entry) => entry.id === 'audit-sanitize-test');
+  assert(sanitizedLog !== undefined, 'Le journal de test est conservé');
+  if (!sanitizedLog) throw new Error('Le journal de test est manquant.');
+  assert(sanitizedLog.details.includes('[REDACTED]') && !sanitizedLog.details.includes('TEST_ONLY'), 'Les champs sensibles sont expurgés avant conservation');
+  assert(sanitizedLog.ipAddress === 'NOT_COLLECTED', 'Une adresse loopback fixée ne se présente pas comme une IP source');
   const app = new TradeLinkApiApplication(store);
 
   // Helper pour simuler requêtes API
@@ -817,6 +856,51 @@ export async function runAdminSecurityAuditTestSuite() {
   assert(exportApiRes.statusCode === 200, 'POST /api/v1/export retourne 200');
   assert(Boolean((exportApiRes.body.data as any).sha256), 'SHA-256 certifié dans la réponse d\'export');
 
+  // 11K-bis. Journal d’audit paginé, filtrable et réservé aux Admins MFA
+  const auditListRes = await apiCall({
+    method: 'GET',
+    path: '/api/v1/admin/audit/logs',
+    user: ADMIN_1_USER,
+    query: { page: '1', limit: '1' },
+  });
+  assert(auditListRes.statusCode === 200, 'GET /api/v1/admin/audit/logs retourne 200');
+  const auditPage = auditListRes.body.data as { events: AuditLogRecord[]; pagination: { total: number; limit: number } };
+  assert(auditPage.events.length === 1 && auditPage.pagination.limit === 1, 'Pagination serveur appliquée avant la réponse');
+  assert(auditPage.pagination.total >= 2, 'Total des événements calculé avant pagination');
+  const scopedAuditRes = await apiCall({
+    method: 'GET',
+    path: '/api/v1/admin/audit/logs',
+    user: ADMIN_1_USER,
+    query: { organizationId: 'org-tradelink-hq' },
+  });
+  assert(
+    (scopedAuditRes.body.data as { events: AuditLogRecord[] }).events.every((event) => event.organizationId === 'org-tradelink-hq'),
+    'Le filtre organisation est appliqué côté serveur'
+  );
+  const auditDetailRes = await apiCall({
+    method: 'GET',
+    path: `/api/v1/admin/audit/logs/${encodeURIComponent(auditPage.events[0].id)}`,
+    user: ADMIN_1_USER,
+  });
+  assert(auditDetailRes.statusCode === 200, 'Le détail d’un événement existant est accessible côté serveur');
+
+  const auditSummaryRes = await apiCall({
+    method: 'GET',
+    path: '/api/v1/admin/audit/summary',
+    user: ADMIN_1_USER,
+  });
+  assert(auditSummaryRes.statusCode === 200, 'GET /api/v1/admin/audit/summary retourne 200');
+  assert((auditSummaryRes.body.data as any).total >= 2, 'Les indicateurs sont dérivés des événements du dépôt');
+
+  const auditExportRes = await apiCall({
+    method: 'GET',
+    path: '/api/v1/admin/audit/export',
+    user: ADMIN_1_USER,
+    query: { format: 'CSV' },
+  });
+  assert(auditExportRes.statusCode === 200, 'Export d’audit autorisé pour un Admin MFA');
+  assert(Boolean((auditExportRes.body.data as any).sha256), 'L’export d’audit est accompagné de son empreinte');
+
   // 11L. Centre de Sécurité : Alertes
   const alertsRes = await apiCall({
     method: 'GET',
@@ -842,6 +926,16 @@ export async function runAdminSecurityAuditTestSuite() {
   });
   assert(verifyChainRes.statusCode === 200, 'GET /api/v1/admin/security/audit/verify-chain retourne 200');
   assert((verifyChainRes.body.data as any).isChainIntact === true, 'Chaîne d’audit intacte via API');
+  assert((verifyChainRes.body.data as any).verificationMode === 'RECOMPUTED_VIEW', 'La vérification précise qu’elle recalcule le snapshot courant');
+  const auditCountBeforeLegacyVerification = store.listAuditLogs().length;
+  const legacyVerifyChainRes = await apiCall({
+    method: 'GET',
+    path: '/api/v1/admin/audit/chain-verify',
+    user: ADMIN_1_USER,
+  });
+  assert(legacyVerifyChainRes.statusCode === 200, 'La route historique de vérification reste disponible');
+  assert((legacyVerifyChainRes.body.data as any).verificationMode === 'RECOMPUTED_VIEW', 'La route historique ne revendique pas une immutabilité historique');
+  assert(store.listAuditLogs().length === auditCountBeforeLegacyVerification, 'La vérification ne crée pas un faux événement d’audit');
 
   // 11O. Protection RBAC : Rejet d'un utilisateur non authentifié (401)
   const unauthRes = await apiCall({
@@ -858,6 +952,33 @@ export async function runAdminSecurityAuditTestSuite() {
     user: CLIENT_USER,
   });
   assert(clientForbiddenRes.statusCode === 403, 'Accès client aux alertes de sécurité rejeté avec code 403');
+  const clientAuditRes = await apiCall({
+    method: 'GET',
+    path: '/api/v1/admin/audit/logs',
+    user: CLIENT_USER,
+  });
+  assert(clientAuditRes.statusCode === 403, 'Accès client au journal d’audit rejeté avec code 403');
+  for (let index = 0; index < 10_001; index += 1) {
+    store.addAuditLog({
+      id: `audit-export-limit-${index}`,
+      timestamp: new Date().toISOString(),
+      actorName: ADMIN_1_USER.email,
+      actorRole: 'ADMIN',
+      action: 'TEST_EXPORT_LIMIT',
+      targetType: 'AuditExport',
+      targetId: String(index),
+      result: 'SUCCESS',
+      correlationId: `corr-export-limit-${index}`,
+      ipAddress: 'NOT_COLLECTED',
+      details: 'Test export row limit',
+    });
+  }
+  const oversizedExportRes = await apiCall({
+    method: 'GET',
+    path: '/api/v1/admin/audit/export',
+    user: ADMIN_1_USER,
+  });
+  assert(oversizedExportRes.statusCode === 413, 'L’export trop volumineux est rejeté avec une limite explicite');
 
   console.log('  -> [PASS] Intégration End-to-End Contrôleurs et Sécurité RBAC 100% validées.\n');
   passedTests++;

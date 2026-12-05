@@ -4,7 +4,7 @@
 // 9 PILIERS :
 // 1. Tableau de bord (Livraisons à accepter, affectées, collectes, en cours, terminées, incidents, revenus, KPIs)
 // 2. Gestion des missions (Missions disponibles, détails expédition, acceptation/refus motivé, chauffeurs, véhicules)
-// 3. Suivi des livraisons & Opérations terrain (Carte GPS, waypoints, stepper tactile, confirmation collecte/livraison, POD, signature tactile)
+// 3. Suivi des livraisons & opérations terrain (événements, étapes, collecte/livraison et POD)
 // 4. Gestion des incidents (Retard, adresse, colis abîmé, client absent, déclaration rapide, photos, suivi résolution)
 // 5. Gestion documentaire (Bons de transport, e-CMR, EUR.1, POD signées, export PDF/JSON)
 // 6. Communication & Urgences (Messagerie autorisée, alertes météo/port, boutons d'appel direct quai/transitaire)
@@ -15,7 +15,7 @@
 // ISOLATION DES DONNÉES : Strict Anti-IDOR (carrierId === currentUser.id)
 // ============================================================================
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   Truck,
@@ -25,7 +25,6 @@ import {
   MapPin,
   FileText,
   DollarSign,
-  Camera,
   PenTool,
   Mic,
   MicOff,
@@ -37,15 +36,13 @@ import {
   Navigation,
   Check,
   X,
-  Compass,
   AlertOctagon,
   PhoneCall,
   UserCheck,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
-import { formatCurrency, downloadDataExport } from '../i18n/translations';
+import { downloadDataExport } from '../i18n/translations';
 import { ActorKycWorkspaceView } from '../components/kyc/KycModuleViews';
-import { InteractiveLogisticsMap } from '../components/logistics/InteractiveLogisticsMap';
 import {
   Badge,
   Button,
@@ -55,12 +52,14 @@ import {
   SearchBar,
 } from '../components/ui/DesignSystem';
 import { VoiceDictationButton } from '../components/voice/VoiceDictationButton';
+import { CompanyManagementPanel } from '../components/company/CompanyManagementPanel';
 import { ThemeMode } from '../types';
 import {
   ProofOfDeliveryData,
   VehicleRecord,
-  RouteWaypoint,
 } from '../services/logisticsEngine';
+import { logisticsApi } from '../services/logisticsApi';
+import type { LogisticsTrackingEvent } from '../services/logisticsApi';
 
 export const CarrierWorkspacePage: React.FC<{
   section:
@@ -73,6 +72,10 @@ export const CarrierWorkspacePage: React.FC<{
     | 'documents'
     | 'incidents'
     | 'communication'
+    | 'messagerie'
+    | 'entreprise'
+    | 'notifications'
+    | 'support'
     | 'assistant-ia'
     | 'room-live'
     | 'parametres';
@@ -89,7 +92,6 @@ export const CarrierWorkspacePage: React.FC<{
     reportIncident,
     vehicles,
     missions,
-    waypoints,
     respondToMission,
     recordProofOfDelivery,
     addVehicle,
@@ -130,6 +132,11 @@ export const CarrierWorkspacePage: React.FC<{
     );
   }, [incidents, myShipments, currentUser.id, currentUser.role]);
 
+  const myVehicles = useMemo(
+    () => vehicles.filter((vehicle) => vehicle.carrierId === currentUser.id || currentUser.role === 'ADMIN'),
+    [vehicles, currentUser.id, currentUser.role]
+  );
+
   // --------------------------------------------------------------------------
   // ÉTATS DE FILTRAGE & RECHERCHE
   // --------------------------------------------------------------------------
@@ -139,21 +146,21 @@ export const CarrierWorkspacePage: React.FC<{
   // --------------------------------------------------------------------------
   // SÉLECTION DE LA MISSION ET EXPÉDITION COURANTE
   // --------------------------------------------------------------------------
-  const selectedShipment = useMemo(() => {
-    return (
-      myShipments.find((s) => s.id === params.id || s.trackingNumber === params.id) ??
-      myShipments[0] ??
-      shipments[0]
-    );
-  }, [myShipments, shipments, params.id]);
-
   const selectedMission = useMemo(() => {
-    return (
-      myMissions.find((m) => m.id === params.id || m.orderId === selectedShipment?.orderId) ??
-      myMissions[0] ??
-      missions[0]
-    );
-  }, [myMissions, missions, selectedShipment, params.id]);
+    return myMissions.find((m) => m.id === params.id);
+  }, [myMissions, params.id]);
+
+  const selectedShipment = useMemo(
+    () =>
+      myShipments.find((s) => s.id === params.id || s.trackingNumber === params.id) ??
+      (section === 'expeditions'
+        ? myShipments[0]
+        : selectedMission
+          ? myShipments.find((s) => s.orderId === selectedMission.orderId)
+          : undefined),
+    [myShipments, params.id, section, selectedMission]
+  );
+  const [trackingEvents, setTrackingEvents] = useState<LogisticsTrackingEvent[]>([]);
 
   // --------------------------------------------------------------------------
   // MODALES & ACTIONS TERRAIN
@@ -161,37 +168,62 @@ export const CarrierWorkspacePage: React.FC<{
   // 1. Refus motivé
   const [refusalModalOpen, setRefusalModalOpen] = useState(false);
   const [refusalMissionId, setRefusalMissionId] = useState<string | null>(null);
-  const [refusalReason, setRefusalReason] = useState('Indisponibilité temporaire de semi-remorque frigorifique ATP FRC');
+  const [refusalReason, setRefusalReason] = useState('');
 
   // 2. Acceptation avec affectation véhicule et chauffeur
   const [acceptModalOpen, setAcceptModalOpen] = useState(false);
   const [acceptMissionId, setAcceptMissionId] = useState<string | null>(null);
-  const [selectedVehicleId, setSelectedVehicleId] = useState<string>(vehicles[0]?.id || 'veh-01');
-  const [selectedDriverName, setSelectedDriverName] = useState<string>('Karim Benjelloun (Permis EC - ADR)');
+  const [selectedVehicleId, setSelectedVehicleId] = useState<string>('');
+  const [selectedDriverName, setSelectedDriverName] = useState<string>('');
 
   // 3. Preuve de livraison électronique (POD) avec signature
   const [podModalOpen, setPodModalOpen] = useState(false);
-  const [podRecipientName, setPodRecipientName] = useState('Youssef Berrada');
-  const [podRecipientIdDoc, setPodRecipientIdDoc] = useState('CIN BK-994102 / Quai B Atlas');
-  const [podNotes, setPodNotes] = useState('Palettes réceptionnées sans réserve, scellé douanier #MA-98214 intact, température caisse +3.6°C.');
-  const [podPhotoAttached, setPodPhotoAttached] = useState(true);
+  const [podRecipientName, setPodRecipientName] = useState('');
+  const [podRecipientIdDoc, setPodRecipientIdDoc] = useState('');
+  const [podNotes, setPodNotes] = useState('');
+  const [signaturePoints, setSignaturePoints] = useState<Array<{ x: number; y: number }>>([]);
+  const [incidentResolutionNotes, setIncidentResolutionNotes] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    setTrackingEvents([]);
+    if (section !== 'expeditions' || !selectedShipment) return;
+
+    logisticsApi
+      .getShipmentTracking(selectedShipment.id)
+      .then((result) => {
+        if (!cancelled) setTrackingEvents(result.events);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          notifyToast(
+            error instanceof Error ? error.message : 'Impossible de charger l’historique logistique.',
+            'error'
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [section, selectedShipment?.id, notifyToast]);
 
   // 4. Déclaration rapide d'incident
   const [incidentModalOpen, setIncidentModalOpen] = useState(false);
-  const [incType, setIncType] = useState('Ralentissement au contrôle scanner Tanger Med');
+  const [incType, setIncType] = useState('');
   const [incSeverity, setIncSeverity] = useState<'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL'>('MEDIUM');
-  const [incDesc, setIncDesc] = useState('Inspection douanière approfondie des palettes frigorifiques en cours au portique scanner.');
+  const [incDesc, setIncDesc] = useState('');
 
   // 5. Ajout de véhicule à la flotte
   const [addVehicleModalOpen, setAddVehicleModalOpen] = useState(false);
-  const [newPlate, setNewPlate] = useState('14920-B-1');
-  const [newModel, setNewModel] = useState('Scania 540 S Highline Frigo');
+  const [newPlate, setNewPlate] = useState('');
+  const [newModel, setNewModel] = useState('');
   const [newType, setNewType] = useState<VehicleRecord['vehicleType']>('REEFER_ATP_FRIGO');
-  const [newCapacityKg, setNewCapacityKg] = useState(25000);
+  const [newCapacityKg, setNewCapacityKg] = useState(0);
 
   // 6. Room Live logistique
-  const [roomTitle, setRoomTitle] = useState('Coordination Transit Port Tanger Med & Quai Zenata');
-  const [roomScheduledAt, setRoomScheduledAt] = useState('2026-11-20 14:30');
+  const [roomTitle, setRoomTitle] = useState('');
+  const [roomScheduledAt, setRoomScheduledAt] = useState('');
 
   // --------------------------------------------------------------------------
   // STATISTIQUES OPÉRATIONNELLES FLOTTE & REVENUS
@@ -200,9 +232,9 @@ export const CarrierWorkspacePage: React.FC<{
     const offeredCount = myMissions.filter((m) => m.status === 'OFFERED').length;
     const acceptedCount = myMissions.filter((m) => m.status === 'ACCEPTED').length;
     const activeCount = myMissions.filter((m) => m.status === 'STARTED').length;
-    const completedCount = myMissions.filter((m) => m.status === 'COMPLETED').length;
+    const completedCount = myShipments.filter((s) => s.status === 'DELIVERED').length;
     const activeIncidents = myIncidents.filter((i) => i.status !== 'RESOLVED').length;
-    const totalFreightRevenue = (completedCount * 1850) + (activeCount * 1200);
+    const failedCount = myShipments.filter((s) => s.status === 'FAILED').length;
 
     return {
       offeredCount,
@@ -210,12 +242,11 @@ export const CarrierWorkspacePage: React.FC<{
       activeCount,
       completedCount,
       activeIncidents,
-      totalFreightRevenue,
-      onTimeRate: '98.4%',
-      fleetAvailable: vehicles.filter((v) => v.status === 'AVAILABLE').length,
-      fleetTotal: vehicles.length,
+      failedCount,
+      fleetAvailable: myVehicles.filter((v) => v.status === 'AVAILABLE').length,
+      fleetTotal: myVehicles.length,
     };
-  }, [myMissions, myIncidents, vehicles]);
+  }, [myMissions, myShipments, myIncidents, myVehicles]);
 
   // Filtrage des missions
   const filteredMissions = useMemo(() => {
@@ -236,7 +267,6 @@ export const CarrierWorkspacePage: React.FC<{
   const handleConfirmAcceptMission = () => {
     if (!acceptMissionId) return;
     respondToMission(acceptMissionId, true);
-    notifyToast(`Mission ${acceptMissionId} acceptée avec chauffeur ${selectedDriverName} !`, 'success');
     setAcceptModalOpen(false);
     setAcceptMissionId(null);
   };
@@ -255,28 +285,41 @@ export const CarrierWorkspacePage: React.FC<{
 
   const handleConfirmPodSubmission = () => {
     if (!selectedShipment) return;
+    if (podRecipientName.trim().length < 3) {
+      notifyToast('Le nom de la personne ayant réceptionné le colis est obligatoire.', 'error');
+      return;
+    }
+    if (signaturePoints.length < 2) {
+      notifyToast('La signature du destinataire est requise pour valider la livraison.', 'error');
+      return;
+    }
+
+    const signaturePath = signaturePoints
+      .map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(1)} ${point.y.toFixed(1)}`)
+      .join(' ');
     const podData: ProofOfDeliveryData = {
       shipmentId: selectedShipment.id,
       recipientFullName: podRecipientName,
-      recipientIdNumber: podRecipientIdDoc,
-      signedAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
-      digitalSignatureSvg:
-        '<svg viewBox="0 0 200 60" xmlns="http://www.w3.org/2000/svg"><path d="M 15 35 Q 45 10 75 35 T 135 30 Q 165 48 185 25" fill="none" stroke="#E85D22" stroke-width="3" stroke-linecap="round"/></svg>',
-      proofPhotoUri: '/assets/pod/pallet-quai-delivered.jpg',
-      deliveryLatitude: 33.602,
-      deliveryLongitude: -7.521,
+      recipientIdNumber: podRecipientIdDoc.trim() || undefined,
+      signedAt: new Date().toISOString(),
+      digitalSignatureSvg: `<svg viewBox="0 0 200 60" xmlns="http://www.w3.org/2000/svg"><path d="${signaturePath}" fill="none" stroke="#E85D22" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
       deliveryNotes: podNotes,
     };
     recordProofOfDelivery(selectedShipment.id, podData);
-    notifyToast(`Preuve de livraison POD certifiée et transmise au client et au fournisseur !`, 'success');
     setPodModalOpen(false);
+    setSignaturePoints([]);
   };
 
   const handleReportIncidentFast = () => {
     if (!selectedShipment) return;
+    if (!incType || incDesc.trim().length < 5) {
+      notifyToast('Sélectionnez un type d’incident et décrivez les faits (au moins 5 caractères).', 'error');
+      return;
+    }
     reportIncident(selectedShipment.id, incType, incDesc, incSeverity);
-    notifyToast(`Incident logistique déclaré et notifié en temps réel aux parties prenantes !`, 'warning');
     setIncidentModalOpen(false);
+    setIncType('');
+    setIncDesc('');
   };
 
   const handleCreateVehicleSubmit = (e: React.FormEvent) => {
@@ -288,14 +331,11 @@ export const CarrierWorkspacePage: React.FC<{
       brandModel: newModel,
       vehicleType: newType,
       capacityKg: newCapacityKg,
-      capacityM3: 86,
-      hasAtpReeferCert: newType === 'REEFER_ATP_FRIGO',
-      atpCertExpiry: '2028-12-31',
-      hasAdrDangerousGoodsPermit: true,
-      gpsTrackingInstalled: true,
+      capacityM3: 0,
+      hasAtpReeferCert: false,
+      hasAdrDangerousGoodsPermit: false,
       status: 'AVAILABLE',
     });
-    notifyToast(`Véhicule ${newPlate} (${newModel}) ajouté avec succès à la flotte !`, 'success');
     setAddVehicleModalOpen(false);
     setNewPlate('');
     setNewModel('');
@@ -314,13 +354,13 @@ export const CarrierWorkspacePage: React.FC<{
           <div>
             <div className="flex items-center gap-2">
               <Badge variant="orange">ESPACE TRANSPORTEUR TERRAIN V6.0</Badge>
-              <Badge variant="success">AGRÉMENT ATP FRC / TIR</Badge>
+              <Badge variant="info">{currentUser.role}</Badge>
             </div>
             <h1 className="text-lg sm:text-xl font-extrabold mt-1 text-slate-900 dark:text-white">
               {currentUser.companyName}
             </h1>
-            <p className="text-xs text-slate-500 font-mono">
-              Hub Logistique Tanger Med Port & Casablanca Quai Zenata
+            <p className="text-xs text-slate-500">
+              Missions et expéditions accessibles à votre compte.
             </p>
           </div>
         </div>
@@ -330,7 +370,7 @@ export const CarrierWorkspacePage: React.FC<{
           {[
             { to: '/transporteur/dashboard', label: '1. Dashboard' },
             { to: '/transporteur/missions', label: '2. Missions' },
-            { to: '/transporteur/expeditions', label: '3. Suivi & POD' },
+            { to: '/transporteur/expeditions', label: '3. Expéditions & livraisons' },
             { to: '/transporteur/incidents', label: '4. Incidents' },
             { to: '/transporteur/documents', label: '5. e-CMR & Douane' },
             { to: '/transporteur/communication', label: '6. Urgences' },
@@ -375,13 +415,13 @@ export const CarrierWorkspacePage: React.FC<{
               </div>
             </Card>
 
-            <Card title="En Cours de Route" subtitle="Transit maritime & routier">
+            <Card title="Missions en cours" subtitle="Acceptées ou démarrées">
               <div className="flex items-center justify-between">
                 <div>
                   <span className="text-2xl font-black text-blue-600">
                     {stats.activeCount + stats.acceptedCount}
                   </span>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Véhicules sur le terrain</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">Missions en cours de traitement</p>
                 </div>
                 <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-600">
                   <Truck className="w-5 h-5" />
@@ -395,7 +435,7 @@ export const CarrierWorkspacePage: React.FC<{
                   <span className="text-2xl font-black text-emerald-600">
                     {stats.completedCount}
                   </span>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Ponctualité : {stats.onTimeRate}</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">Expéditions clôturées</p>
                 </div>
                 <div className="p-2.5 rounded-xl bg-emerald-500/10 text-emerald-600">
                   <CheckCircle2 className="w-5 h-5" />
@@ -403,13 +443,13 @@ export const CarrierWorkspacePage: React.FC<{
               </div>
             </Card>
 
-            <Card title="Fret Facturé & Débloqué" subtitle="Montants autorisés">
+            <Card title="Incidents et échecs" subtitle="Données opérationnelles réelles">
               <div className="flex items-center justify-between">
                 <div>
                   <span className="text-2xl font-black text-slate-900 dark:text-white">
-                    {formatCurrency(stats.totalFreightRevenue, 'EUR', locale)}
+                    {stats.activeIncidents} / {stats.failedCount}
                   </span>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Virement après signature POD</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">Incidents ouverts / échecs</p>
                 </div>
                 <div className="p-2.5 rounded-xl bg-purple-500/10 text-purple-600">
                   <DollarSign className="w-5 h-5" />
@@ -437,7 +477,6 @@ export const CarrierWorkspacePage: React.FC<{
               </Link>
             </div>
           )}
-
           {/* Grille : Raccourcis d'actions chauffeur terrain & Carte simplifiée */}
           <div className="grid lg:grid-cols-2 gap-6">
             <Card title="Opérations Chauffeur Rapides (Tactile Quai)" subtitle="Actions d'urgence d'un simple tap">
@@ -481,8 +520,26 @@ export const CarrierWorkspacePage: React.FC<{
               </div>
             </Card>
 
-            <Card title="Corridor de Fret Actuel" subtitle="Position GPS en direct">
-              <InteractiveLogisticsMap />
+            <Card title="Missions attribuées" subtitle="Dernières missions accessibles">
+              {myMissions.length === 0 ? (
+                <p className="py-6 text-center text-sm text-slate-500">Aucune mission attribuée.</p>
+              ) : (
+                <div className="space-y-2">
+                  {myMissions.slice(0, 4).map((mission) => (
+                    <Link
+                      key={mission.id}
+                      to={`/transporteur/missions/${mission.id}`}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-teal-800 p-3 text-xs hover:border-[#E85D22]"
+                    >
+                      <span>
+                        <strong className="block text-slate-900 dark:text-white">{mission.orderNumber}</strong>
+                        <span className="text-slate-500">{mission.pickupAddress} → {mission.deliveryAddress}</span>
+                      </span>
+                      <Badge variant="info">{mission.status}</Badge>
+                    </Link>
+                  ))}
+                </div>
+              )}
             </Card>
           </div>
         </div>
@@ -673,9 +730,11 @@ export const CarrierWorkspacePage: React.FC<{
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-1">
                 <span className="text-slate-400 font-semibold block">Caisse & Température</span>
                 <strong className="text-slate-900 dark:text-white block">
-                  {selectedMission?.requiredVehicleType || 'Semi-Remorque Frigo'}
+                {selectedMission?.requiredVehicleType || 'Non renseigné'}
                 </strong>
-                <p className="text-[11px] text-emerald-600 font-bold">Consigne : -20°C à +4°C (ATP)</p>
+                <p className="text-[11px] text-slate-500">
+                {selectedMission?.isColdChain ? 'Chaîne du froid demandée' : 'Particularités non renseignées'}
+                </p>
               </div>
 
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-1">
@@ -683,7 +742,7 @@ export const CarrierWorkspacePage: React.FC<{
                 <strong className="text-slate-900 dark:text-white block">
                   {selectedMission?.cargoWeightKg} kg • {selectedMission?.cargoVolumeM3} m³
                 </strong>
-                <p className="text-[11px] text-slate-500">Palettes Europe filmées</p>
+                <p className="text-[11px] text-slate-500">Données de chargement associées à la mission</p>
               </div>
             </div>
 
@@ -727,11 +786,11 @@ export const CarrierWorkspacePage: React.FC<{
       {/* ===================================================================== */}
       {/* 3. SUIVI DES LIVRAISONS & POD (/transporteur/expeditions)              */}
       {/* ===================================================================== */}
-      {section === 'expeditions' && (
+      {section === 'expeditions' && selectedShipment && (
         <div className="space-y-6">
           <Card
             title="Opérations Terrain & Preuve de Livraison POD (Page 57)"
-            subtitle="Mise à jour tactile des étapes de transport, géolocalisation et signature électronique du destinataire."
+            subtitle="Mise à jour tactile des étapes de transport et preuve de livraison."
           >
             {/* Expédition active */}
             <div className="space-y-4 text-xs">
@@ -744,9 +803,11 @@ export const CarrierWorkspacePage: React.FC<{
                   <p className="text-slate-600 dark:text-slate-300 mt-1">
                     Trajet : <strong>{selectedShipment?.origin}</strong> → <strong>{selectedShipment?.destination}</strong>
                   </p>
-                  <p className="text-slate-500">
-                    ETA estimée : {selectedShipment?.estimatedArrival} • Palettes : {selectedShipment?.palletsCount}
-                  </p>
+                  {selectedShipment?.estimatedArrival && (
+                    <p className="text-slate-500">
+                      Livraison prévue : {selectedShipment.estimatedArrival} • Colis : {selectedShipment.palletsCount ?? 'Non renseigné'}
+                    </p>
+                  )}
                 </div>
 
                 <Button
@@ -805,38 +866,34 @@ export const CarrierWorkspacePage: React.FC<{
                 </div>
               </div>
 
-              {/* Waypoints de trajet */}
               <div className="space-y-2">
                 <span className="font-bold text-slate-700 dark:text-slate-200 block text-xs">
-                  Points de Passage & Jalons Géographiques de la Mission :
+                  Historique des événements de l’expédition
                 </span>
-                {((waypoints[selectedShipment?.id] || Object.values(waypoints)[0] || []) as RouteWaypoint[]).map((wp, idx) => (
-                  <div
-                    key={idx}
-                    className="p-3 rounded-xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 flex items-center justify-between text-xs"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <Compass className="w-4 h-4 text-[#E85D22]" />
-                      <div>
-                        <strong className="text-slate-900 dark:text-white">{wp.name}</strong>
-                        <p className="text-[10px] text-slate-400 font-mono">
-                          GPS: {wp.latitude.toFixed(4)}, {wp.longitude.toFixed(4)}
-                        </p>
-                      </div>
-                    </div>
-                    <Badge variant={wp.isCheckpoint ? 'success' : 'neutral'}>
-                      {wp.isCheckpoint ? 'Validé' : 'À venir'}
-                    </Badge>
-                  </div>
-                ))}
+                {trackingEvents.length === 0 ? (
+                  <p className="text-slate-500">Aucun événement logistique enregistré pour cette expédition.</p>
+                ) : (
+                  <ol className="space-y-2">
+                    {trackingEvents.map((event) => (
+                      <li key={event.id} className="border-l-2 border-[#E85D22] pl-3">
+                        <p className="font-semibold">{event.description}</p>
+                        <p className="text-slate-500">{event.timestamp} · {event.actorName}</p>
+                      </li>
+                    ))}
+                  </ol>
+                )}
               </div>
             </div>
           </Card>
 
-          <Card title="Carte Interactive GPS & Télémétrie en Direct" subtitle="Traçabilité continue sous température dirigée">
-            <InteractiveLogisticsMap />
-          </Card>
         </div>
+      )}
+      {section === 'expeditions' && !selectedShipment && (
+        <Card title="Expéditions" subtitle="Suivi des expéditions qui vous sont attribuées.">
+          <p role="status" className="py-8 text-center text-sm text-slate-500">
+            Aucune expédition accessible pour le moment.
+          </p>
+        </Card>
       )}
 
       {/* ===================================================================== */}
@@ -892,16 +949,26 @@ export const CarrierWorkspacePage: React.FC<{
 
                   <div className="flex items-center gap-2">
                     {inc.status !== 'RESOLVED' && (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => {
-                          resolveIncident(inc.id);
-                          notifyToast(`Incident ${inc.title} marqué comme résolu !`, 'success');
-                        }}
-                      >
-                        <Check className="w-3.5 h-3.5" /> Clôturer Incident
-                      </Button>
+                      <div className="flex items-center gap-2">
+                        <input
+                          aria-label={`Motif de résolution de l’incident ${inc.title}`}
+                          value={incidentResolutionNotes[inc.id] ?? ''}
+                          onChange={(event) => setIncidentResolutionNotes((previous) => ({
+                            ...previous,
+                            [inc.id]: event.target.value,
+                          }))}
+                          placeholder="Motif de résolution"
+                          className="rounded-lg border border-slate-300 px-3 py-2 text-xs dark:border-teal-800 dark:bg-[#071E22]"
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={(incidentResolutionNotes[inc.id] ?? '').trim().length < 5}
+                          onClick={() => resolveIncident(inc.id, incidentResolutionNotes[inc.id].trim())}
+                        >
+                          <Check className="w-3.5 h-3.5" /> Clôturer
+                        </Button>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1328,33 +1395,53 @@ export const CarrierWorkspacePage: React.FC<{
                 <label className="block text-xs font-semibold mb-1">
                   Signature Numérique Tactile (au doigt ou au stylet) :
                 </label>
-                <div className="w-full h-28 rounded-2xl bg-slate-100 dark:bg-[#071E22] border-2 border-dashed border-[#E85D22] flex items-center justify-center relative cursor-crosshair">
-                  <svg className="w-full h-full p-2" viewBox="0 0 200 60">
-                    <path
-                      d="M 20 40 Q 50 15 80 40 T 140 30 Q 170 50 185 20"
+                <div className="w-full h-28 rounded-2xl bg-slate-100 dark:bg-[#071E22] border-2 border-dashed border-[#E85D22] relative cursor-crosshair">
+                <svg
+                  className="w-full h-full touch-none"
+                  viewBox="0 0 200 60"
+                  onPointerDown={(event) => {
+                    event.preventDefault();
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    setSignaturePoints([{
+                      x: ((event.clientX - bounds.left) / bounds.width) * 200,
+                      y: ((event.clientY - bounds.top) / bounds.height) * 60,
+                    }]);
+                  }}
+                  onPointerMove={(event) => {
+                    if (event.buttons !== 1) return;
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    setSignaturePoints((points) => [
+                      ...points,
+                      {
+                        x: ((event.clientX - bounds.left) / bounds.width) * 200,
+                        y: ((event.clientY - bounds.top) / bounds.height) * 60,
+                      },
+                    ]);
+                  }}
+                >
+                  {signaturePoints.length > 0 && (
+                    <polyline
+                      points={signaturePoints.map((point) => `${point.x},${point.y}`).join(' ')}
                       fill="none"
                       stroke="#E85D22"
-                      strokeWidth="3.5"
+                      strokeWidth="2"
                       strokeLinecap="round"
+                      strokeLinejoin="round"
                     />
-                  </svg>
+                  )}
+                </svg>
                   <span className="absolute bottom-1 right-2 text-[10px] text-slate-400 font-mono">
-                    Scellé Cryptographique SHA-256
+                  Signez dans cette zone
                   </span>
                 </div>
-              </div>
-
-              {/* Simulation Photo Quai */}
-              <div
-                onClick={() => setPodPhotoAttached(!podPhotoAttached)}
-                className="p-3 rounded-xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 flex items-center justify-between cursor-pointer hover:border-[#E85D22]"
-              >
-                <span className="flex items-center gap-2 font-semibold">
-                  <Camera className="w-4 h-4 text-[#E85D22]" /> Photo de la Palette Déchargée
-                </span>
-                <Badge variant={podPhotoAttached ? 'success' : 'neutral'}>
-                  {podPhotoAttached ? 'Photo Capturée' : 'Capturer Photo'}
-                </Badge>
+                <button
+                type="button"
+                className="mt-1 text-xs font-semibold text-[#E85D22]"
+                onClick={() => setSignaturePoints([])}
+                >
+                Effacer la signature
+                </button>
               </div>
             </div>
 
@@ -1587,6 +1674,79 @@ export const CarrierWorkspacePage: React.FC<{
                 </Button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* MESSAGERIE TRANSPORTEUR — LOT 10                                    */}
+      {/* =============================================================== */}
+      {section === 'messagerie' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Messagerie B2B</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Communication avec les expéditeurs, fournisseurs et clients.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 text-center space-y-3">
+            <div className="text-4xl">💬</div>
+            <p className="text-slate-600 dark:text-slate-300 text-sm">
+              Conversations liées à vos missions et expéditions. Service connecté : <code>/api/v1/messaging/conversations</code>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* ENTREPRISE TRANSPORTEUR — LOT 7                                      */}
+      {/* =============================================================== */}
+      {section === 'entreprise' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Mon Entreprise</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Gérez le profil de votre organisation, ses membres et les invitations.
+            </p>
+          </div>
+          <CompanyManagementPanel actorId={currentUser.id} actorRole={currentUser.role} />
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* NOTIFICATIONS TRANSPORTEUR — LOT 10                                */}
+      {/* =============================================================== */}
+      {section === 'notifications' && (
+        <div className="space-y-4">
+          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Notifications</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Alertes missions, incidents et expéditions — vue complète via l'icône 🔔.
+          </p>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* SUPPORT TRANSPORTEUR — LOT 9                                         */}
+      {/* =============================================================== */}
+      {section === 'support' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Centre d'assistance</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Tickets support pour incidents techniques et questions logistiques.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 text-center space-y-3">
+            <div className="text-4xl">🎫</div>
+            <p className="text-slate-600 dark:text-slate-300 text-sm">
+              Signalez un problème ou posez une question à l'équipe TradeLink.
+            </p>
+            <button
+              className="px-4 py-2 rounded-xl bg-[#E85D22] text-white text-sm font-semibold hover:bg-[#c94e1a] transition-colors"
+              onClick={() => notifyToast('Création de ticket : disponible via /api/v1/support/tickets', 'info')}
+            >
+              Nouveau ticket
+            </button>
           </div>
         </div>
       )}

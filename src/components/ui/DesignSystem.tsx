@@ -41,11 +41,11 @@ export const Button: React.FC<
 }) => {
   const variants = {
     primary:
-      'bg-[#E85D22] hover:bg-[#D14B13] text-white shadow-sm shadow-orange-950/20 focus-visible:outline-[#E85D22]',
+      'bg-brand-orange hover:bg-brand-orange-hover text-white shadow-sm shadow-orange-950/20 focus-visible:outline-brand-orange',
     teal:
-      'bg-[#0B3438] hover:bg-[#134B51] text-white dark:bg-teal-700 dark:hover:bg-teal-600 shadow-sm focus-visible:outline-teal-500',
+      'bg-brand-teal hover:bg-brand-teal-light text-white dark:bg-teal-700 dark:hover:bg-teal-600 shadow-sm focus-visible:outline-teal-500',
     secondary:
-      'bg-white dark:bg-[#0E3A3F] text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-teal-700/70 hover:bg-slate-50 dark:hover:bg-[#134B51]',
+      'bg-white dark:bg-brand-teal-dark text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-teal-700/70 hover:bg-slate-50 dark:hover:bg-brand-teal-light',
     danger:
       'bg-red-600 hover:bg-red-700 text-white shadow-sm focus-visible:outline-red-600',
     ghost:
@@ -60,11 +60,15 @@ export const Button: React.FC<
     <button
       type={type}
       disabled={disabled || loading}
-      className={`inline-flex items-center justify-center font-semibold transition-all duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50 disabled:cursor-not-allowed ${variants[variant]} ${sizes[size]} ${className}`}
+      aria-busy={loading || undefined}
+      className={`inline-flex items-center justify-center font-semibold transition-all duration-150 active:scale-[0.98] motion-reduce:transition-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50 disabled:cursor-not-allowed ${variants[variant]} ${sizes[size]} ${className}`}
       {...rest}
     >
       {loading && (
-        <span className="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" />
+        <span
+          aria-hidden="true"
+          className="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin"
+        />
       )}
       {children}
     </button>
@@ -92,7 +96,7 @@ export const Input: React.FC<
       <div className="relative flex items-center">
         <input
           id={inputId}
-          className={`w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none focus:ring-2 focus:ring-[#E85D22]/25 ${
+          className={`w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-brand-orange focus:outline-none focus:ring-2 focus:ring-brand-orange/25 ${
             onVoiceClick ? 'pe-10' : ''
           } ${error ? 'border-red-500' : ''} ${className}`}
           {...rest}
@@ -103,7 +107,7 @@ export const Input: React.FC<
             onClick={onVoiceClick}
             title="Activer la dictée vocale STT"
             aria-label="Activer la dictée vocale"
-            className="absolute inset-inline-end-2 p-1.5 rounded-lg bg-orange-500/10 hover:bg-orange-500/20 text-[#E85D22] transition-colors"
+            className="absolute inset-inline-end-2 p-1.5 rounded-lg bg-orange-500/10 hover:bg-orange-500/20 text-brand-orange transition-colors"
           >
             <Mic className="w-4 h-4" />
           </button>
@@ -142,7 +146,7 @@ export const InputVoice: React.FC<{
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
-          className="w-full rounded-xl border ps-3.5 pe-12 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none"
+          className="w-full rounded-xl border ps-3.5 pe-12 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-brand-orange focus:outline-none"
         />
         <div className="absolute inset-inline-end-2">
           <VoiceDictationButton
@@ -190,7 +194,7 @@ export const Textarea: React.FC<
       <textarea
         id={areaId}
         value={value}
-        className={`w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none ${className}`}
+        className={`w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-brand-orange focus:outline-none ${className}`}
         {...rest}
       />
       {error && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
@@ -216,7 +220,7 @@ export const Select: React.FC<
       )}
       <select
         id={selectId}
-        className={`w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none ${className}`}
+        className={`w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-brand-orange focus:outline-none ${className}`}
         {...rest}
       >
         {options.map((o) => (
@@ -245,7 +249,7 @@ export const Checkbox: React.FC<{
         checked={checked}
         onChange={(e) => onChange(e.target.checked)}
         {...(asSwitch ? ({ switch: '' } as any) : {})}
-        className="w-4 h-4 rounded accent-[#E85D22]"
+        className="w-4 h-4 rounded accent-brand-orange"
       />
       <span>{label}</span>
     </label>
@@ -270,7 +274,7 @@ export const RadioGroup: React.FC<{
             key={opt.value}
             className={`cursor-pointer p-3 rounded-xl border text-xs flex items-start gap-2.5 transition-all ${
               active
-                ? 'border-[#E85D22] bg-orange-500/10 font-bold'
+                ? 'border-brand-orange bg-orange-500/10 font-bold'
                 : 'border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0A292C]'
             }`}
           >
@@ -280,7 +284,7 @@ export const RadioGroup: React.FC<{
               value={opt.value}
               checked={active}
               onChange={() => onChange(opt.value)}
-              className="mt-0.5 accent-[#E85D22]"
+              className="mt-0.5 accent-brand-orange"
             />
             <div>
               <p>{opt.label}</p>
@@ -355,7 +359,7 @@ export const Drawer: React.FC<{
         className="w-full max-w-md bg-white dark:bg-[#09272A] h-full flex flex-col shadow-2xl border-s border-slate-200 dark:border-teal-800"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="p-4 border-b border-slate-200 dark:border-teal-800 flex items-center justify-between bg-[#0B3438] text-white">
+        <div className="p-4 border-b border-slate-200 dark:border-teal-800 flex items-center justify-between bg-brand-teal text-white">
           <div>
             <h3 className="text-sm font-bold">{title}</h3>
             {subtitle && <p className="text-[11px] text-teal-200">{subtitle}</p>}
@@ -384,7 +388,7 @@ export const ToastNotification: React.FC<{
     success: 'bg-emerald-900/95 text-emerald-50 border-emerald-500',
     error: 'bg-red-900/95 text-red-50 border-red-500',
     warning: 'bg-amber-900/95 text-amber-50 border-amber-500',
-    info: 'bg-[#0B3438]/95 text-white border-[#E85D22]',
+    info: 'bg-brand-teal/95 text-white border-brand-orange',
   };
   return (
     <div
@@ -430,7 +434,7 @@ export const Badge: React.FC<{
     danger: 'bg-red-500/15 text-red-800 dark:text-red-300 border-red-500/30',
     info: 'bg-sky-500/15 text-sky-800 dark:text-sky-300 border-sky-500/30',
     orange:
-      'bg-orange-500/15 text-[#E85D22] dark:text-orange-300 border-orange-500/30',
+      'bg-orange-500/15 text-brand-orange dark:text-orange-300 border-orange-500/30',
     neutral:
       'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
   };
@@ -616,7 +620,7 @@ export function DataTable<T>({
                     <button
                       type="button"
                       onClick={() => setSortAsc(!sortAsc)}
-                      className="inline-flex items-center gap-1.5 hover:text-[#E85D22]"
+                      className="inline-flex items-center gap-1.5 hover:text-brand-orange"
                     >
                       <span>{col.header}</span>
                       <ArrowUpDown className="w-3.5 h-3.5 opacity-60" />
@@ -686,7 +690,7 @@ export const Tabs: React.FC<{
           aria-selected={selected}
           {...(selected ? ({ focusgroupstart: '' } as any) : {})}
           onClick={() => onChange(tab.id)}
-          className="px-4 py-2.5 text-sm font-medium whitespace-nowrap flex items-center gap-2 text-slate-600 dark:text-slate-300 aria-selected:text-[#E85D22] dark:aria-selected:text-orange-400 transition-colors"
+          className="px-4 py-2.5 text-sm font-medium whitespace-nowrap flex items-center gap-2 text-slate-600 dark:text-slate-300 aria-selected:text-brand-orange dark:aria-selected:text-orange-400 transition-colors"
         >
           <span>{tab.label}</span>
           {tab.badge !== undefined && (
@@ -718,7 +722,7 @@ export const Stepper: React.FC<{
             onStepClick ? 'cursor-pointer' : ''
           } ${
             active
-              ? 'border-[#E85D22] bg-orange-500/10 font-bold'
+              ? 'border-brand-orange bg-orange-500/10 font-bold'
               : done
               ? 'border-emerald-500/40 bg-emerald-500/10'
               : 'border-slate-200 dark:border-teal-800 bg-slate-50 dark:bg-[#082225] opacity-70'
@@ -729,7 +733,7 @@ export const Stepper: React.FC<{
               done
                 ? 'bg-emerald-600 text-white'
                 : active
-                ? 'bg-[#E85D22] text-white'
+                ? 'bg-brand-orange text-white'
                 : 'bg-slate-200 dark:bg-teal-900 text-slate-600 dark:text-slate-300'
             }`}
           >
@@ -756,7 +760,7 @@ export const Breadcrumb: React.FC<{
         return (
           <li key={idx} className="inline-flex items-center gap-1.5">
             {item.to && !isLast ? (
-              <Link to={item.to} className="hover:text-[#E85D22] font-medium transition-colors">
+              <Link to={item.to} className="hover:text-brand-orange font-medium transition-colors">
                 {item.label}
               </Link>
             ) : (
@@ -777,7 +781,7 @@ export const Avatar: React.FC<{
   initials: string;
   status?: 'online' | 'busy' | 'offline';
   size?: 'sm' | 'md' | 'lg';
-}> = ({ initials, status = 'online', size = 'md' }) => {
+}> = ({ initials, status, size = 'md' }) => {
   const sizes = {
     sm: 'w-8 h-8 text-xs',
     md: 'w-10 h-10 text-sm',
@@ -791,13 +795,15 @@ export const Avatar: React.FC<{
   return (
     <div className="relative inline-flex shrink-0">
       <div
-        className={`${sizes[size]} rounded-xl bg-[#E85D22] text-white font-bold flex items-center justify-center shadow-xs`}
+        className={`${sizes[size]} rounded-xl bg-brand-orange text-white font-bold flex items-center justify-center shadow-xs`}
       >
         {initials}
       </div>
-      <span
-        className={`absolute -bottom-0.5 -inset-inline-end-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#09272A] ${statusColors[status]}`}
-      />
+      {status && (
+        <span
+          className={`absolute -bottom-0.5 -inset-inline-end-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#09272A] ${statusColors[status]}`}
+        />
+      )}
     </div>
   );
 };
@@ -818,7 +824,7 @@ export const FileUploader: React.FC<{
   return (
     <div
       onClick={() => inputRef.current?.click()}
-      className="cursor-pointer rounded-2xl border-2 border-dashed border-slate-300 dark:border-teal-700/70 hover:border-[#E85D22] dark:hover:border-orange-400 p-6 text-center transition-colors bg-slate-50/50 dark:bg-[#082225]/50"
+      className="cursor-pointer rounded-2xl border-2 border-dashed border-slate-300 dark:border-teal-700/70 hover:border-brand-orange dark:hover:border-orange-400 p-6 text-center transition-colors bg-slate-50/50 dark:bg-[#082225]/50"
     >
       <input
         ref={inputRef}
@@ -829,7 +835,7 @@ export const FileUploader: React.FC<{
           if (f) onFileSelect(f.name);
         }}
       />
-      <Upload className="w-8 h-8 mx-auto text-[#E85D22] mb-2" />
+      <Upload className="w-8 h-8 mx-auto text-brand-orange mb-2" />
       <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">{label}</p>
       <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
         Formats autorisés : {acceptedFormats} (Max {maxSizeMb} Mo) • Scan Antivirus & SHA-256 actifs
@@ -901,7 +907,7 @@ export const SearchBar: React.FC<{
         value={internalVal}
         onChange={handleChange}
         placeholder={placeholder}
-        className="w-full ps-10 pe-16 py-2 text-sm rounded-xl border border-slate-300 dark:border-teal-800 bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 focus:border-[#E85D22] focus:outline-none"
+        className="w-full ps-10 pe-16 py-2 text-sm rounded-xl border border-slate-300 dark:border-teal-800 bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 focus:border-brand-orange focus:outline-none"
       />
       <div className="absolute inset-inline-end-2 flex items-center gap-1">
         {internalVal && (

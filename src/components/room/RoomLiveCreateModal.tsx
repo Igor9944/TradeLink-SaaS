@@ -1,4 +1,4 @@
-// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — MODAL DE CRÉATION & PROGRAMMATION ROOM LIVE (PROMPT 07)
 // Permet aux acteurs habilités (Admin, Fournisseur, Transporteur, Comptable, Support)
@@ -94,7 +94,7 @@ export const RoomLiveCreateModal: React.FC<RoomLiveCreateModalProps> = ({
       isPrivate,
       hasWaitingRoom,
       allowedUserIds: !import.meta.env.PROD
-        ? ['usr-admin-01', 'usr-client-01', 'usr-supp-01', 'usr-trans-01', currentUser.id]
+        ? ['usr-admin-active', 'usr-client-01', 'usr-supp-01', 'usr-trans-01', currentUser.id]
         : [currentUser.id],
       invitedEmails,
       meetingProvider,

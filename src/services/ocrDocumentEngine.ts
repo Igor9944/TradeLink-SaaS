@@ -1,4 +1,4 @@
-// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — MOTEUR CENTRAL OCR & INTELLIGENCE DOCUMENTAIRE (PROMPT 05)
 // Extraction trilingue (FR / EN / AR), validation magic-bytes, profils métiers,
@@ -7,6 +7,7 @@
 
 import crypto from 'crypto';
 import Decimal from 'decimal.js';
+import { AppError } from '../server/middlewares/errorAndSecurity.middleware';
 import { getServiceHmacSecret, getSecureRandomAlphanumeric } from './securityCrypto';
 import type {
   OcrDocumentDetail,
@@ -16,7 +17,7 @@ import type {
   OcrTableLineItem,
 } from '../types';
 
-export const OCR_MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 Mo max
+export const OCR_MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 Mo max (52,428,800 octets)
 export const OCR_PRESIGNED_EXPIRATION_SECONDS = 900; // 15 minutes
 
 export const ALLOWED_MIME_TYPES = [
@@ -103,6 +104,64 @@ export function validateFileMagicBytes(buffer: Buffer): {
     detectedMimeType: null,
     error: 'Format de fichier non pris en charge par le service OCR (formats autorisés : PDF, JPG, PNG, WebP, TIFF, BMP).',
   };
+}
+
+/**
+ * Validation stricte de l'extension du fichier OCR
+ */
+export function validateOcrFileExtension(fileName: string): {
+  isValid: boolean;
+  extension: string;
+  error?: string;
+} {
+  const normalized = String(fileName || '').trim().toLowerCase();
+  const lastDot = normalized.lastIndexOf('.');
+  const extension = lastDot >= 0 ? normalized.slice(lastDot) : '';
+  if (!extension || !ALLOWED_EXTENSIONS.includes(extension)) {
+    return {
+      isValid: false,
+      extension,
+      error: `Extension OCR non autorisée (${extension || 'aucune'}). Formats acceptés : ${ALLOWED_EXTENSIONS.join(', ')}.`,
+    };
+  }
+  return { isValid: true, extension };
+}
+
+/**
+ * Inspection antivirus locale (signatures EICAR, exécutables PE/ELF/Mach-O, payloads actifs)
+ */
+export function checkOcrPayloadForMalware(buffer: Buffer): {
+  safe: boolean;
+  threatName?: string;
+} {
+  if (!buffer || buffer.length === 0) {
+    return { safe: false, threatName: 'EmptyPayload' };
+  }
+  if (
+    (buffer[0] === 0x4d && buffer[1] === 0x5a) ||
+    (buffer[0] === 0x7f && buffer[1] === 0x45 && buffer[2] === 0x4c && buffer[3] === 0x46) ||
+    (buffer.length >= 4 && buffer[0] === 0xca && buffer[1] === 0xfe && buffer[2] === 0xba && buffer[3] === 0xbe) ||
+    (buffer[0] === 0x23 && buffer[1] === 0x21)
+  ) {
+    return { safe: false, threatName: 'ExecutableBinaryOrScript' };
+  }
+
+  const textUpper = buffer.toString('utf-8').toUpperCase();
+  const patterns: Array<{ token: string; threat: string }> = [
+    { token: 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE', threat: 'EICAR-Test-File' },
+    { token: '/JAVASCRIPT', threat: 'PDF.EmbeddedJavaScript' },
+    { token: '/LAUNCH', threat: 'PDF.LaunchAction' },
+    { token: '<?PHP', threat: 'PHP.EmbeddedScript' },
+    { token: '<SCRIPT', threat: 'HTML.EmbeddedScript' },
+    { token: 'POWERSHELL.EXE', threat: 'Win32.PowerShell.Payload' },
+    { token: 'CMD.EXE /C', threat: 'Win32.CmdShell.Payload' },
+  ];
+  for (const p of patterns) {
+    if (textUpper.includes(p.token)) {
+      return { safe: false, threatName: p.threat };
+    }
+  }
+  return { safe: true };
 }
 
 /**
@@ -211,6 +270,7 @@ export function extractDocumentFieldsWithProfile(
   globalConfidence: number;
   detectedLanguage: 'fr' | 'en' | 'ar' | 'mixed';
   hasUncertainFields: boolean;
+  requiresHumanReview: boolean;
 } {
   const fields: OcrExtractedField[] = [];
   const lineItems: OcrTableLineItem[] = [];
@@ -327,11 +387,23 @@ export function extractDocumentFieldsWithProfile(
       confidence: 0.99,
       boundingBox: { x: 565, y: 395, width: 40, height: 22, page: 1 },
     });
+    const labeledIbanMatch = rawText.match(/(?:IBAN|RIB)\s*[:.]?\s*([A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]){11,30})/i);
+    const strictIbanMatch = rawText.match(/\b([A-Z]{2}\d{2}[A-Z0-9]{11,30})\b/);
+    const rawIbanCandidate = (labeledIbanMatch?.[1] || strictIbanMatch?.[1] || '')
+      .replace(/[\s-]+/g, '')
+      .toUpperCase();
+    const extractedIban =
+      /^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(rawIbanCandidate) &&
+      rawIbanCandidate.length >= 15 &&
+      rawIbanCandidate.length <= 34
+        ? rawIbanCandidate
+        : '';
+
     fields.push({
       key: 'iban',
       label: 'Coordonnées Bancaires (IBAN)',
-      value: 'DE89370400440532013000',
-      confidence: 0.94,
+      value: extractedIban,
+      confidence: extractedIban ? 0.94 : 0.35,
       boundingBox: { x: 50, y: 480, width: 220, height: 18, page: 1 },
     });
 
@@ -394,7 +466,7 @@ export function extractDocumentFieldsWithProfile(
     fields.push({
       key: 'representativeName',
       label: 'Représentant Légal',
-      value: repMatch ? repMatch[1].trim() : 'Youssef Berrada',
+      value: repMatch ? repMatch[1].trim() : 'Demandeur TradeLink',
       confidence: isLowQualityScan ? 0.70 : 0.97,
       boundingBox: { x: 40, y: 140, width: 180, height: 18, page: 1 },
     });
@@ -503,6 +575,7 @@ export function extractDocumentFieldsWithProfile(
     globalConfidence,
     detectedLanguage,
     hasUncertainFields,
+    requiresHumanReview: hasUncertainFields,
   };
 }
 
@@ -608,6 +681,14 @@ export function commitHumanReviewValidation(
   validatedDocument: OcrDocumentDetail;
   message: string;
 } {
+  if (!validatorUser || !validatorUser.id || !validatorUser.email) {
+    throw new AppError(
+      400,
+      'OCR_VALIDATOR_REQUIRED',
+      'Un opérateur humain authentifié est obligatoire pour valider un document OCR.'
+    );
+  }
+
   // Appliquer les corrections confirmées par l'humain
   const baseFields = doc.extractedFields || doc.fields || [];
   const updatedFields: OcrExtractedField[] = baseFields.map((field) => {
@@ -625,7 +706,11 @@ export function commitHumanReviewValidation(
   // Contrôle arithmétique sur les champs mis à jour
   const mathCheck = verifyDocumentArithmeticConsistency(updatedFields);
   if (!mathCheck.isConsistent) {
-    throw new Error(mathCheck.errorMessage || 'Incohérence mathématique constatée lors de la validation.');
+    throw new AppError(
+      422,
+      'OCR_ARITHMETIC_MISMATCH',
+      mathCheck.errorMessage || 'Incohérence mathématique constatée lors de la validation.'
+    );
   }
 
   const validatedDoc: OcrDocumentDetail = {

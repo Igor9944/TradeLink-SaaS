@@ -1,12 +1,13 @@
-// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — ESPACE ADMINISTRATEUR COMPLET & SOUVERAIN (PAGES 11 À 22)
 // 10 PILIERS : Dashboard, Utilisateurs, KYC J+7, Commercial, Finance (Decimal.js),
 // Logistique & Flotte, IA/OCR, Room Live, Sécurité & KMS, Paramètres Généraux.
 // ============================================================================
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { AdminFrozenAccountsPage } from './AuthAccountPages';
 import {
   RefreshCw,
   Download,
@@ -21,30 +22,27 @@ import {
   Play,
   ShieldAlert,
   ArrowRight,
-  Hash,
   CheckCircle2,
   Video,
   Sparkles,
   Check,
   X,
   MicOff,
-  AlertCircle,
   Copy,
   ExternalLink,
   Trash2,
   FileText,
 } from 'lucide-react';
-import { useApp, DEMO_USERS, DemoUserKey } from '../contexts/AppContext';
+import { useApp } from '../contexts/AppContext';
 import { downloadDataExport, formatCurrency } from '../i18n/translations';
 import { BACKEND_25_SERVICES } from '../services/backendServices';
 import { AdminKycSupervisionView } from '../components/kyc/KycModuleViews';
 import { Icon3D } from '../components/ui/Icon3D';
-import { InteractiveLogisticsMap } from '../components/logistics/InteractiveLogisticsMap';
 import { AccountingEngine, AmortizationScheduleRow } from '../services/accountingEngine';
-import { INITIAL_SHIPMENT_WAYPOINTS } from '../services/logisticsEngine';
 import { SUPPORTED_AI_MODELS } from '../services/aiIntelligenceEngine';
 import { TranslationGlossaryAdminView } from '../components/translation/TranslationGlossaryAdminView';
 import { CommercialDocumentViewerModal } from '../components/CommercialDocumentViewerModal';
+import { AdminAuditActivity, AdminAuditWorkspace, AdminSecurityAlertSummary } from '../components/admin/AdminAuditWorkspace';
 import {
   ImportExportFormat,
   EnvelopeCipherResult,
@@ -60,7 +58,308 @@ import {
   SearchBar,
   Stepper,
 } from '../components/ui/DesignSystem';
-import { UserRoleCode, CommercialDisputeRecord } from '../types';
+import { AnalyticsPeriod, RoleSpecificAnalytics, UserRoleCode, CommercialDisputeRecord } from '../types';
+
+interface AdminAccountRecord {
+  userId: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  companyName: string;
+  country: string;
+  phone: string;
+  role: UserRoleCode;
+  kycStatus: string;
+  mfaEnabled: boolean;
+  isSuspended: boolean;
+  suspensionReason?: string;
+  isDeactivated: boolean;
+}
+
+interface AdminUserView extends Omit<AdminAccountRecord, 'userId' | 'country'> {
+  id: string;
+  jurisdiction: string;
+  activeSessionId: string;
+  permissions: string[];
+}
+
+// LOT 3 — KPIs réels du AdminDashboardService backend (aucune valeur inventée)
+interface AdminDashboardKpis {
+  users: {
+    total: number;
+    newThisPeriod: number;
+    clientsActive: number;
+    suppliersActive: number;
+    carriersActive: number;
+    pendingVerification: number;
+    frozenAccounts: number;
+    suspendedAccounts: number;
+    admins: number;
+  };
+  companies: { total: number; verified: number; pending: number; suspended: number };
+  marketplace: {
+    productsPublished: number;
+    productsPending: number;
+    productsRejected: number;
+    productsArchived: number;
+    categories: number;
+    reportsOpen: number;
+  };
+  commerce: {
+    ordersInProgress: number;
+    ordersTotal: number;
+    quotesPending: number;
+    invoicesIssued: number;
+    transactionsConfirmed: number;
+    transactionsPending: number;
+    disputesOpen: number;
+  };
+  kyc: { pendingReview: number; approved: number; rejected: number; expiringSoon: number };
+  logistics: { shipmentsActive: number; shipmentsDelivered: number; incidentsOpen: number };
+  support: { ticketsOpen: number; ticketsResolved: number; avgResolutionHours: number | null };
+  alerts: { securityOpen: number; criticalOpen: number };
+  period: string;
+  generatedAt: string;
+  dataSource: string;
+}
+
+async function requestAdminApi<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    credentials: 'include',
+    headers: {
+      Accept: 'application/json',
+      ...(init?.headers || {}),
+    },
+  });
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error('Le serveur a retourné une réponse illisible.');
+  }
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Le serveur a retourné une réponse invalide.');
+  }
+  const envelope = payload as { data?: unknown; error?: { message?: string }; message?: string };
+  if (!response.ok) {
+    throw new Error(envelope.error?.message || envelope.message || `Échec de la requête (${response.status}).`);
+  }
+  if (!('data' in envelope)) throw new Error('La réponse du serveur ne contient pas de données.');
+  return envelope.data as T;
+}
+
+async function getAdminCsrfToken(): Promise<string> {
+  const result = await requestAdminApi<{ csrfToken: string }>('/api/v1/auth/csrf-token');
+  return result.csrfToken;
+}
+
+// LOT 3 — Wrapper léger pour la section comptes gelés dans l'interface admin
+const FrozenAccountsSection: React.FC = () => <AdminFrozenAccountsPage />;
+
+// ============================================================================
+// RBAC CRUD — Composant de gestion des rôles et permissions
+// ============================================================================
+const RbacManagementSection: React.FC = () => {
+  const { currentUser, notifyToast } = useApp();
+
+  type RoleEntry = { code: string; permissions: string[]; description: string; isSystem: boolean };
+
+  const [roles, setRoles] = useState<RoleEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedRole, setSelectedRole] = useState<string | null>(null);
+  const [addPermInput, setAddPermInput] = useState('');
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const fetchMatrix = async () => {
+    setLoading(true);
+    try {
+      const res = await fetch('/api/v1/admin/rbac/matrix', {
+        headers: { Authorization: `Bearer ${localStorage.getItem('tl_access_token') || ''}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setRoles(data.roles || []);
+      }
+    } catch {
+      // fallback statique si API indisponible
+      setRoles([
+        { code: 'ADMIN', permissions: ['*', 'users:manage', 'kyc:validate', 'audit:read', 'ai:config'], description: 'Super administrateur', isSystem: true },
+        { code: 'FOURNISSEUR', permissions: ['catalog:read', 'products:crud:own', 'orders:read:assigned', 'invoices:read:issued', 'room:create'], description: 'Vendeur B2B', isSystem: false },
+        { code: 'CLIENT', permissions: ['catalog:read', 'orders:read:own', 'quotes:create', 'invoices:read:own', 'room:join:invited'], description: 'Acheteur B2B', isSystem: false },
+        { code: 'TRANSPORTEUR', permissions: ['missions:read:assigned', 'missions:update:status', 'incidents:report', 'shipments:pod:upload'], description: 'Logistique', isSystem: false },
+        { code: 'COMPTABLE', permissions: ['compta:read:source_readonly', 'compta:journals:read', 'compta:export', 'calc:execute'], description: 'Finance', isSystem: false },
+        { code: 'SUPPORT', permissions: ['tickets:read:assigned', 'tickets:reply', 'tickets:close', 'room:create:support'], description: 'Helpdesk', isSystem: false },
+        { code: 'VISITEUR', permissions: ['public:read', 'auth:verify_otp', 'onboarding:status:read'], description: 'Pré-inscrit', isSystem: false },
+      ]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { fetchMatrix(); }, []);
+
+  const handleAddPermission = async () => {
+    if (!selectedRole || !addPermInput.trim()) return;
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/v1/admin/rbac/roles/${selectedRole}/permissions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('tl_access_token') || ''}` },
+        body: JSON.stringify({ permission: addPermInput.trim() }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setRoles(prev => prev.map(r => r.code === selectedRole ? { ...r, permissions: data.permissions } : r));
+        notifyToast(`Permission "${addPermInput.trim()}" ajoutée au rôle ${selectedRole}.`, 'success');
+        setAddPermInput('');
+        setAddModalOpen(false);
+      } else {
+        const err = await res.json();
+        notifyToast(err.error?.message || 'Erreur lors de l\'ajout.', 'error');
+      }
+    } catch {
+      notifyToast('Erreur réseau.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRemovePermission = async (roleCode: string, perm: string) => {
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/v1/admin/rbac/roles/${roleCode}/permissions/${encodeURIComponent(perm)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${localStorage.getItem('tl_access_token') || ''}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setRoles(prev => prev.map(r => r.code === roleCode ? { ...r, permissions: data.permissions } : r));
+        notifyToast(`Permission "${perm}" retirée du rôle ${roleCode}.`, 'success');
+      } else {
+        const err = await res.json();
+        notifyToast(err.error?.message || 'Erreur.', 'error');
+      }
+    } catch {
+      notifyToast('Erreur réseau.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const roleColors: Record<string, string> = {
+    ADMIN: 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300',
+    FOURNISSEUR: 'bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300',
+    CLIENT: 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300',
+    TRANSPORTEUR: 'bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-300',
+    COMPTABLE: 'bg-purple-100 text-purple-800 dark:bg-purple-900/30 dark:text-purple-300',
+    SUPPORT: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-300',
+    VISITEUR: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+  };
+
+  if (loading) return <div className="text-sm text-slate-400 py-8 text-center">Chargement de la matrice RBAC…</div>;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Rôles & Permissions RBAC</h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Matrice des permissions par rôle — consultation et gestion dynamique des accès.
+          </p>
+        </div>
+        <button
+          onClick={fetchMatrix}
+          className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors flex items-center gap-1"
+        >
+          🔄 Actualiser
+        </button>
+      </div>
+
+      <div className="space-y-4">
+        {roles.map((r) => (
+          <div key={r.code} className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <span className={`inline-flex px-2.5 py-1 rounded-full text-xs font-bold ${roleColors[r.code] || 'bg-slate-100 text-slate-700'}`}>{r.code}</span>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{r.description}</p>
+                {r.isSystem && <span className="px-2 py-0.5 text-[10px] rounded-full bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 font-medium">SYSTÈME</span>}
+              </div>
+              {!r.isSystem && (
+                <button
+                  onClick={() => { setSelectedRole(r.code); setAddPermInput(''); setAddModalOpen(true); }}
+                  className="px-3 py-1 rounded-xl bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700 transition-colors"
+                >
+                  + Permission
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {r.permissions.map((p) => (
+                <div key={p} className="flex items-center gap-1 group">
+                  <code className="px-2 py-0.5 text-[10px] rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">{p}</code>
+                  {!r.isSystem && p !== '*' && (
+                    <button
+                      onClick={() => handleRemovePermission(r.code, p)}
+                      disabled={saving}
+                      className="opacity-0 group-hover:opacity-100 w-4 h-4 rounded-full bg-red-100 dark:bg-red-900/30 text-red-500 text-[10px] flex items-center justify-center hover:bg-red-200 transition-all"
+                      title={`Retirer ${p}`}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              ))}
+              {r.permissions.length === 0 && (
+                <span className="text-xs text-slate-400 italic">Aucune permission attribuée</span>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Modal ajout de permission */}
+      {addModalOpen && selectedRole && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="w-full max-w-md p-6 rounded-3xl bg-white dark:bg-[#0B2D31] border border-slate-200 dark:border-teal-800 shadow-2xl space-y-4">
+            <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+              🛡 Ajouter une permission — <span className={`px-2 py-0.5 rounded-full text-xs font-bold ${roleColors[selectedRole]}`}>{selectedRole}</span>
+            </h3>
+            <div>
+              <label className="text-xs font-semibold text-slate-500 block mb-1">Code de permission</label>
+              <input
+                value={addPermInput}
+                onChange={(e) => setAddPermInput(e.target.value)}
+                placeholder="ex: catalog:write, orders:read:all"
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#0A2225] border border-slate-300 dark:border-teal-800 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-teal-500"
+                onKeyDown={(e) => e.key === 'Enter' && handleAddPermission()}
+              />
+              <p className="text-[11px] text-slate-400 mt-1">Format : <code>domaine:action[:scope]</code> — ex: <code>orders:read:own</code></p>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button onClick={() => setAddModalOpen(false)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-teal-700 text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-teal-900/30 transition-colors">
+                Annuler
+              </button>
+              <button
+                onClick={handleAddPermission}
+                disabled={!addPermInput.trim() || saving}
+                className="px-4 py-2 rounded-xl bg-teal-600 text-white text-sm font-semibold hover:bg-teal-700 transition-colors disabled:opacity-50"
+              >
+                {saving ? 'Enregistrement…' : 'Ajouter'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <p className="text-xs text-slate-400 pt-2">
+        Source : <code>ROLE_GRANULAR_PERMISSIONS</code> dans <code>securityCrypto.ts</code> — les modifications sont actives immédiatement en mémoire et tracées dans le journal d'audit.
+      </p>
+    </div>
+  );
+};
 
 export const AdminWorkspacePage: React.FC<{
   section:
@@ -73,6 +372,7 @@ export const AdminWorkspacePage: React.FC<{
     | 'finance'
     | 'logistique'
     | 'security'
+    | 'security-frozen'
     | 'import-export'
     | 'ai-config'
     | 'room-live'
@@ -80,11 +380,17 @@ export const AdminWorkspacePage: React.FC<{
     | 'audit'
     | 'backups'
     | 'reports'
-    | 'parametres';
+    | 'parametres'
+    | 'companies'
+    | 'roles-permissions'
+    | 'messagerie'
+    | 'notifications'
+    | 'support-tickets'
+    | 'translation'
+    | 'settings';
 }> = ({ section }) => {
   const {
     currentUser,
-    switchUserAccount,
     products,
     categories,
     addCategory,
@@ -102,7 +408,6 @@ export const AdminWorkspacePage: React.FC<{
     backups,
     createManualBackup,
     approveBackupRestore,
-    auditLogs,
     floatingButtons,
     toggleFloatingButton,
     vehicles,
@@ -123,7 +428,6 @@ export const AdminWorkspacePage: React.FC<{
     kmsOperationsHistory,
     simulateKmsEnvelopeCipher,
     exportDatasetAction,
-    verifyAuditChainAction,
     disputes,
     financialAnomalies,
     resolveOrderDispute,
@@ -136,6 +440,16 @@ export const AdminWorkspacePage: React.FC<{
 
   const params = useParams();
   const [search, setSearch] = useState('');
+  const [usersList, setUsersList] = useState<AdminUserView[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [usersError, setUsersError] = useState('');
+  const [usersRefreshVersion, setUsersRefreshVersion] = useState(0);
+  const [dashboardAnalytics, setDashboardAnalytics] = useState<RoleSpecificAnalytics | null>(null);
+  const [dashboardAnalyticsLoading, setDashboardAnalyticsLoading] = useState(false);
+  const [dashboardAnalyticsError, setDashboardAnalyticsError] = useState('');
+  const [dashboardPeriod, setDashboardPeriod] = useState<AnalyticsPeriod>('30D');
+  const [adminKpis, setAdminKpis] = useState<AdminDashboardKpis | null>(null);
+  const [adminKpisLoading, setAdminKpisLoading] = useState(false);
   const [revokeUserTarget, setRevokeUserTarget] = useState<string | null>(null);
   const [activeGeminiModel, setActiveGeminiModel] = useState<'gemini-1.5-pro' | 'gemini-1.5-flash' | 'gemini-2.0-flash'>('gemini-1.5-pro');
 
@@ -172,7 +486,7 @@ export const AdminWorkspacePage: React.FC<{
   } | null>(null);
 
   // États Section 6 (Logistique)
-  const [logisticsTab, setLogisticsTab] = useState<'fleet' | 'shipments' | 'map' | 'incidents' | 'pod'>('fleet');
+  const [logisticsTab, setLogisticsTab] = useState<'fleet' | 'shipments' | 'incidents' | 'pod'>('fleet');
 
   // États Section 7 (IA, OCR & Traduction)
   const [aiTab, setAiTab] = useState<'models-ocr' | 'glossary'>('models-ocr');
@@ -198,60 +512,90 @@ export const AdminWorkspacePage: React.FC<{
   // PROMPT 11 : États locaux pour KMS Playground, Exports & Sandbox
   const [envelopeInput, setEnvelopeInput] = useState('Dossier confidentiel KYC Passeport #FR-99201 - Chiffré en mémoire');
   const [envelopeOutput, setEnvelopeOutput] = useState<EnvelopeCipherResult | null>(null);
-  const [chainVerification, setChainVerification] = useState<{
-    isChainIntact: boolean;
-    totalEntriesVerified: number;
-    latestHash: string;
-    verifiedAt: string;
-  } | null>(null);
-  const [exportEntity, setExportEntity] = useState<'PRODUCTS' | 'ORDERS' | 'ENTRIES' | 'AUDIT_LOGS'>('PRODUCTS');
+  const [exportEntity, setExportEntity] = useState<'PRODUCTS' | 'ORDERS' | 'ENTRIES'>('PRODUCTS');
   const [exportFormat, setExportFormat] = useState<ImportExportFormat>('CSV');
   const [backupRestoreReport, setBackupRestoreReport] = useState<any | null>(null);
 
-  // Statuts modifiables dynamiquement pour les utilisateurs de démonstration
-  const [userStatuses, setUserStatuses] = useState<Record<string, { isSuspended: boolean; reason?: string }>>({
-    'usr-transp-01': { isSuspended: true, reason: 'Suspension automatique J+7 : Pièces obligatoires d’assurance manquantes' },
-  });
+  useEffect(() => {
+    if (section !== 'users' && section !== 'user-detail') return;
+    let active = true;
+    setUsersLoading(true);
+    setUsersError('');
+    void requestAdminApi<AdminAccountRecord[]>('/api/v1/users')
+      .then((accounts) => {
+        if (!active) return;
+        setUsersList(accounts.map((account) => ({
+          id: account.userId,
+          email: account.email,
+          firstName: account.firstName,
+          lastName: account.lastName,
+          companyName: account.companyName,
+          jurisdiction: account.country,
+          phone: account.phone,
+          role: account.role,
+          kycStatus: account.kycStatus,
+          mfaEnabled: account.mfaEnabled,
+          isSuspended: account.isSuspended,
+          suspensionReason: account.suspensionReason,
+          isDeactivated: account.isDeactivated,
+          activeSessionId: '',
+          permissions: [],
+        })));
+      })
+      .catch((loadError: unknown) => {
+        if (active) setUsersError(loadError instanceof Error ? loadError.message : 'Impossible de charger les comptes.');
+      })
+      .finally(() => {
+        if (active) setUsersLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [section, usersRefreshVersion]);
 
-  const usersList = import.meta.env.PROD
-    ? []
-    : Object.entries(DEMO_USERS).flatMap(([key, u]) =>
-        u
-          ? [
-              {
-                key,
-                ...u,
-                isSuspended: userStatuses[u.id]?.isSuspended ?? u.isSuspended ?? false,
-                suspensionReason: userStatuses[u.id]?.reason ?? u.suspensionReason,
-              },
-            ]
-          : []
-      );
+  useEffect(() => {
+    if (section !== 'dashboard') return;
+    let active = true;
+    setDashboardAnalyticsLoading(true);
+    setDashboardAnalyticsError('');
+    const query = new URLSearchParams({ period: dashboardPeriod });
+    void requestAdminApi<RoleSpecificAnalytics>(`/api/v1/analytics/dashboard?${query.toString()}`)
+      .then((result) => {
+        if (active) setDashboardAnalytics(result);
+      })
+      .catch((loadError: unknown) => {
+        if (active) setDashboardAnalyticsError(loadError instanceof Error ? loadError.message : 'Impossible de charger les indicateurs.');
+      })
+      .finally(() => {
+        if (active) setDashboardAnalyticsLoading(false);
+      });
+
+    // LOT 3 : KPIs réels agrégés par le AdminDashboardService
+    setAdminKpisLoading(true);
+    void requestAdminApi<AdminDashboardKpis>('/api/v1/admin/dashboard')
+      .then((result) => {
+        if (active) setAdminKpis(result);
+      })
+      .catch(() => {
+        // KPIs agrégés indisponibles — les cartes existantes prennent le relais
+      })
+      .finally(() => {
+        if (active) setAdminKpisLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [dashboardPeriod, section]);
 
   const selectedUser =
-    usersList.find((u) => u.id === params.id) ??
-    usersList[0] ?? {
-      key: 'GUEST',
-      ...currentUser,
-      isSuspended: false,
-      suspensionReason: undefined,
-    };
+    params.id ? usersList.find((u) => u.id === params.id) : undefined;
   const selectedKycDossier =
-    kycDossiers.find((d) => d.id === params.id) ?? kycDossiers[0];
+    params.id ? kycDossiers.find((d) => d.id === params.id) : undefined;
 
-  // Métriques de gouvernance du Tableau de bord (Piler 1)
-  const totalUsersCount = usersList.length;
-  const activeClientsCount = usersList.filter((u) => u.role === 'CLIENT' && !u.isSuspended).length;
-  const activeSuppliersCount = usersList.filter((u) => u.role === 'FOURNISSEUR' && !u.isSuspended).length;
-  const activeCarriersCount = usersList.filter((u) => u.role === 'TRANSPORTEUR' && !u.isSuspended).length;
-  const accountantsCount = usersList.filter((u) => ['COMPTABLE', 'SUPPORT'].includes(u.role)).length;
-  const recentRegistrationsCount = 7;
-  const pendingKycCount = kycDossiers.filter((k) => k.status === 'PENDING_SUBMISSION' || k.status === 'SUBMITTED_IN_TIME_PENDING_REVIEW' || k.status === 'COMPLEMENT_REQUESTED').length;
-  const suspendedUsersCount = usersList.filter((u) => u.isSuspended).length;
-  const totalOrdersCount = orders.length;
-  const totalGmvAmount = orders.reduce((sum, o) => sum + (parseFloat(o.totalAmount) || 0), 0) || 243000.0;
-  const totalPaymentsAmount = payments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0) || 60000.0;
-  const activeDeliveriesCount = shipments.filter((s) => s.status !== 'DELIVERED').length || 2;
+  const analyticsMetric = (id: string) => dashboardAnalytics?.kpis.find((metric) => metric.id === id);
+  const roleBreakdown = dashboardAnalytics?.breakdowns.find((breakdown) => breakdown.title === 'Répartition des rôles')?.items ?? [];
+  const roleCount = (role: UserRoleCode) => roleBreakdown.find((item) => item.category === role)?.count ?? 0;
+  const unavailableDashboardValue = dashboardAnalyticsLoading ? 'Chargement…' : 'Non disponible';
 
   // Calcul déterministe d'amortissement via AccountingEngine (Decimal.js)
   const handleCalculateSchedule = () => {
@@ -277,8 +621,7 @@ export const AdminWorkspacePage: React.FC<{
     }
   };
 
-  // Bascule du statut Actif / Suspendu d'un utilisateur
-  const handleToggleUserSuspension = () => {
+  const handleToggleUserSuspension = async () => {
     if (!suspendedUserTarget) return;
     const willSuspend = !suspendedUserTarget.isSuspended;
     if (willSuspend && !suspensionReasonInput.trim()) {
@@ -286,23 +629,57 @@ export const AdminWorkspacePage: React.FC<{
       return;
     }
 
-    setUserStatuses((prev) => ({
-      ...prev,
-      [suspendedUserTarget.id]: {
-        isSuspended: willSuspend,
-        reason: willSuspend ? suspensionReasonInput.trim() : undefined,
-      },
-    }));
+    try {
+      const csrfToken = await getAdminCsrfToken();
+      await requestAdminApi(
+        willSuspend ? '/api/v1/admin/users/suspend' : '/api/v1/admin/users/unsuspend',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+          body: JSON.stringify(
+            willSuspend
+              ? { userId: suspendedUserTarget.id, reason: suspensionReasonInput.trim() }
+              : { userId: suspendedUserTarget.id }
+          ),
+        }
+      );
+      setUsersList((current) => current.map((user) => user.id === suspendedUserTarget.id
+        ? {
+            ...user,
+            isSuspended: willSuspend,
+            suspensionReason: willSuspend ? suspensionReasonInput.trim() : undefined,
+          }
+        : user));
+      setSuspendedUserTarget(null);
+      setSuspensionReasonInput('');
+      notifyToast(
+        willSuspend ? 'Compte suspendu par le serveur.' : 'Compte réactivé par le serveur.',
+        willSuspend ? 'warning' : 'success'
+      );
+    } catch (actionError) {
+      notifyToast(actionError instanceof Error ? actionError.message : 'Impossible de modifier le statut du compte.', 'error');
+    } finally {
+    }
+  };
 
-    notifyToast(
-      willSuspend
-        ? `Compte ${suspendedUserTarget.name} suspendu. Motif consigné : "${suspensionReasonInput.trim()}"`
-        : `Compte ${suspendedUserTarget.name} réactivé avec succès.`,
-      willSuspend ? 'warning' : 'success'
-    );
-
-    setSuspendedUserTarget(null);
-    setSuspensionReasonInput('');
+  const handleRevokeUserSessions = async () => {
+    if (!revokeUserTarget) return;
+    try {
+      const csrfToken = await getAdminCsrfToken();
+      await requestAdminApi(
+        `/api/v1/admin/security/users/${encodeURIComponent(revokeUserTarget)}/revoke-all-sessions`,
+        {
+          method: 'POST',
+          headers: { 'X-CSRF-Token': csrfToken },
+        }
+      );
+      setRevokeUserTarget(null);
+      setUsersRefreshVersion((version) => version + 1);
+      notifyToast('Les sessions ont été révoquées par le serveur.', 'success');
+    } catch (actionError) {
+      notifyToast(actionError instanceof Error ? actionError.message : 'Impossible de révoquer les sessions.', 'error');
+    } finally {
+    }
   };
 
   return (
@@ -320,7 +697,7 @@ export const AdminWorkspacePage: React.FC<{
               Centre de Gouvernance TRADELINK V6.0
             </h1>
             <p className="text-xs text-teal-200 mt-0.5">
-              Connecté en tant que : <strong>{currentUser.firstName} {currentUser.lastName}</strong> ({currentUser.id}) • Session Redis : <code className="ltr-preserve">{currentUser.activeSessionId}</code>
+              Connecté en tant que : <strong>{currentUser.firstName} {currentUser.lastName}</strong> ({currentUser.id}) • Session : <code className="ltr-preserve">{currentUser.activeSessionId}</code>
             </p>
           </div>
         </div>
@@ -337,6 +714,14 @@ export const AdminWorkspacePage: React.FC<{
             { to: '/admin/ai-config', label: '7. IA, OCR & Traduction' },
             { to: '/admin/room-live', label: '8. Room Live' },
             { to: '/admin/security', label: '9. Sécurité & KMS' },
+            { to: '/admin/security/frozen', label: '🔒 Comptes gelés' },
+            { to: '/admin/companies', label: '🏢 Entreprises' },
+            { to: '/admin/roles-permissions', label: '🛡️ Rôles & Permissions' },
+            { to: '/admin/messagerie', label: '💬 Messagerie' },
+            { to: '/admin/notifications', label: '🔔 Notifications' },
+            { to: '/admin/support-tickets', label: '🎫 Support Global' },
+            { to: '/admin/translation', label: '🌐 Traductions' },
+            { to: '/admin/settings', label: '⚙️ Paramètres Globaux' },
             { to: '/admin/import-export', label: 'Sandbox Import' },
             { to: '/admin/audit', label: 'Audit Logs' },
             { to: '/admin/backups', label: 'Sauvegardes (2x)' },
@@ -356,6 +741,14 @@ export const AdminWorkspacePage: React.FC<{
                 (section === 'ai-config' && l.to.includes('ai-config')) ||
                 (section === 'room-live' && l.to.includes('room-live')) ||
                 (section === 'security' && l.to.includes('security')) ||
+                (section === 'security-frozen' && l.to.includes('security/frozen')) ||
+                (section === 'companies' && l.to.includes('companies')) ||
+                (section === 'roles-permissions' && l.to.includes('roles-permissions')) ||
+                (section === 'messagerie' && l.to.includes('messagerie')) ||
+                (section === 'notifications' && l.to.includes('notifications')) ||
+                (section === 'support-tickets' && l.to.includes('support-tickets')) ||
+                (section === 'translation' && l.to.includes('translation')) ||
+                (section === 'settings' && l.to.includes('settings')) ||
                 (section === 'import-export' && l.to.includes('import-export')) ||
                 (section === 'audit' && l.to.includes('audit')) ||
                 (section === 'backups' && l.to.includes('backups')) ||
@@ -376,121 +769,102 @@ export const AdminWorkspacePage: React.FC<{
       {/* ===================================================================== */}
       {section === 'dashboard' && (
         <div className="space-y-6">
-          {/* BANDEAU DES ALERTES SYSTÈME EN TEMPS RÉEL */}
-          <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-xs space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-amber-800 dark:text-amber-300 flex items-center gap-2 text-sm">
-                <AlertCircle className="w-4 h-4 text-amber-500" />
-                Alertes Système en Direct & Contrôles Souverains
-              </span>
-              <Badge variant="orange">4 Alertes Actives</Badge>
-            </div>
-            <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-2 pt-1 text-slate-700 dark:text-slate-300">
-              <div className="p-2.5 rounded-xl bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800">
-                <p className="font-bold text-amber-600 dark:text-amber-400">KYC J+7 Automatique</p>
-                <p className="text-[11px] text-slate-500 mt-0.5">Transporteur usr-transp-01 suspendu conditionnellement. Pièces requises.</p>
-              </div>
-              <div className="p-2.5 rounded-xl bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800">
-                <p className="font-bold text-emerald-600 dark:text-emerald-400">Immunité J+7 Respectée</p>
-                <p className="text-[11px] text-slate-500 mt-0.5">Client Atlas Import protégé car pièces soumises dans les délais à J+2.</p>
-              </div>
-              <div className="p-2.5 rounded-xl bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800">
-                <p className="font-bold text-teal-600 dark:text-teal-400">KMS KEK Souveraine</p>
-                <p className="text-[11px] text-slate-500 mt-0.5">Rotation programmée effectuée. Chiffrement enveloppe AES-256 actif.</p>
-              </div>
-              <div className="p-2.5 rounded-xl bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800">
-                <p className="font-bold text-blue-600 dark:text-blue-400">Session Unique Redis</p>
-                <p className="text-[11px] text-slate-500 mt-0.5">7 sessions uniques actives. Invalidation instantanée multi-postes.</p>
-              </div>
-            </div>
-          </div>
+          <Card
+            title="Alertes de sécurité"
+            subtitle="Alertes ouvertes et en investigation renvoyées par le serveur."
+            action={<Link to="/admin/audit"><Button size="sm" variant="secondary">Journal d’audit</Button></Link>}
+          >
+            <AdminSecurityAlertSummary />
+          </Card>
 
           {/* 12 CARTES D'INDICATEURS DU CAHIER DES CHARGES */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
             {[
               {
                 title: 'Volume Commercial (GMV)',
-                value: formatCurrency(totalGmvAmount),
-                sub: '+14.2% ce mois • B2B Maritime',
+                value: analyticsMetric('kpi-gmv')?.value ?? unavailableDashboardValue,
+                sub: analyticsMetric('kpi-gmv')?.description ?? 'Indicateur calculé par l’API Analytics.',
                 icon: 'analytics' as const,
                 to: '/admin/commercial',
                 highlight: true,
               },
               {
-                title: 'Transactions & Paiements',
-                value: formatCurrency(totalPaymentsAmount),
-                sub: 'Stripe Escrow & Virement SWIFT',
+                title: 'Transactions Confirmées',
+                value: adminKpis ? `${adminKpis.commerce.transactionsConfirmed}` : '…',
+                sub: adminKpis
+                  ? `${adminKpis.commerce.transactionsPending} en attente • Source : ${adminKpis.dataSource}`
+                  : 'Agrégat de paiement calculé par le AdminDashboardService.',
                 icon: 'payment' as const,
                 to: '/admin/finance',
                 highlight: true,
               },
               {
                 title: 'Commandes Enregistrées',
-                value: `${totalOrdersCount} Commandes`,
-                sub: '100% traitées sous contrat cadre',
+                value: analyticsMetric('kpi-orders')?.value ?? unavailableDashboardValue,
+                sub: analyticsMetric('kpi-orders')?.description ?? 'Indicateur calculé par l’API Analytics.',
                 icon: 'parcel-stack' as const,
                 to: '/admin/commercial',
               },
               {
                 title: 'Livraisons en Cours',
-                value: `${activeDeliveriesCount} Expéditions`,
-                sub: 'Suivi GPS temps réel actif',
+                value: adminKpis ? `` : '…',
+                sub: adminKpis ? ` livrées ·  incident(s)` : 'Chargement logistique…',
                 icon: 'semi-truck' as const,
                 to: '/admin/logistique',
               },
               {
                 title: 'Utilisateurs Totaux',
-                value: `${totalUsersCount} Comptes`,
-                sub: 'Rôles RBAC strictement isolés',
+                value: analyticsMetric('kpi-users')?.value ?? unavailableDashboardValue,
+                sub: analyticsMetric('kpi-users')?.description ?? 'Indicateur calculé par l’API Analytics.',
                 icon: 'fleet-keys' as const,
                 to: '/admin/users',
               },
               {
-                title: 'Clients Actifs',
-                value: `${activeClientsCount} Clients B2B`,
-                sub: 'Acheteurs industriels validés',
+                title: 'Comptes CLIENT',
+                value: `${roleCount('CLIENT')}`,
+                sub: 'Comptes répertoriés par le serveur.',
                 icon: 'pallet-load' as const,
                 to: '/admin/users',
               },
               {
-                title: 'Fournisseurs Actifs',
-                value: `${activeSuppliersCount} Fournisseurs`,
-                sub: 'Distributeurs & Fabricants agréés',
+                title: 'Comptes FOURNISSEUR',
+                value: `${roleCount('FOURNISSEUR')}`,
+                sub: 'Comptes répertoriés par le serveur.',
                 icon: 'warehouse' as const,
                 to: '/admin/users',
               },
               {
-                title: 'Transporteurs Actifs',
-                value: `${activeCarriersCount} Transporteurs`,
-                sub: 'Flotte multimodale & ATP FRC',
-                icon: 'route-map' as const,
+                title: 'Comptes TRANSPORTEUR',
+                value: `${roleCount('TRANSPORTEUR')}`,
+                sub: 'Comptes répertoriés par le serveur.',
+                icon: 'semi-truck' as const,
                 to: '/admin/users',
               },
               {
                 title: 'Comptables & Support',
-                value: `${accountantsCount} Agents`,
-                sub: 'Lecture seule source & SLA 99.9%',
+                value: `${roleCount('COMPTABLE') + roleCount('SUPPORT')}`,
+                sub: 'Comptes répertoriés par le serveur.',
                 icon: 'support' as const,
                 to: '/admin/users',
               },
               {
                 title: 'Inscriptions Récentes',
-                value: `+${recentRegistrationsCount} ce mois`,
-                sub: 'Nouveaux dossiers KYC ouverts',
+                value: adminKpis ? `` : '…',
+                sub: adminKpis ? `Nouveaux comptes sur 30 jours · Source : ` : 'Chargement…',
                 icon: 'checklist' as const,
                 to: '/admin/users',
               },
               {
                 title: 'Dossiers KYC en Revue',
-                value: `${pendingKycCount} Dossiers`,
-                sub: 'Revue sous protocole J+7',
+                value: adminKpis ? `` : '…',
+                sub: adminKpis ? ` approuvés ·  refusés` : 'Chargement KYC…',
                 icon: 'customs-stamp' as const,
                 to: '/admin/kyc',
               },
               {
                 title: 'Comptes Suspendus J+7',
-                value: `${suspendedUsersCount} Compte(s)`,
-                sub: 'Régularisation attendue',
+                value: adminKpis ? `` : '…',
+                sub: adminKpis ? ` gelé(s) ·  en attente vérif.` : 'Chargement…',
                 icon: 'hazardous-goods' as const,
                 to: '/admin/users',
               },
@@ -520,201 +894,87 @@ export const AdminWorkspacePage: React.FC<{
             ))}
           </div>
 
-          {/* GRAPHIQUES ÉVOLUTIFS & STATISTIQUES INTERACTIVES (SVG) */}
           <div className="grid lg:grid-cols-3 gap-6">
             <Card
               className="lg:col-span-2"
-              title="Évolution du Volume Commercial (GMV) & Commandes (6 derniers mois)"
-              subtitle="Croissance mensuelle certifiée sans données fictives en production"
+              title="Commandes créées sur la période"
+              subtitle="Série temporelle fournie par l’API Analytics du serveur."
             >
-              <div className="space-y-4">
-                <div className="h-64 w-full">
-                  <svg viewBox="0 0 540 220" className="w-full h-full text-xs">
-                    {/* Grille et repères */}
-                    <line x1="50" y1="20" x2="520" y2="20" stroke="currentColor" strokeOpacity="0.1" />
-                    <line x1="50" y1="60" x2="520" y2="60" stroke="currentColor" strokeOpacity="0.1" />
-                    <line x1="50" y1="100" x2="520" y2="100" stroke="currentColor" strokeOpacity="0.1" />
-                    <line x1="50" y1="140" x2="520" y2="140" stroke="currentColor" strokeOpacity="0.1" />
-                    <line x1="50" y1="180" x2="520" y2="180" stroke="currentColor" strokeOpacity="0.2" />
-
-                    <text x="15" y="25" fill="currentColor" opacity="0.6">250 k€</text>
-                    <text x="15" y="65" fill="currentColor" opacity="0.6">200 k€</text>
-                    <text x="15" y="105" fill="currentColor" opacity="0.6">150 k€</text>
-                    <text x="15" y="145" fill="currentColor" opacity="0.6">100 k€</text>
-                    <text x="25" y="185" fill="currentColor" opacity="0.6">0 k€</text>
-
-                    {/* Barres mensuelles */}
-                    {[
-                      { month: 'Juin', val: 140, cmd: 18, x: 80 },
-                      { month: 'Juil', val: 165, cmd: 22, x: 155 },
-                      { month: 'Août', val: 190, cmd: 25, x: 230 },
-                      { month: 'Sept', val: 210, cmd: 29, x: 305 },
-                      { month: 'Oct', val: 228, cmd: 34, x: 380 },
-                      { month: 'Nov', val: 243, cmd: 38, x: 455 },
-                    ].map((b) => {
-                      const barH = (b.val / 250) * 160;
-                      const y = 180 - barH;
-                      return (
-                        <g key={b.month} className="group cursor-pointer">
-                          <rect
-                            x={b.x}
-                            y={y}
-                            width="38"
-                            height={barH}
-                            rx="6"
-                            fill="url(#gmvBarGrad)"
-                            className="transition-all opacity-85 group-hover:opacity-100"
-                          />
-                          <text
-                            x={b.x + 19}
-                            y={y - 8}
-                            textAnchor="middle"
-                            fill="#E85D22"
-                            fontWeight="bold"
-                            fontSize="11"
-                          >
-                            {b.val}k€
-                          </text>
-                          <text
-                            x={b.x + 19}
-                            y="200"
-                            textAnchor="middle"
-                            fill="currentColor"
-                            opacity="0.8"
-                            fontSize="11"
-                          >
-                            {b.month}
-                          </text>
-                        </g>
-                      );
-                    })}
-
-                    <defs>
-                      <linearGradient id="gmvBarGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#E85D22" />
-                        <stop offset="100%" stopColor="#0B3438" />
-                      </linearGradient>
-                    </defs>
-                  </svg>
-                </div>
-                <div className="flex flex-wrap items-center justify-between text-xs text-slate-500 pt-2 border-t border-slate-200 dark:border-teal-800">
-                  <span className="flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded bg-[#E85D22]" /> Volume GMV Facturé
-                  </span>
-                  <span>Moyenne du panier de commande : <strong>6 394,73 €</strong></span>
-                  <span>Taux de croissance global : <strong>+73.5%</strong> sur 6 mois</span>
-                </div>
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-slate-500">Les montants de devises différentes ne sont pas additionnés.</p>
+                <select
+                  aria-label="Période des indicateurs"
+                  value={dashboardPeriod}
+                  onChange={(event) => setDashboardPeriod(event.target.value as AnalyticsPeriod)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-teal-800 dark:bg-[#071E22]"
+                >
+                  <option value="7D">7 jours</option>
+                  <option value="30D">30 jours</option>
+                  <option value="90D">90 jours</option>
+                  <option value="1Y">1 an</option>
+                </select>
               </div>
+              {dashboardAnalyticsError && <p role="alert" className="mb-3 text-sm text-red-600">{dashboardAnalyticsError}</p>}
+              {dashboardAnalyticsLoading ? (
+                <p className="text-sm text-slate-500">Chargement des indicateurs…</p>
+              ) : (dashboardAnalytics?.timeSeries.length ?? 0) === 0 ? (
+                <p className="text-sm text-slate-500">Aucune commande sur la période sélectionnée.</p>
+              ) : (
+                <div className="space-y-2">
+                  {(dashboardAnalytics?.timeSeries.slice(-12) ?? []).map((point) => {
+                    const maximum = Math.max(1, ...(dashboardAnalytics?.timeSeries.map((item) => item.primaryValue) ?? []));
+                    return (
+                      <div key={point.date} className="grid grid-cols-[7rem_1fr_2rem] items-center gap-3 text-xs">
+                        <span className="font-mono text-slate-500">{point.label}</span>
+                        <span className="h-2 overflow-hidden rounded bg-slate-100 dark:bg-teal-950">
+                          <span className="block h-full rounded bg-[#E85D22]" style={{ width: `${(point.primaryValue / maximum) * 100}%` }} />
+                        </span>
+                        <strong className="text-right">{point.primaryValue}</strong>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </Card>
 
-            <Card
-              title="Répartition & Conformité KYC"
-              subtitle="Score global de conformité légale"
-            >
-              <div className="flex flex-col items-center justify-center p-2 space-y-4">
-                <div className="relative w-44 h-44">
-                  <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
-                    <circle cx="50" cy="50" r="38" fill="none" stroke="currentColor" strokeOpacity="0.1" strokeWidth="12" />
-                    {/* Cercle Validés 65% */}
-                    <circle
-                      cx="50"
-                      cy="50"
-                      r="38"
-                      fill="none"
-                      stroke="#10B981"
-                      strokeWidth="12"
-                      strokeDasharray="155.1 238.7"
-                      strokeDashoffset="0"
-                    />
-                    {/* Cercle Soumis à temps 25% */}
-                    <circle
-                      cx="50"
-                      cy="50"
-                      r="38"
-                      fill="none"
-                      stroke="#F59E0B"
-                      strokeWidth="12"
-                      strokeDasharray="59.6 238.7"
-                      strokeDashoffset="-155.1"
-                    />
-                    {/* Cercle Suspendus J+7 10% */}
-                    <circle
-                      cx="50"
-                      cy="50"
-                      r="38"
-                      fill="none"
-                      stroke="#EF4444"
-                      strokeWidth="12"
-                      strokeDasharray="24.0 238.7"
-                      strokeDashoffset="-214.7"
-                    />
-                  </svg>
-                  <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                    <span className="text-2xl font-black text-emerald-600 dark:text-emerald-400">85%</span>
-                    <span className="text-[10px] text-slate-400 font-semibold uppercase">Conformité</span>
-                  </div>
+            <Card title="Répartition des rôles" subtitle="Comptes visibles par l’API Analytics.">
+              {roleBreakdown.length === 0 ? (
+                <p className="text-sm text-slate-500">Aucun compte répertorié.</p>
+              ) : (
+                <div className="space-y-3">
+                  {roleBreakdown.map((item) => (
+                    <div key={item.category} className="space-y-1">
+                      <div className="flex justify-between gap-2 text-xs">
+                        <span>{item.label}</span>
+                        <strong>{item.count} · {item.percentage}%</strong>
+                      </div>
+                      <div className="h-2 overflow-hidden rounded bg-slate-100 dark:bg-teal-950">
+                        <span className="block h-full rounded bg-teal-600" style={{ width: `${item.percentage}%` }} />
+                      </div>
+                    </div>
+                  ))}
                 </div>
-
-                <div className="w-full space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> Dossiers Validés</span>
-                    <strong className="font-mono">65% (13)</strong>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-amber-500" /> Soumis à temps (Immunité J+7)</span>
-                    <strong className="font-mono">25% (5)</strong>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-red-500" /> Suspendus J+7</span>
-                    <strong className="font-mono">10% (2)</strong>
-                  </div>
-                </div>
-              </div>
+              )}
             </Card>
           </div>
 
           {/* FLUX D'ACTIVITÉ RÉCENTE (AUDIT STREAM) */}
           <Card
             title="Activité Récente & Événements Critiques"
-            subtitle="Extrait en temps réel du journal d'audit append-only avec identifiant de corrélation"
+            subtitle="Événements disponibles depuis l’API d’audit du serveur"
             action={
               <Link to="/admin/audit">
                 <Button size="sm" variant="secondary">Voir tout le journal d'audit</Button>
               </Link>
             }
           >
-            <div className="space-y-2.5">
-              {auditLogs.slice(0, 5).map((log) => (
-                <div
-                  key={log.id}
-                  className="p-3 rounded-xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800 flex flex-wrap items-center justify-between gap-3 text-xs"
-                >
-                  <div className="flex items-center gap-3">
-                    <Badge variant={log.result === 'SUCCESS' ? 'success' : 'danger'}>
-                      {log.result}
-                    </Badge>
-                    <div>
-                      <p className="font-bold text-slate-900 dark:text-white">
-                        {log.action} • {log.targetType} ({log.targetId})
-                      </p>
-                      <p className="text-[11px] text-slate-500">
-                        Initié par <strong>{log.actorName}</strong> ({log.actorRole}) • {log.details}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-right font-mono text-[11px] text-slate-400">
-                    <p>{log.timestamp}</p>
-                    <p className="text-[10px]">{log.correlationId}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
+            <AdminAuditActivity />
           </Card>
 
           {/* SUPERVISION DES 25 SERVICES BACKEND */}
           <Card
-            title="Supervision des 25 Services Backend (Chapitre 10 du Cahier des Charges)"
-            subtitle="Architecture Node.js / Express / Prisma / PostgreSQL / Redis / KMS / S3"
+            title="Composants backend répertoriés"
+            subtitle="Inventaire déclaratif du code; aucun contrôle de santé opérationnel n’est effectué ici."
           >
             <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
               {BACKEND_25_SERVICES.map((srv) => (
@@ -727,7 +987,7 @@ export const AdminWorkspacePage: React.FC<{
                       <span className="text-[11px] font-mono text-[#E85D22] font-bold">
                         #{srv.id} {srv.domain}
                       </span>
-                      <span className="w-2 h-2 rounded-full bg-emerald-500" title="Service Actif" />
+                      <span className="w-2 h-2 rounded-full bg-slate-400" title="État non vérifié" />
                     </div>
                     <p className="text-xs font-bold mt-1">{srv.name}</p>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
@@ -744,19 +1004,19 @@ export const AdminWorkspacePage: React.FC<{
 
           {/* SUPERVISION LOGISTIQUE GLOBALE & CONFORMITÉ FLOTTE */}
           <Card
-            title="Supervision Logistique Multimodale & Conformité de Flotte (Prompt 9)"
-            subtitle="Télémétrie des transporteurs agréés, agréments ATP froid et suivi des incidents de transit"
+            title="Synthèse des données logistiques"
+            subtitle="Informations présentes dans le contexte applicatif; disponibilité, certificats et télémétrie ne sont pas vérifiés ici."
           >
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4 text-xs">
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800">
                 <div className="flex items-center justify-between mb-1">
-                  <span className="font-semibold text-slate-500">Flotte Agréée & Actuelle</span>
+                  <span className="font-semibold text-slate-500">Véhicules répertoriés</span>
                   <Truck className="w-4 h-4 text-[#E85D22]" />
                 </div>
                 <p className="text-xl font-black text-slate-900 dark:text-white">
-                  {vehicles.length} Véhicules ({vehicles.filter((v) => v.status === 'AVAILABLE').length} Disponibles)
+                  {vehicles.length} véhicules ({vehicles.filter((v) => v.status === 'AVAILABLE').length} disponibles dans le contexte)
                 </p>
-                <p className="text-slate-400 mt-1">MedFreight Multimodal Carriers • Licence TIR</p>
+                <p className="text-slate-400 mt-1">La disponibilité opérationnelle n’est pas vérifiée par cette vue.</p>
               </div>
 
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800">
@@ -765,9 +1025,9 @@ export const AdminWorkspacePage: React.FC<{
                   <ShieldCheck className="w-4 h-4 text-emerald-600" />
                 </div>
                 <p className="text-xl font-black text-slate-900 dark:text-white">
-                  {vehicles.filter((v) => v.hasAtpReeferCert).length} Certifiés FRC
+                  {vehicles.filter((v) => v.hasAtpReeferCert).length} déclarations ATP
                 </p>
-                <p className="text-slate-400 mt-1">Température dirigée -20°C à +12°C</p>
+                <p className="text-slate-400 mt-1">Validité des certificats non vérifiée.</p>
               </div>
 
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800">
@@ -778,7 +1038,7 @@ export const AdminWorkspacePage: React.FC<{
                 <p className="text-xl font-black text-slate-900 dark:text-white">
                   {missions.length} Missions • {incidents.filter((i) => i.status !== 'RESOLVED').length} Incident(s)
                 </p>
-                <p className="text-slate-400 mt-1">{shipments.length} Expéditions suivies par GPS</p>
+                <p className="text-slate-400 mt-1">{shipments.length} expéditions enregistrées.</p>
               </div>
             </div>
 
@@ -792,7 +1052,7 @@ export const AdminWorkspacePage: React.FC<{
                     <span className="font-mono font-bold text-slate-900 dark:text-white">{v.registrationPlate}</span>
                     <span className="text-slate-500">{v.brandModel}</span>
                     <Badge variant="orange">{v.vehicleType}</Badge>
-                    {v.hasAtpReeferCert && <Badge variant="success">ATP FRC Valide</Badge>}
+                    {v.hasAtpReeferCert && <Badge variant="neutral">ATP déclaré</Badge>}
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-slate-400 font-mono text-[11px]">Capacité : {v.capacityKg} kg</span>
@@ -979,15 +1239,6 @@ export const AdminWorkspacePage: React.FC<{
                       <Link to={`/admin/users/${u.id}`}>
                         <Button size="sm" variant="secondary">Fiche Détail</Button>
                       </Link>
-                      {!import.meta.env.PROD && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => switchUserAccount(u.key as DemoUserKey)}
-                        >
-                          Incarner
-                        </Button>
-                      )}
                       <Button
                         size="sm"
                         variant={u.isSuspended ? 'primary' : 'danger'}
@@ -1004,7 +1255,7 @@ export const AdminWorkspacePage: React.FC<{
                       <Button
                         size="sm"
                         variant="danger"
-                        onClick={() => setRevokeUserTarget(u.email)}
+                        onClick={() => setRevokeUserTarget(u.id)}
                       >
                         Révoquer Session
                       </Button>
@@ -1022,12 +1273,7 @@ export const AdminWorkspacePage: React.FC<{
             title="Confirmer la révocation de session Redis"
             description={`Voulez-vous invalider immédiatement la session active et les jetons de rafraîchissement pour le compte ${revokeUserTarget} ? Cette action sera consignée dans le journal d'audit.`}
             confirmLabel="Révoquer la session"
-            onConfirm={() =>
-              notifyToast(
-                `Session active et refresh tokens révoqués dans Redis pour ${revokeUserTarget}`,
-                'warning'
-              )
-            }
+            onConfirm={handleRevokeUserSessions}
           />
 
           {/* CONFIRM DIALOG : SUSPENSION / RÉACTIVATION AVEC MOTIF OBLIGATOIRE */}
@@ -1073,6 +1319,19 @@ export const AdminWorkspacePage: React.FC<{
       {/* ===================================================================== */}
       {section === 'user-detail' && (
         <div className="space-y-6">
+          {usersLoading ? (
+            <Card title="Chargement du compte">
+              <p className="text-sm text-slate-500">Chargement des données depuis l’API serveur…</p>
+            </Card>
+          ) : usersError ? (
+            <Card title="Compte indisponible">
+              <p role="alert" className="text-sm text-red-600">{usersError}</p>
+            </Card>
+          ) : !selectedUser ? (
+            <Card title="Compte introuvable">
+              <p className="text-sm text-slate-500">Aucun compte correspondant n’a été renvoyé par l’API serveur.</p>
+            </Card>
+          ) : (
           <Card
             title={`Fiche Détaillée Utilisateur : ${selectedUser.firstName} ${selectedUser.lastName}`}
             subtitle={`ID: ${selectedUser.id} • Entreprise : ${selectedUser.companyName} • Juridiction : ${selectedUser.jurisdiction}`}
@@ -1119,15 +1378,6 @@ export const AdminWorkspacePage: React.FC<{
                   >
                     {selectedUser.isSuspended ? 'Réactiver ce compte' : 'Suspendre ce compte'}
                   </Button>
-                  {!import.meta.env.PROD && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => switchUserAccount(selectedUser.key as DemoUserKey)}
-                    >
-                      Incarner ce profil
-                    </Button>
-                  )}
                 </div>
               </div>
 
@@ -1141,20 +1391,18 @@ export const AdminWorkspacePage: React.FC<{
                 <div className="space-y-1.5">
                   <p><strong>Identifiant de session unique :</strong></p>
                   <code className="text-emerald-700 dark:text-emerald-300 font-mono bg-emerald-500/10 px-2 py-0.5 rounded block truncate">
-                    {selectedUser.activeSessionId}
+                    {selectedUser.activeSessionId || 'Non exposée par l’API'}
                   </code>
                   <p className="text-slate-500 text-[11px] mt-1">
-                    Règle 2.2 : Un seul poste de travail actif. Toute nouvelle authentification révoque cette session.
+                    L’API de liste ne fournit pas l’empreinte du poste ni l’adresse IP.
                   </p>
-                  <p><strong>Poste de travail vérifié :</strong> Workstation Chrome 150 / Windows 11 (Fingerprint OK)</p>
-                  <p><strong>Dernière IP connue :</strong> 196.200.145.42 (Casablanca, MA)</p>
                 </div>
 
                 <div className="pt-2 border-t border-slate-200 dark:border-teal-800">
                   <Button
                     size="sm"
                     variant="danger"
-                    onClick={() => setRevokeUserTarget(selectedUser.email)}
+                    onClick={() => setRevokeUserTarget(selectedUser.id)}
                   >
                     Révoquer la session active immédiatement
                   </Button>
@@ -1179,36 +1427,15 @@ export const AdminWorkspacePage: React.FC<{
               </div>
             </div>
 
-            {/* HISTORIQUE DES CONNEXIONS RÉCENTES */}
-            <div className="mt-6 space-y-2 text-xs">
-              <h4 className="font-bold text-sm text-slate-900 dark:text-white">
-                Historique des Connexions Récentes (Audit Logins)
-              </h4>
-              <div className="space-y-2">
-                {[
-                  { ip: '196.200.145.42', city: 'Casablanca (MA)', ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150', time: '2026-11-18 10:14', status: 'SUCCESS' },
-                  { ip: '196.200.145.42', city: 'Casablanca (MA)', ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150', time: '2026-11-17 16:30', status: 'SUCCESS' },
-                  { ip: '82.165.197.1', city: 'Paris (FR)', ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', time: '2026-11-16 09:15', status: 'REVOKED' },
-                ].map((conn, idx) => (
-                  <div
-                    key={idx}
-                    className="p-3 rounded-xl bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-3">
-                      <Badge variant={conn.status === 'SUCCESS' ? 'success' : 'danger'}>
-                        {conn.status}
-                      </Badge>
-                      <div>
-                        <span className="font-mono font-bold">{conn.ip}</span> • {conn.city}
-                        <p className="text-[11px] text-slate-400 truncate max-w-md">{conn.ua}</p>
-                      </div>
-                    </div>
-                    <span className="font-mono text-slate-400">{conn.time}</span>
-                  </div>
-                ))}
-              </div>
+            <div className="mt-6 rounded-xl border border-slate-200 p-4 text-xs dark:border-teal-800">
+              <p className="font-bold text-slate-900 dark:text-white">Historique des connexions</p>
+              <p className="mt-1 text-slate-500">Les données détaillées d’IP et d’appareil ne sont pas exposées par l’API de liste. Consultez le journal d’audit serveur pour les événements enregistrés.</p>
+              <Link to="/admin/audit" className="mt-3 inline-flex">
+                <Button size="sm" variant="secondary">Ouvrir le journal d’audit</Button>
+              </Link>
             </div>
           </Card>
+          )}
         </div>
       )}
 
@@ -1378,7 +1605,7 @@ export const AdminWorkspacePage: React.FC<{
                             )}
                           </div>
                           <div className="flex flex-wrap gap-1 pt-1">
-                            {(p.status === 'PENDING_REVIEW' || p.status === 'DRAFT' || !p.status) && (
+                            {p.status === 'PENDING_REVIEW' && (
                               <button
                                 type="button"
                                 onClick={() => moderateProduct(p.id, 'APPROVE')}
@@ -1387,7 +1614,7 @@ export const AdminWorkspacePage: React.FC<{
                                 Approuver
                               </button>
                             )}
-                            {p.status !== 'DRAFT' && (
+                            {p.status === 'PENDING_REVIEW' && (
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1436,10 +1663,11 @@ export const AdminWorkspacePage: React.FC<{
                       const nameFr = window.prompt('Nom en Français :') || code;
                       const nameEn = window.prompt('Nom en Anglais :') || nameFr;
                       const nameAr = window.prompt('Nom en Arabe :') || nameFr;
+                      const nameEs = window.prompt('Nom en Espagnol :') || nameFr;
                       addCategory({
                         code,
-                        name: { fr: nameFr, en: nameEn, ar: nameAr },
-                        description: { fr: nameFr, en: nameEn, ar: nameAr },
+                        name: { fr: nameFr, en: nameEn, ar: nameAr, es: nameEs },
+                        description: { fr: nameFr, en: nameEn, ar: nameAr, es: nameEs },
                       });
                     }}
                   >
@@ -1519,11 +1747,12 @@ export const AdminWorkspacePage: React.FC<{
                               const nameFr = window.prompt('Nom en Français :') || code;
                               const nameEn = window.prompt('Nom en Anglais :') || nameFr;
                               const nameAr = window.prompt('Nom en Arabe :') || nameFr;
+                              const nameEs = window.prompt('Nom en Espagnol :') || nameFr;
                               addCategory({
                                 code,
                                 parentCategoryId: c.id,
-                                name: { fr: nameFr, en: nameEn, ar: nameAr },
-                                description: { fr: nameFr, en: nameEn, ar: nameAr },
+                                name: { fr: nameFr, en: nameEn, ar: nameAr, es: nameEs },
+                                description: { fr: nameFr, en: nameEn, ar: nameAr, es: nameEs },
                               });
                             }}
                             className="text-[11px] font-bold text-[#E85D22] hover:underline"
@@ -1700,13 +1929,15 @@ export const AdminWorkspacePage: React.FC<{
                   </div>
                   <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800 space-y-1">
                     <p className="font-bold text-slate-500">Assiette GMV Pris en Compte</p>
-                    <p className="text-2xl font-black text-slate-900 dark:text-white">{formatCurrency(totalGmvAmount)}</p>
+                    <p className="text-2xl font-black text-slate-900 dark:text-white">
+                      {formatCurrency(orders.reduce((sum, order) => sum + (parseFloat(order.totalAmount) || 0), 0))}
+                    </p>
                     <p className="text-slate-400">Commandes finalisées et livrées</p>
                   </div>
                   <div className="p-4 rounded-2xl bg-[#E85D22]/10 border border-[#E85D22]/30 space-y-1">
                     <p className="font-bold text-slate-500">Revenus de Commission TradeLink</p>
                     <p className="text-2xl font-black text-[#E85D22]">
-                      {formatCurrency((totalGmvAmount * parseFloat(platformCommissionPct)) / 100)}
+                      {formatCurrency((orders.reduce((sum, order) => sum + (parseFloat(order.totalAmount) || 0), 0) * parseFloat(platformCommissionPct || '0')) / 100)}
                     </p>
                     <p className="text-slate-400">Prélèvement automatique Stripe Connect</p>
                   </div>
@@ -1936,7 +2167,9 @@ export const AdminWorkspacePage: React.FC<{
                   </div>
                   <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-1">
                     <p className="font-bold text-slate-500">Total Encaissé (Escrow & SWIFT)</p>
-                    <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400">{formatCurrency(totalPaymentsAmount)}</p>
+                    <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400">
+                      {formatCurrency(payments.reduce((sum, payment) => sum + (parseFloat(payment.amount) || 0), 0))}
+                    </p>
                     <p className="text-slate-400">100% rapproché en banque</p>
                   </div>
                   <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-1">
@@ -2609,14 +2842,13 @@ export const AdminWorkspacePage: React.FC<{
       {section === 'logistique' && (
         <div className="space-y-6">
           <Card
-            title="Supervision Logistique, Flotte Agréée & Carte Interactive (Prompt 9)"
-            subtitle="Gestion des transporteurs, affectation des missions, télémétrie GPS des expéditions et conformité de la chaîne du froid ATP FRC"
+            title="Supervision logistique et flotte agréée"
+            subtitle="Gestion des transporteurs, affectation des missions et conformité de la chaîne du froid ATP FRC"
             action={
               <div className="flex flex-wrap gap-1.5 text-xs">
                 {[
                   { id: 'fleet', label: `Flotte Agréée (${vehicles.length})` },
                   { id: 'shipments', label: `Expéditions (${shipments.length})` },
-                  { id: 'map', label: 'Carte Interactive GPS' },
                   { id: 'incidents', label: `Incidents (${incidents.length})` },
                   { id: 'pod', label: 'Preuves de Livraison (POD)' },
                 ].map((tab) => (
@@ -2755,16 +2987,6 @@ export const AdminWorkspacePage: React.FC<{
                   },
                 ]}
               />
-            )}
-
-            {/* ONGLET 3 : CARTE INTERACTIVE GPS */}
-            {logisticsTab === 'map' && (
-              <div className="space-y-4">
-                <InteractiveLogisticsMap
-                  waypoints={INITIAL_SHIPMENT_WAYPOINTS['SHP-2026-8819'] || []}
-                  title="Couloir Maritime & Terrestre : Casablanca -> Tanger Med -> Détroit -> Marseille -> Rotterdam"
-                />
-              </div>
             )}
 
             {/* ONGLET 4 : INCIDENTS LOGISTIQUES */}
@@ -3468,6 +3690,15 @@ export const AdminWorkspacePage: React.FC<{
       )}
 
       {/* ===================================================================== */}
+      {/* 9C. COMPTES GELÉS — SÉCURITÉ LOT 3 (/admin/security/frozen)           */}
+      {/* ===================================================================== */}
+      {section === 'security-frozen' && (
+        <div className="space-y-6">
+          <FrozenAccountsSection />
+        </div>
+      )}
+
+      {/* ===================================================================== */}
       {/* 9B. IMPORT / EXPORT & SANDBOX ISOLÉE (/admin/import-export)           */}
       {/* ===================================================================== */}
       {section === 'import-export' && (
@@ -3642,35 +3873,17 @@ export const AdminWorkspacePage: React.FC<{
                         Double Validation Requise pour Promotion en Production :
                       </p>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Initié par : <strong>{import.meta.env.PROD ? 'Administrateur #1' : 'Admin #1 (usr-admin-01)'}</strong> • Acteur actuel :{' '}
+                        Initié par : <strong>{import.meta.env.PROD ? 'Administrateur #1' : 'Admin #1 (usr-admin-active)'}</strong> • Acteur actuel :{' '}
                         <strong>{currentUser.firstName} {currentUser.lastName} ({currentUser.id})</strong>
                       </p>
-                      {currentUser.id === (activeSandboxReport.firstAdminApproverId || (!import.meta.env.PROD ? 'usr-admin-01' : '')) && (
+                      {currentUser.id === activeSandboxReport.firstAdminApproverId && (
                         <p className="text-xs text-red-600 dark:text-red-400 font-bold mt-1">
-                          ⚠️ Règle de sécurité stricte : l'initiateur ne peut pas auto-approuver la promotion. Basculez sur Admin #2 ci-dessous !
+                          Règle de sécurité stricte : l’initiateur ne peut pas auto-approuver cette opération.
                         </p>
                       )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      {!import.meta.env.PROD && (
-                        <>
-                          <Button
-                            size="sm"
-                            variant={currentUser.id === 'usr-admin-01' ? 'primary' : 'secondary'}
-                            onClick={() => switchUserAccount('ADMIN_1')}
-                          >
-                            Admin #1
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant={currentUser.id === 'usr-admin-02' ? 'primary' : 'secondary'}
-                            onClick={() => switchUserAccount('ADMIN_2')}
-                          >
-                            Admin #2
-                          </Button>
-                        </>
-                      )}
                       <Button
                         size="sm"
                         variant="teal"
@@ -3759,13 +3972,17 @@ export const AdminWorkspacePage: React.FC<{
                   <label className="text-xs font-bold text-slate-500 block mb-1">Entité à Exporter :</label>
                   <select
                     value={exportEntity}
-                    onChange={(e) => setExportEntity(e.target.value as any)}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      if (value === 'PRODUCTS' || value === 'ORDERS' || value === 'ENTRIES') {
+                        setExportEntity(value);
+                      }
+                    }}
                     className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#071E22] border border-slate-300 dark:border-teal-800 text-xs font-bold"
                   >
                     <option value="PRODUCTS">Produits (Catalogue multilingue)</option>
                     <option value="ORDERS">Commandes & Lignes d'expédition</option>
                     <option value="ENTRIES">Écritures Comptables & Journaux</option>
-                    <option value="AUDIT_LOGS">Journal d'Audit Immuable</option>
                   </select>
                 </div>
 
@@ -3841,163 +4058,8 @@ export const AdminWorkspacePage: React.FC<{
         </Card>
       )}
 
-      {/* ===================================================================== */}
-      {/* 9D. AUDIT LOGS IMMUABLES (/admin/audit)                               */}
-      {/* ===================================================================== */}
-      {section === 'audit' && (
-        <div className="space-y-6">
-          <Card
-            title="Journal d’Audit Append-Only Immuable & Chaîne de Hachage (Chapitre 12.3)"
-            subtitle="Traçabilité complète avec acteur, rôle, action, cible, résultat et ID de corrélation. Chaque bloc est lié cryptographiquement au bloc précédent (SHA-256 prevHash -> currentHash)."
-            action={
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="teal"
-                  onClick={() => {
-                    const res = verifyAuditChainAction();
-                    setChainVerification({
-                      ...res,
-                      verifiedAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
-                    });
-                  }}
-                >
-                  <Hash className="w-4 h-4" />
-                  Vérifier la Chaîne de Hachage (SHA-256)
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => {
-                    const csv = [
-                      'ID,Timestamp,Actor,Role,Action,Target,Result,CorrelationID',
-                      ...auditLogs.map(
-                        (a) =>
-                          `${a.id},${a.timestamp},"${a.actorName}",${a.actorRole},${a.action},${a.targetId},${a.result},${a.correlationId}`
-                      ),
-                    ].join('\n');
-                    downloadDataExport('tradelink_audit_logs.csv', csv);
-                    notifyToast('Export CSV du journal d’audit téléchargé !', 'success');
-                  }}
-                >
-                  <Download className="w-4 h-4" />
-                  Exporter Audit CSV
-                </Button>
-              </div>
-            }
-          >
-            <div className="space-y-4">
-              {chainVerification && (
-                <div className="p-4 rounded-2xl bg-emerald-500/10 border-2 border-emerald-500/30 text-xs space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5 text-sm">
-                      <CheckCircle2 className="w-4 h-4" />
-                      Chaîne Cryptographique Immuable Intacte & Scellée (0 Rupture)
-                    </span>
-                    <Badge variant="success">{chainVerification.totalEntriesVerified} Blocs Vérifiés</Badge>
-                  </div>
-                  <div className="grid sm:grid-cols-2 gap-2 text-[11px] font-mono text-slate-700 dark:text-slate-300">
-                    <div>
-                      <p className="text-slate-400">Dernier Bloc (Top Hash SHA-256) :</p>
-                      <p className="text-teal-700 dark:text-teal-300 truncate font-bold">{chainVerification.latestHash}</p>
-                    </div>
-                    <div>
-                      <p className="text-slate-400">Bloc Genesis (Origine) :</p>
-                      <p className="text-slate-500 truncate">GENESIS_HASH_TRADELINK_V6_INITIAL_BLOCK</p>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800 space-y-2">
-                <p className="text-xs font-bold text-slate-700 dark:text-teal-200 uppercase tracking-wide flex items-center gap-1.5">
-                  <ShieldAlert className="w-4 h-4 text-amber-500" />
-                  Surveillance des Événements Sensibles (Double Approbation, KMS & Sandbox) :
-                </p>
-                <div className="flex flex-wrap gap-2 text-xs">
-                  <span className="px-3 py-1 rounded-lg bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                    <Badge variant="danger">Interdiction</Badge>
-                    Anti-Auto-Approbation Active
-                  </span>
-                  <span className="px-3 py-1 rounded-lg bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                    <Badge variant="orange">KMS HSM</Badge>
-                    Rotation KEK AES-256-GCM
-                  </span>
-                  <span className="px-3 py-1 rounded-lg bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                    <Badge variant="info">Sandbox</Badge>
-                    Contrôle des Schémas Immuables
-                  </span>
-                </div>
-              </div>
-
-              <DataTable
-                caption="Journal d'audit sécurité et opérations sensibles"
-                keyExtractor={(a) => a.id}
-                data={auditLogs}
-                columns={[
-                  {
-                    key: 'time',
-                    header: 'Horodatage & Corrélation',
-                    isRowHeader: true,
-                    render: (a) => (
-                      <div>
-                        <p className="font-mono text-xs ltr-preserve">{a.timestamp}</p>
-                        <p className="font-mono text-[10px] text-slate-400 ltr-preserve">
-                          {a.correlationId}
-                        </p>
-                      </div>
-                    ),
-                  },
-                  {
-                    key: 'actor',
-                    header: 'Acteur & Rôle',
-                    render: (a) => (
-                      <div>
-                        <p className="font-bold">{a.actorName}</p>
-                        <Badge variant="orange">{a.actorRole}</Badge>
-                      </div>
-                    ),
-                  },
-                  {
-                    key: 'action',
-                    header: 'Action & Cible',
-                    render: (a) => (
-                      <div>
-                        <p className="font-mono text-xs font-bold">{a.action}</p>
-                        <p className="text-xs text-slate-500">
-                          {a.targetType} ({a.targetId})
-                        </p>
-                      </div>
-                    ),
-                  },
-                  {
-                    key: 'result',
-                    header: 'Résultat',
-                    render: (a) => (
-                      <Badge
-                        variant={
-                          a.result === 'SUCCESS'
-                            ? 'success'
-                            : a.result === 'DENIED'
-                            ? 'danger'
-                            : 'warning'
-                        }
-                      >
-                        {a.result}
-                      </Badge>
-                    ),
-                  },
-                  {
-                    key: 'details',
-                    header: 'Détails Opérationnels',
-                    render: (a) => <span className="text-xs">{a.details}</span>,
-                  },
-                ]}
-              />
-            </div>
-          </Card>
-        </div>
-      )}
+      {/* Journal d'audit alimenté par l'API backend. */}
+      {section === 'audit' && <AdminAuditWorkspace />}
 
       {/* ===================================================================== */}
       {/* 9E. SAUVEGARDES & DOUBLE VALIDATION (/admin/backups)                   */}
@@ -4013,24 +4075,6 @@ export const AdminWorkspacePage: React.FC<{
                   <Plus className="w-4 h-4" />
                   Créer Sauvegarde Manuelle
                 </Button>
-                {!import.meta.env.PROD && (
-                  <>
-                    <Button
-                      size="sm"
-                      variant={currentUser.id === 'usr-admin-01' ? 'primary' : 'secondary'}
-                      onClick={() => switchUserAccount('ADMIN_1')}
-                    >
-                      Admin #1 (Initiateur)
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant={currentUser.id === 'usr-admin-02' ? 'primary' : 'secondary'}
-                      onClick={() => switchUserAccount('ADMIN_2')}
-                    >
-                      Basculer sur Admin #2 (Approbateur distinct)
-                    </Button>
-                  </>
-                )}
               </div>
             }
           >
@@ -4038,10 +4082,10 @@ export const AdminWorkspacePage: React.FC<{
               <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs flex items-center justify-between gap-4">
                 <div>
                   <p className="font-bold text-amber-800 dark:text-amber-300">
-                    Démonstration Interactive de la Règle d’Interdiction d’Auto-Approbation :
+                    Règle d’interdiction d’auto-approbation
                   </p>
                   <p className="text-slate-600 dark:text-slate-300 mt-0.5">
-                    La restauration de <code>BKP-FULL-20261118-0200</code> a été initiée par <strong>Administrateur #1</strong>. Si vous cliquez sur « Approuver » en tant qu’Administrateur #1, le contrôle serveur bloque l’action. Basculez sur <strong>Administrateur #2</strong> pour valider la double approbation !
+                    La restauration <code>BKP-FULL-20261118-0200</code> est soumise à la double approbation. L’administrateur initiateur ne peut pas approuver sa propre demande.
                   </p>
                 </div>
                 <Badge variant="orange">Actif : {currentUser.firstName} ({currentUser.id})</Badge>
@@ -4449,7 +4493,7 @@ export const AdminWorkspacePage: React.FC<{
                         { f: 'Passation de Commandes', a: 'RW', c: 'Create', s: 'Process', t: '-', cp: 'RO', sp: '-' },
                         { f: 'Facturation & Paiements', a: 'RW', c: 'Pay', s: 'Issue', t: '-', cp: 'RO (Complet)', sp: '-' },
                         { f: 'Moteur Financier (Decimal.js)', a: 'Exec', c: '-', s: '-', t: '-', cp: 'Exec', sp: '-' },
-                        { f: 'Missions & Télémétrie Flotte', a: 'RW', c: 'Track', s: 'Track', t: 'RW', cp: '-', sp: 'Track' },
+                        { f: 'Missions & événements logistiques', a: 'RW', c: 'Track', s: 'Track', t: 'RW', cp: '-', sp: 'Track' },
                         { f: 'Room Live WebRTC', a: 'Host', c: 'Invité Seul', s: 'Host', t: 'Host', cp: 'Host', sp: 'Host' },
                       ].map((row, i) => (
                         <tr key={i} className="hover:bg-slate-50 dark:hover:bg-teal-900/20">
@@ -4508,11 +4552,11 @@ export const AdminWorkspacePage: React.FC<{
                   <div className="grid md:grid-cols-2 gap-4">
                     <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800 space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-sm">Admin #1 : Karim Mansouri</span>
+                        <span className="font-bold text-sm">Admin #1 : Administrateur TradeLink</span>
                         <Badge variant="orange">SUPER ADMIN</Badge>
                       </div>
-                      <p className="text-slate-400">Email : direction.sec@tradelink-saas.com</p>
-                      <p className="text-slate-400">ID : usr-admin-01 • Session : sess-redis-9941a</p>
+                      <p className="text-slate-400">Email : support@tradelink.ma</p>
+                      <p className="text-slate-400">ID : usr-admin-active • Session : sess-redis-9941a</p>
                       <div className="flex items-center gap-2 pt-1">
                         <Badge variant="success">MFA TOTP Obligatoire Validé</Badge>
                         <Badge variant="info">Clé YubiKey FIDO2</Badge>
@@ -4521,10 +4565,10 @@ export const AdminWorkspacePage: React.FC<{
 
                     <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800 space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-sm">Admin #2 : Sophie Laurent (CISO)</span>
+                        <span className="font-bold text-sm">Admin #2 : Approbateur TradeLink (CISO)</span>
                         <Badge variant="orange">CISO APPROBATEUR</Badge>
                       </div>
-                      <p className="text-slate-400">Email : ciso.approver@tradelink-saas.com</p>
+                      <p className="text-slate-400">Email : ciso@tradelink.ma</p>
                       <p className="text-slate-400">ID : usr-admin-02 • Session : sess-redis-8820b</p>
                       <div className="flex items-center gap-2 pt-1">
                         <Badge variant="success">MFA TOTP Obligatoire Validé</Badge>
@@ -4615,6 +4659,233 @@ export const AdminWorkspacePage: React.FC<{
         document={activeDocumentPreview}
         onClose={() => setActiveDocumentPreview(null)}
       />
+
+      {/* ===================================================================== */}
+      {/* ENTREPRISES — LOT 4 (/admin/companies)                                */}
+      {/* ===================================================================== */}
+      {section === 'companies' && (
+        <div className="space-y-6">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Gestion des Entreprises</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Organisations, vérifications KYB, membres et statuts.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            {[
+              { label: 'Organisations totales', value: orders.length > 0 ? '—' : '—', color: 'text-slate-900 dark:text-white' },
+              { label: 'Vérifiées', value: '—', color: 'text-green-600' },
+              { label: 'En attente', value: '—', color: 'text-orange-500' },
+              { label: 'Suspendues', value: '—', color: 'text-red-500' },
+            ].map((kpi) => (
+              <div key={kpi.label} className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-4">
+                <p className="text-xs text-slate-400 uppercase tracking-wide mb-1">{kpi.label}</p>
+                <p className={`text-2xl font-extrabold ${kpi.color}`}>{kpi.value}</p>
+              </div>
+            ))}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-bold text-slate-700 dark:text-slate-200">Registre des organisations</h2>
+              <span className="text-xs text-slate-400">Source : <code>/api/v1/companies</code></span>
+            </div>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              Les organisations sont créées lors de l'inscription des utilisateurs et liées aux dossiers KYB.
+              Les données sont disponibles via l'espace Utilisateurs ci-dessus (colonne Entreprise) et via les dossiers KYC/KYB.
+            </p>
+            <div className="flex gap-3">
+              <a href="/admin/kyc" className="px-4 py-2 rounded-xl bg-teal-600 text-white text-sm font-semibold hover:bg-teal-700 transition-colors">
+                → Dossiers KYB
+              </a>
+              <a href="/admin/users" className="px-4 py-2 rounded-xl border border-slate-300 dark:border-teal-700 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-teal-900/30 transition-colors">
+                → Utilisateurs
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* RÔLES & PERMISSIONS — LOT 1 (/admin/roles-permissions)               */}
+      {/* ===================================================================== */}
+      {section === 'roles-permissions' && (
+        <RbacManagementSection />
+      )}
+
+      {/* ===================================================================== */}
+      {/* MESSAGERIE ADMIN — LOT 10 (/admin/messagerie)                         */}
+      {/* ===================================================================== */}
+      {section === 'messagerie' && (
+        <div className="space-y-6">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Supervision Messagerie</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Indicateurs de fonctionnement — pas d'accès au contenu des conversations privées.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 space-y-3">
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              La messagerie B2B TradeLink respecte la confidentialité des échanges. L'administration peut consulter les <strong>métriques de fonctionnement</strong> (volume, échecs, signalements) sans accès au contenu des conversations privées.
+            </p>
+            <div className="grid grid-cols-3 gap-4 pt-2">
+              {[
+                { label: 'API conversations', endpoint: '/api/v1/messaging/conversations' },
+                { label: 'Notifications', endpoint: '/api/v1/notifications' },
+                { label: 'Signalements', endpoint: 'Via modération' },
+              ].map((s) => (
+                <div key={s.label} className="p-3 rounded-xl bg-slate-50 dark:bg-[#0A2225] text-xs space-y-1">
+                  <p className="font-semibold text-slate-700 dark:text-slate-200">{s.label}</p>
+                  <code className="text-slate-400">{s.endpoint}</code>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* NOTIFICATIONS ADMIN — LOT 10 (/admin/notifications)                   */}
+      {/* ===================================================================== */}
+      {section === 'notifications' && (
+        <div className="space-y-6">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Centre Notifications</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Modèles, envois, historique et préférences.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 space-y-4">
+            {[
+              { type: 'AUTH', desc: 'Vérification OTP, gel de compte, réinitialisation', icon: '🔐' },
+              { type: 'COMMERCIAL', desc: 'Commandes, devis, factures, paiements', icon: '📦' },
+              { type: 'KYC', desc: 'Statuts dossiers, compléments, décisions', icon: '🪪' },
+              { type: 'LOGISTIQUE', desc: 'Statuts expéditions, incidents, livraisons', icon: '🚛' },
+              { type: 'SECURITY', desc: 'Alertes, gel compte, activité suspecte', icon: '🛡️' },
+              { type: 'SUPPORT', desc: 'Nouveaux tickets, réponses, escalades', icon: '🎫' },
+            ].map((n) => (
+              <div key={n.type} className="flex items-start gap-3 p-3 rounded-xl border border-slate-100 dark:border-teal-900">
+                <span className="text-xl">{n.icon}</span>
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">{n.type}</p>
+                  <p className="text-xs text-slate-400">{n.desc}</p>
+                </div>
+              </div>
+            ))}
+            <p className="text-xs text-slate-400">Source : <code>notificationEngine.ts</code> + <code>/api/v1/notifications/*</code></p>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* SUPPORT TICKETS ADMIN — LOT 9 (/admin/support-tickets)               */}
+      {/* ===================================================================== */}
+      {section === 'support-tickets' && (
+        <div className="space-y-6">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Supervision Support</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Tickets globaux, statistiques agents, escalades.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 space-y-3">
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              La gestion des tickets est assurée par l'espace Support (<code>/support/tickets</code>).
+              L'administration supervise les métriques globales : temps de résolution, charge par agent, escalades.
+            </p>
+            <div className="flex gap-3">
+              <a href="/support/tickets" className="px-4 py-2 rounded-xl bg-teal-600 text-white text-sm font-semibold hover:bg-teal-700 transition-colors">
+                → Espace Support
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TRADUCTIONS ADMIN — LOT 15 (/admin/translation)                       */}
+      {/* ===================================================================== */}
+      {section === 'translation' && (
+        <TranslationGlossaryAdminView />
+      )}
+
+      {/* ===================================================================== */}
+      {/* PARAMÈTRES GLOBAUX — LOT 5 (/admin/settings)                          */}
+      {/* ===================================================================== */}
+      {section === 'settings' && (
+        <div className="space-y-6">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Paramètres Globaux TradeLink</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Configuration de la plateforme, langues, sécurité et intégrations.
+            </p>
+          </div>
+
+          {[
+            {
+              title: 'Plateforme',
+              items: [
+                { label: 'Nom de la plateforme', value: 'TradeLink V6.2', editable: false },
+                { label: 'Version', value: 'V6.2 — Production', editable: false },
+                { label: 'Langue par défaut', value: 'Français (fr)', editable: true },
+                { label: 'RTL (Arabe)', value: 'Activé', editable: true },
+              ],
+            },
+            {
+              title: 'Sécurité',
+              items: [
+                { label: 'Gel après N erreurs', value: '3 tentatives', editable: true },
+                { label: 'Durée session', value: '1800 secondes', editable: true },
+                { label: 'OTP validité', value: '600 secondes', editable: false },
+                { label: 'MFA Admin', value: 'Obligatoire (TOTP)', editable: false },
+              ],
+            },
+            {
+              title: 'Intégrations',
+              items: [
+                { label: 'Gemini API', value: 'GEMINI_API_KEY (env)', editable: false },
+                { label: 'Google Cloud Translation', value: 'GOOGLE_CLOUD_TRANSLATE_API_KEY (env)', editable: false },
+                { label: 'Google Meet OAuth', value: 'GOOGLE_CLIENT_ID (env)', editable: false },
+                { label: 'SMTP', value: 'SMTP_HOST (env)', editable: false },
+              ],
+            },
+            {
+              title: 'Email administrateur',
+              items: [
+                { label: 'Contact admin TradeLink', value: 'support@tradelink.ma', editable: true },
+                { label: 'Notifications sécurité', value: 'Activées', editable: true },
+              ],
+            },
+          ].map((group) => (
+            <div key={group.title} className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-5 space-y-3">
+              <h2 className="text-sm font-bold text-slate-700 dark:text-slate-200">{group.title}</h2>
+              <div className="space-y-2">
+                {group.items.map((item) => (
+                  <div key={item.label} className="flex items-center justify-between py-2 border-b border-slate-100 dark:border-teal-900/50 last:border-0">
+                    <span className="text-sm text-slate-600 dark:text-slate-300">{item.label}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-medium text-slate-900 dark:text-white font-mono">{item.value}</span>
+                      {item.editable && (
+                        <button
+                          onClick={() => notifyToast('Modification des paramètres : fonctionnalité disponible via API /api/v1/admin/settings', 'info')}
+                          className="text-xs text-teal-600 hover:underline"
+                        >
+                          Modifier
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+
+          <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-4 text-xs text-amber-800 dark:text-amber-300">
+            ⚠️ Les valeurs marquées <code>(env)</code> sont lues depuis les variables d'environnement serveur. Elles ne sont jamais exposées dans l'interface. Pour les modifier, éditez le fichier <code>.env</code> sur le serveur et redémarrez l'application.
+          </div>
+        </div>
+      )}
     </div>
   );
 };

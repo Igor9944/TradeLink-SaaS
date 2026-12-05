@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 // TRADELINK V6.1 — MOTEUR DE GESTION DES COMPTES, ACTEURS, ENTREPRISES B2B & ESPACES (LOT 3)
 // Missions 3.1, 3.2, 3.3, 3.4 & 3.5 :
 // - Cycle de vie complet des comptes : profil, appareils de confiance, codes de secours MFA,
@@ -39,16 +39,67 @@ export type CompanyInternalRole =
 export type CompanyInternalPermission =
   | 'company:profile:edit'
   | 'company:members:manage'
+  | 'company:documents:view'
   | 'company:documents:upload'
+  | 'company:orders:view'
   | 'company:orders:create'
   | 'company:orders:approve'
+  | 'company:quotes:view'
   | 'company:quotes:negotiate'
   | 'company:invoices:view'
+  | 'company:invoices:manage'
+  | 'company:payments:view'
   | 'company:payments:initiate'
+  | 'company:logistics:view'
   | 'company:logistics:manage'
+  | 'company:kyc:view'
+  | 'company:kyc:documents:view'
   | 'company:kyc:submit';
 
-export type CompanyStatus = 'PENDING_KYC' | 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
+export type CompanyResource =
+  | 'orders'
+  | 'quotes'
+  | 'invoices'
+  | 'payments'
+  | 'documents'
+  | 'logistics';
+
+export type CompanyResourceScope =
+  | 'ORGANIZATION'
+  | 'OWN_RECORDS'
+  | 'TEAM'
+  | 'ASSIGNED_RECORDS'
+  | 'READ_ONLY'
+  | 'CUSTOM';
+
+export type CompanyResourceScopes = Partial<Record<CompanyResource, CompanyResourceScope>>;
+export type CompanyResourceIds = Partial<Record<CompanyResource, string[]>>;
+
+export const COMPANY_RESOURCES: CompanyResource[] = [
+  'orders',
+  'quotes',
+  'invoices',
+  'payments',
+  'documents',
+  'logistics',
+];
+
+export const COMPANY_RESOURCE_SCOPES: CompanyResourceScope[] = [
+  'ORGANIZATION',
+  'OWN_RECORDS',
+  'TEAM',
+  'ASSIGNED_RECORDS',
+  'READ_ONLY',
+  'CUSTOM',
+];
+
+export type CompanyStatus =
+  | 'DRAFT'
+  | 'PENDING_KYC'
+  | 'ACTIVE'
+  | 'SUSPENDED'
+  | 'REJECTED'
+  | 'ARCHIVED';
 
 export interface CompanyRepresentativeRecord {
   id: string;
@@ -84,6 +135,9 @@ export interface CompanyMemberRecord {
   fullName: string;
   internalRole: CompanyInternalRole;
   permissions: CompanyInternalPermission[];
+  resourceScopes?: CompanyResourceScopes;
+  customResourceIds?: CompanyResourceIds;
+  teamId?: string;
   status: 'ACTIVE' | 'SUSPENDED';
   joinedAt: string;
   invitedByUserId?: string;
@@ -96,6 +150,9 @@ export interface CompanyInvitationRecord {
   invitedEmail: string;
   targetInternalRole: CompanyInternalRole;
   permissions: CompanyInternalPermission[];
+  resourceScopes?: CompanyResourceScopes;
+  customResourceIds?: CompanyResourceIds;
+  teamId?: string;
   invitedByUserId: string;
   invitedByEmail: string;
   tokenHash: string;
@@ -151,49 +208,85 @@ export const INTERNAL_ROLE_DEFAULT_PERMISSIONS: Record<CompanyInternalRole, Comp
   COMPANY_OWNER: [
     'company:profile:edit',
     'company:members:manage',
+    'company:documents:view',
     'company:documents:upload',
+    'company:orders:view',
     'company:orders:create',
     'company:orders:approve',
+    'company:quotes:view',
     'company:quotes:negotiate',
     'company:invoices:view',
+    'company:invoices:manage',
+    'company:payments:view',
     'company:payments:initiate',
+    'company:logistics:view',
     'company:logistics:manage',
+    'company:kyc:view',
+    'company:kyc:documents:view',
     'company:kyc:submit',
   ],
   COMPANY_ADMIN: [
     'company:profile:edit',
     'company:members:manage',
+    'company:documents:view',
     'company:documents:upload',
+    'company:orders:view',
     'company:orders:create',
     'company:orders:approve',
+    'company:quotes:view',
     'company:quotes:negotiate',
     'company:invoices:view',
+    'company:invoices:manage',
+    'company:payments:view',
+    'company:logistics:view',
     'company:logistics:manage',
+    'company:kyc:view',
+    'company:kyc:documents:view',
     'company:kyc:submit',
   ],
   COMPANY_BUYER: [
+    'company:documents:view',
+    'company:orders:view',
     'company:orders:create',
+    'company:quotes:view',
     'company:quotes:negotiate',
     'company:invoices:view',
+    'company:logistics:view',
   ],
   COMPANY_SALES: [
+    'company:documents:view',
+    'company:orders:view',
     'company:quotes:negotiate',
+    'company:quotes:view',
     'company:orders:approve',
     'company:invoices:view',
+    'company:invoices:manage',
   ],
   COMPANY_FINANCE: [
+    'company:documents:view',
     'company:invoices:view',
+    'company:invoices:manage',
+    'company:payments:view',
     'company:payments:initiate',
     'company:documents:upload',
   ],
   COMPANY_LOGISTICS: [
+    'company:documents:view',
+    'company:logistics:view',
+    'company:orders:view',
     'company:logistics:manage',
     'company:documents:upload',
   ],
   COMPANY_VIEWER: [
+    'company:documents:view',
     'company:invoices:view',
+    'company:logistics:view',
   ],
 };
+
+const COMPANY_INTERNAL_PERMISSION_SET = new Set<CompanyInternalPermission>(
+  Object.values(INTERNAL_ROLE_DEFAULT_PERMISSIONS).flat()
+);
 
 // ============================================================================
 // 2. SPÉCIFICATION OFFICIELLE DES 7 ACTEURS TRADELINK (MISSION 3.2)
@@ -420,8 +513,50 @@ export class B2BCompanyManagementEngine {
   private readonly companiesById = new Map<string, CompanyB2BRecord>();
   private readonly mfaRecoveryCodesByUser = new Map<string, Set<string>>();
 
-  constructor() {
+  constructor(savedCompanies: CompanyB2BRecord[] = []) {
     this.seedDefaultCompanies();
+    for (const company of savedCompanies) {
+      this.companiesById.set(company.id, structuredClone(company));
+    }
+  }
+
+  public exportCompanyRecords(): CompanyB2BRecord[] {
+    return Array.from(this.companiesById.values(), (company) => structuredClone(company));
+  }
+
+  public hasCompanyRecord(companyId: string): boolean {
+    return this.companiesById.has(companyId);
+  }
+
+  public updateMemberEmailForUser(userId: string, email: string, previousEmail?: string): number {
+    const now = new Date().toISOString();
+    let updatedMemberships = 0;
+    for (const company of this.companiesById.values()) {
+      const member = company.members.find(
+        (entry) =>
+          entry.userId === userId ||
+          (previousEmail !== undefined && entry.email.toLowerCase() === previousEmail.toLowerCase())
+      );
+      if (!member || (member.email === email && member.userId === userId)) continue;
+
+      const previousMemberUserId = member.userId;
+      member.userId = userId;
+      member.email = email;
+      if (company.ownerUserId === previousMemberUserId) {
+        company.ownerUserId = userId;
+      }
+      company.updatedAt = now;
+      company.history.unshift({
+        id: `hist-${Date.now().toString(36)}-${Buffer.from(getSecureRandomBytes(4)).toString('hex')}`,
+        timestamp: now,
+        actorUserId: userId,
+        actorEmail: email,
+        action: 'MEMBER_EMAIL_UPDATED',
+        details: 'L’adresse e-mail du membre a été vérifiée et mise à jour.',
+      });
+      updatedMemberships += 1;
+    }
+    return updatedMemberships;
   }
 
   private seedDefaultCompanies(): void {
@@ -449,7 +584,7 @@ export class B2BCompanyManagementEngine {
       status: 'ACTIVE',
       kycDossierId: 'kyc-client-01',
       kycStatus: 'VALIDATED',
-      ownerUserId: 'usr-client-01',
+      ownerUserId: 'dev-client',
       representatives: [
         {
           id: 'rep-atlas-01',
@@ -468,7 +603,7 @@ export class B2BCompanyManagementEngine {
       members: [
         {
           memberId: 'mem-atlas-01',
-          userId: 'usr-client-01',
+          userId: 'dev-client',
           email: 's.mansouri@atlas-import.ma',
           fullName: 'Sofia Mansouri',
           internalRole: 'COMPANY_OWNER',
@@ -482,7 +617,7 @@ export class B2BCompanyManagementEngine {
         {
           id: 'chist-atlas-01',
           timestamp: now,
-          actorUserId: 'usr-client-01',
+          actorUserId: 'dev-client',
           actorEmail: 's.mansouri@atlas-import.ma',
           action: 'COMPANY_CREATED_AND_KYC_VALIDATED',
           details: 'Création initiale de l’entreprise Atlas Import & Distribution SARL.',
@@ -514,7 +649,7 @@ export class B2BCompanyManagementEngine {
       status: 'ACTIVE',
       kycDossierId: 'kyc-supp-01',
       kycStatus: 'VALIDATED',
-      ownerUserId: 'usr-supp-01',
+      ownerUserId: 'dev-supplier',
       representatives: [
         {
           id: 'rep-euro-01',
@@ -532,7 +667,7 @@ export class B2BCompanyManagementEngine {
       members: [
         {
           memberId: 'mem-euro-01',
-          userId: 'usr-supp-01',
+          userId: 'dev-supplier',
           email: 'h.weber@eurotech-supply.de',
           fullName: 'Hans Weber',
           internalRole: 'COMPANY_OWNER',
@@ -546,7 +681,7 @@ export class B2BCompanyManagementEngine {
         {
           id: 'chist-euro-01',
           timestamp: now,
-          actorUserId: 'usr-supp-01',
+          actorUserId: 'dev-supplier',
           actorEmail: 'h.weber@eurotech-supply.de',
           action: 'COMPANY_CREATED_AND_KYC_VALIDATED',
           details: 'Création initiale de l’entreprise EuroTech Industrial & ColdChain GmbH.',
@@ -576,7 +711,7 @@ export class B2BCompanyManagementEngine {
       status: 'ACTIVE',
       kycDossierId: 'kyc-trans-01',
       kycStatus: 'VALIDATED',
-      ownerUserId: 'usr-trans-01',
+      ownerUserId: 'dev-carrier',
       representatives: [
         {
           id: 'rep-logis-01',
@@ -595,7 +730,7 @@ export class B2BCompanyManagementEngine {
       members: [
         {
           memberId: 'mem-logis-01',
-          userId: 'usr-trans-01',
+          userId: 'dev-carrier',
           email: 't.alami@logistrading.ma',
           fullName: 'Tariq Alami',
           internalRole: 'COMPANY_OWNER',
@@ -609,7 +744,7 @@ export class B2BCompanyManagementEngine {
         {
           id: 'chist-logis-01',
           timestamp: now,
-          actorUserId: 'usr-trans-01',
+          actorUserId: 'dev-carrier',
           actorEmail: 't.alami@logistrading.ma',
           action: 'COMPANY_CREATED_AND_KYC_VALIDATED',
           details: 'Création initiale de l’entreprise LogisTrading Maroc SARL.',
@@ -666,9 +801,24 @@ export class B2BCompanyManagementEngine {
     return member;
   }
 
+  public assertCompanyPermissionForActor(
+    companyId: string,
+    actor: { id: string; email: string; role: UserRoleCode },
+    requiredPermission: CompanyInternalPermission
+  ): CompanyMemberRecord | null {
+    const company = this.companiesById.get(companyId);
+    if (!company) {
+      const err = new Error(`COMPANY_NOT_FOUND: Entreprise "${companyId}" introuvable.`);
+      (err as any).statusCode = 404;
+      (err as any).errorCode = 'COMPANY_NOT_FOUND';
+      throw err;
+    }
+    return this.assertCompanyAccess(company, actor, requiredPermission);
+  }
+
   public listCompaniesForActor(actor: { id: string; email: string; role: UserRoleCode }): CompanyB2BRecord[] {
     const all = Array.from(this.companiesById.values());
-    if (actor.role === 'ADMIN' || actor.role === 'COMPTABLE' || actor.role === 'SUPPORT') {
+    if (actor.role === 'ADMIN') {
       return all.map((c) => structuredClone(c));
     }
     return all
@@ -695,10 +845,15 @@ export class B2BCompanyManagementEngine {
     return structuredClone(comp);
   }
 
-  public findCompanyByUserId(userId: string, email?: string): CompanyB2BRecord | null {
-    for (const comp of this.companiesById.values()) {
+  public findCompanyByUserId(userId: string, email?: string, organizationId?: string): CompanyB2BRecord | null {
+    const candidates = organizationId
+      ? [this.companiesById.get(organizationId)].filter((company): company is CompanyB2BRecord => Boolean(company))
+      : this.companiesById.values();
+    for (const comp of candidates) {
       const isMember = comp.members.some(
-        (m) => m.userId === userId || (email && m.email.toLowerCase() === email.toLowerCase())
+        (m) =>
+          m.status === 'ACTIVE' &&
+          (m.userId === userId || (email && m.email.toLowerCase() === email.toLowerCase()))
       );
       if (isMember) return structuredClone(comp);
     }
@@ -739,20 +894,37 @@ export class B2BCompanyManagementEngine {
       (err as any).errorCode = 'VALIDATION_COMPANY_LEGAL_IDS';
       throw err;
     }
+    if (
+      !params.legalForm.trim() ||
+      !params.countryCode.trim() ||
+      !params.headquartersAddress.trim() ||
+      !params.city.trim() ||
+      !params.postalCode.trim() ||
+      !params.contactEmail.trim() ||
+      !params.contactPhone.trim()
+    ) {
+      const err = new Error(
+        'VALIDATION_COMPANY_CONTACT_AND_ADDRESS: Le pays, la forme juridique, l’adresse, la ville, le code postal et les coordonnées professionnelles sont obligatoires.'
+      );
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'VALIDATION_COMPANY_CONTACT_AND_ADDRESS';
+      throw err;
+    }
 
     const now = new Date().toISOString();
     const id = `comp-${Date.now().toString(36)}-${Buffer.from(getSecureRandomBytes(3)).toString('hex')}`;
     const prefix = params.actorType === 'FOURNISSEUR' ? 'SUP' : params.actorType === 'TRANSPORTEUR' ? 'CAR' : 'CLI';
     const companyCode = `${prefix}-${params.countryCode.toUpperCase()}-${Date.now().toString().slice(-4)}`;
 
-    const representatives: CompanyRepresentativeRecord[] = params.representativeName
+    const representatives: CompanyRepresentativeRecord[] =
+      params.representativeName && params.representativeIdNumber
       ? [
           {
             id: `rep-${Date.now().toString(36)}`,
             fullName: params.representativeName.trim(),
             title: params.representativeTitle?.trim() || 'Représentant Légal',
             idDocumentType: 'CIN',
-            idDocumentNumber: params.representativeIdNumber?.trim() || 'PENDING-ID',
+            idDocumentNumber: params.representativeIdNumber.trim(),
             nationality: params.countryCode.toUpperCase(),
             email: params.contactEmail.trim().toLowerCase(),
             phone: params.contactPhone.trim(),
@@ -772,8 +944,8 @@ export class B2BCompanyManagementEngine {
       registrationNumber: params.registrationNumber.trim(),
       taxId: params.taxId.trim(),
       vatNumber: params.vatNumber?.trim(),
-      legalCapital: params.legalCapital ?? '100000.0000',
-      currency: params.currency ?? 'EUR',
+      legalCapital: params.legalCapital,
+      currency: params.currency ?? '',
       countryCode: params.countryCode.trim().toUpperCase(),
       headquartersAddress: params.headquartersAddress.trim(),
       city: params.city.trim(),
@@ -983,6 +1155,9 @@ export class B2BCompanyManagementEngine {
     invitedEmail: string;
     targetInternalRole: CompanyInternalRole;
     customPermissions?: CompanyInternalPermission[];
+    resourceScopes?: CompanyResourceScopes;
+    customResourceIds?: CompanyResourceIds;
+    teamId?: string;
     actor: { id: string; email: string; role: UserRoleCode };
   }): { invitation: CompanyInvitationRecord; rawInvitationToken: string } {
     const comp = this.companiesById.get(params.companyId);
@@ -994,6 +1169,26 @@ export class B2BCompanyManagementEngine {
     }
 
     this.assertCompanyAccess(comp, params.actor, 'company:members:manage');
+
+    if (!Object.prototype.hasOwnProperty.call(INTERNAL_ROLE_DEFAULT_PERMISSIONS, params.targetInternalRole)) {
+      const err = new Error('COMPANY_INTERNAL_ROLE_INVALID');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_INTERNAL_ROLE_INVALID';
+      throw err;
+    }
+    if (params.targetInternalRole === 'COMPANY_OWNER') {
+      const err = new Error('COMPANY_OWNER_MUST_BE_TRANSFERRED');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_OWNER_MUST_BE_TRANSFERRED';
+      throw err;
+    }
+    if (params.customPermissions?.some((permission) => !COMPANY_INTERNAL_PERMISSION_SET.has(permission))) {
+      const err = new Error('COMPANY_INTERNAL_PERMISSION_INVALID');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_INTERNAL_PERMISSION_INVALID';
+      throw err;
+    }
+    this.validateResourceScopeConfig(params.resourceScopes, params.customResourceIds, params.teamId);
 
     const cleanEmail = params.invitedEmail.trim().toLowerCase();
     if (!cleanEmail.includes('@')) {
@@ -1020,10 +1215,9 @@ export class B2BCompanyManagementEngine {
     );
     const tokenHash = generateSha256Hash(rawToken);
 
-    const permissions =
-      params.customPermissions && params.customPermissions.length > 0
-        ? params.customPermissions
-        : [...(INTERNAL_ROLE_DEFAULT_PERMISSIONS[params.targetInternalRole] ?? INTERNAL_ROLE_DEFAULT_PERMISSIONS.COMPANY_VIEWER)];
+    const permissions = params.customPermissions
+      ? [...params.customPermissions]
+      : [...INTERNAL_ROLE_DEFAULT_PERMISSIONS[params.targetInternalRole]];
 
     const invitation: CompanyInvitationRecord = {
       id: inviteId,
@@ -1032,6 +1226,13 @@ export class B2BCompanyManagementEngine {
       invitedEmail: cleanEmail,
       targetInternalRole: params.targetInternalRole,
       permissions,
+      resourceScopes: params.resourceScopes ? { ...params.resourceScopes } : undefined,
+      customResourceIds: params.customResourceIds
+        ? Object.fromEntries(
+            Object.entries(params.customResourceIds).map(([resource, ids]) => [resource, [...(ids ?? [])]])
+          ) as CompanyResourceIds
+        : undefined,
+      teamId: params.teamId?.trim() || undefined,
       invitedByUserId: params.actor.id,
       invitedByEmail: params.actor.email,
       tokenHash,
@@ -1114,6 +1315,13 @@ export class B2BCompanyManagementEngine {
       fullName: params.actor.fullName || params.actor.email,
       internalRole: inv.targetInternalRole,
       permissions: [...inv.permissions],
+      resourceScopes: inv.resourceScopes ? { ...inv.resourceScopes } : undefined,
+      customResourceIds: inv.customResourceIds
+        ? Object.fromEntries(
+            Object.entries(inv.customResourceIds).map(([resource, ids]) => [resource, [...(ids ?? [])]])
+          ) as CompanyResourceIds
+        : undefined,
+      teamId: inv.teamId,
       status: 'ACTIVE',
       joinedAt: now,
       invitedByUserId: inv.invitedByUserId,
@@ -1138,6 +1346,9 @@ export class B2BCompanyManagementEngine {
     targetMemberId: string;
     internalRole?: CompanyInternalRole;
     permissions?: CompanyInternalPermission[];
+    resourceScopes?: CompanyResourceScopes;
+    customResourceIds?: CompanyResourceIds;
+    teamId?: string | null;
     actor: { id: string; email: string; role: UserRoleCode };
   }): CompanyMemberRecord {
     const comp = this.companiesById.get(params.companyId);
@@ -1158,22 +1369,42 @@ export class B2BCompanyManagementEngine {
       throw err;
     }
 
+    if (params.internalRole && !Object.prototype.hasOwnProperty.call(INTERNAL_ROLE_DEFAULT_PERMISSIONS, params.internalRole)) {
+      const err = new Error('COMPANY_INTERNAL_ROLE_INVALID');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_INTERNAL_ROLE_INVALID';
+      throw err;
+    }
+    if (params.permissions?.some((permission) => !COMPANY_INTERNAL_PERMISSION_SET.has(permission))) {
+      const err = new Error('COMPANY_INTERNAL_PERMISSION_INVALID');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_INTERNAL_PERMISSION_INVALID';
+      throw err;
+    }
+    this.validateResourceScopeConfig(params.resourceScopes, params.customResourceIds, params.teamId);
+    if (
+      target.internalRole === 'COMPANY_OWNER' ||
+      params.internalRole === 'COMPANY_OWNER'
+    ) {
+      const err = new Error('COMPANY_OWNER_MUST_BE_TRANSFERRED');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_OWNER_MUST_BE_TRANSFERRED';
+      throw err;
+    }
+
     if (params.internalRole) {
-      // Empêcher de rétrograder le dernier COMPANY_OWNER
-      if (target.internalRole === 'COMPANY_OWNER' && params.internalRole !== 'COMPANY_OWNER') {
-        const ownersCount = comp.members.filter((m) => m.internalRole === 'COMPANY_OWNER' && m.status === 'ACTIVE').length;
-        if (ownersCount <= 1) {
-          const err = new Error('CANNOT_DEMOTE_LAST_COMPANY_OWNER');
-          (err as any).statusCode = 400;
-          (err as any).errorCode = 'CANNOT_DEMOTE_LAST_COMPANY_OWNER';
-          throw err;
-        }
-      }
       target.internalRole = params.internalRole;
       target.permissions = params.permissions ?? [...INTERNAL_ROLE_DEFAULT_PERMISSIONS[params.internalRole]];
     } else if (params.permissions) {
       target.permissions = [...params.permissions];
     }
+    if (params.resourceScopes) target.resourceScopes = { ...params.resourceScopes };
+    if (params.customResourceIds) {
+      target.customResourceIds = Object.fromEntries(
+        Object.entries(params.customResourceIds).map(([resource, ids]) => [resource, [...(ids ?? [])]])
+      ) as CompanyResourceIds;
+    }
+    if (params.teamId !== undefined) target.teamId = params.teamId?.trim() || undefined;
 
     const now = new Date().toISOString();
     comp.updatedAt = now;
@@ -1187,6 +1418,105 @@ export class B2BCompanyManagementEngine {
     });
 
     return structuredClone(target);
+  }
+
+  private validateResourceScopeConfig(
+    resourceScopes?: CompanyResourceScopes,
+    customResourceIds?: CompanyResourceIds,
+    teamId?: string | null
+  ): void {
+    const invalidResource = Object.keys(resourceScopes ?? {}).some(
+      (resource) => !COMPANY_RESOURCES.includes(resource as CompanyResource)
+    );
+    const invalidScope = Object.values(resourceScopes ?? {}).some(
+      (scope) => scope !== undefined && !COMPANY_RESOURCE_SCOPES.includes(scope)
+    );
+    const invalidIds = Object.entries(customResourceIds ?? {}).some(
+      ([resource, ids]) =>
+        !COMPANY_RESOURCES.includes(resource as CompanyResource) ||
+        !Array.isArray(ids) ||
+        ids.some((id) => typeof id !== 'string' || !id.trim() || id.length > 200)
+    );
+    const customWithoutIds = COMPANY_RESOURCES.some(
+      (resource) => resourceScopes?.[resource] === 'CUSTOM' && !(customResourceIds?.[resource]?.length)
+    );
+    if (
+      invalidResource ||
+      invalidScope ||
+      invalidIds ||
+      customWithoutIds ||
+      (teamId != null && (typeof teamId !== 'string' || teamId.trim().length > 100))
+    ) {
+      const err = new Error('COMPANY_RESOURCE_SCOPE_INVALID');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_RESOURCE_SCOPE_INVALID';
+      throw err;
+    }
+  }
+
+  public transferCompanyOwnership(params: {
+    companyId: string;
+    newOwnerMemberId: string;
+    actor: { id: string; email: string; role: UserRoleCode };
+  }): CompanyB2BRecord {
+    const comp = this.companiesById.get(params.companyId);
+    if (!comp) {
+      const err = new Error('COMPANY_NOT_FOUND');
+      (err as any).statusCode = 404;
+      (err as any).errorCode = 'COMPANY_NOT_FOUND';
+      throw err;
+    }
+
+    this.assertCompanyAccess(comp, params.actor, 'company:members:manage');
+    const currentOwner = comp.members.find(
+      (member) =>
+        member.status === 'ACTIVE' &&
+        member.internalRole === 'COMPANY_OWNER' &&
+        (member.userId === params.actor.id || member.email.toLowerCase() === params.actor.email.toLowerCase())
+    );
+    if (!currentOwner) {
+      const err = new Error('COMPANY_OWNERSHIP_TRANSFER_FORBIDDEN');
+      (err as any).statusCode = 403;
+      (err as any).errorCode = 'COMPANY_OWNERSHIP_TRANSFER_FORBIDDEN';
+      throw err;
+    }
+
+    const nextOwner = comp.members.find(
+      (member) =>
+        member.status === 'ACTIVE' &&
+        (member.memberId === params.newOwnerMemberId || member.userId === params.newOwnerMemberId)
+    );
+    if (!nextOwner) {
+      const err = new Error('COMPANY_MEMBER_NOT_FOUND');
+      (err as any).statusCode = 404;
+      (err as any).errorCode = 'COMPANY_MEMBER_NOT_FOUND';
+      throw err;
+    }
+    if (nextOwner.memberId === currentOwner.memberId) {
+      const err = new Error('COMPANY_OWNER_TRANSFER_TARGET_IS_CURRENT_OWNER');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_OWNER_TRANSFER_TARGET_IS_CURRENT_OWNER';
+      throw err;
+    }
+
+    currentOwner.internalRole = 'COMPANY_ADMIN';
+    currentOwner.permissions = [...INTERNAL_ROLE_DEFAULT_PERMISSIONS.COMPANY_ADMIN];
+    nextOwner.internalRole = 'COMPANY_OWNER';
+    nextOwner.permissions = [...INTERNAL_ROLE_DEFAULT_PERMISSIONS.COMPANY_OWNER];
+    comp.ownerUserId = nextOwner.userId;
+
+    const now = new Date().toISOString();
+    comp.updatedAt = now;
+    comp.history.unshift({
+      id: `chist-${Date.now().toString(36)}`,
+      timestamp: now,
+      actorUserId: params.actor.id,
+      actorEmail: params.actor.email,
+      action: 'COMPANY_OWNERSHIP_TRANSFERRED',
+      details: `La propriété de l'entreprise a été transférée de ${currentOwner.email} à ${nextOwner.email}.`,
+    });
+
+    return structuredClone(comp);
   }
 
   public removeMember(params: {
@@ -1213,14 +1543,17 @@ export class B2BCompanyManagementEngine {
     }
 
     const target = comp.members[idx];
-    if (target.internalRole === 'COMPANY_OWNER') {
+    if (target.userId === comp.ownerUserId || target.internalRole === 'COMPANY_OWNER') {
       const ownersCount = comp.members.filter((m) => m.internalRole === 'COMPANY_OWNER' && m.status === 'ACTIVE').length;
-      if (ownersCount <= 1) {
-        const err = new Error('CANNOT_REMOVE_LAST_COMPANY_OWNER: Une entreprise doit conserver au moins un propriétaire légal actif.');
-        (err as any).statusCode = 400;
-        (err as any).errorCode = 'CANNOT_REMOVE_LAST_COMPANY_OWNER';
-        throw err;
-      }
+      const err = new Error(
+        ownersCount <= 1
+          ? 'CANNOT_REMOVE_LAST_COMPANY_OWNER: Une entreprise doit conserver au moins un propriétaire légal actif.'
+          : 'COMPANY_OWNER_MUST_BE_TRANSFERRED: Transférez la propriété avant de retirer ce membre.'
+      );
+      (err as any).statusCode = 400;
+      (err as any).errorCode =
+        ownersCount <= 1 ? 'CANNOT_REMOVE_LAST_COMPANY_OWNER' : 'COMPANY_OWNER_MUST_BE_TRANSFERRED';
+      throw err;
     }
 
     comp.members.splice(idx, 1);
@@ -1236,6 +1569,55 @@ export class B2BCompanyManagementEngine {
     });
 
     return { removed: true, memberId: target.memberId };
+  }
+
+  public updateMemberStatus(params: {
+    companyId: string;
+    targetMemberId: string;
+    status: 'ACTIVE' | 'SUSPENDED';
+    actor: { id: string; email: string; role: UserRoleCode };
+  }): CompanyMemberRecord {
+    const comp = this.companiesById.get(params.companyId);
+    if (!comp) {
+      const err = new Error('COMPANY_NOT_FOUND');
+      (err as any).statusCode = 404;
+      (err as any).errorCode = 'COMPANY_NOT_FOUND';
+      throw err;
+    }
+
+    this.assertCompanyAccess(comp, params.actor, 'company:members:manage');
+    const target = comp.members.find(
+      (member) => member.memberId === params.targetMemberId || member.userId === params.targetMemberId
+    );
+    if (!target) {
+      const err = new Error('COMPANY_MEMBER_NOT_FOUND');
+      (err as any).statusCode = 404;
+      (err as any).errorCode = 'COMPANY_MEMBER_NOT_FOUND';
+      throw err;
+    }
+    if (params.status === 'SUSPENDED' && (target.userId === comp.ownerUserId || target.internalRole === 'COMPANY_OWNER')) {
+      const err = new Error('COMPANY_OWNER_MUST_BE_TRANSFERRED');
+      (err as any).statusCode = 400;
+      (err as any).errorCode = 'COMPANY_OWNER_MUST_BE_TRANSFERRED';
+      throw err;
+    }
+    if (target.status === params.status) {
+      return structuredClone(target);
+    }
+
+    target.status = params.status;
+    const now = new Date().toISOString();
+    comp.updatedAt = now;
+    comp.history.unshift({
+      id: `chist-${Date.now().toString(36)}`,
+      timestamp: now,
+      actorUserId: params.actor.id,
+      actorEmail: params.actor.email,
+      action: params.status === 'SUSPENDED' ? 'COMPANY_MEMBER_SUSPENDED' : 'COMPANY_MEMBER_REACTIVATED',
+      details: `Accès de ${target.email} ${params.status === 'SUSPENDED' ? 'suspendu' : 'réactivé'}.`,
+    });
+
+    return structuredClone(target);
   }
 
   public updateCompanyStatusByAdmin(params: {
@@ -1267,6 +1649,23 @@ export class B2BCompanyManagementEngine {
     }
 
     const prevStatus = comp.status;
+    const allowedTransitions: Record<CompanyStatus, CompanyStatus[]> = {
+      DRAFT: ['PENDING_KYC', 'ARCHIVED'],
+      PENDING_KYC: ['ACTIVE', 'SUSPENDED', 'REJECTED', 'ARCHIVED'],
+      ACTIVE: ['SUSPENDED', 'ARCHIVED'],
+      SUSPENDED: ['ACTIVE', 'REJECTED', 'ARCHIVED'],
+      REJECTED: ['PENDING_KYC', 'ARCHIVED'],
+      ARCHIVED: [],
+    };
+    if (prevStatus !== params.status && !allowedTransitions[prevStatus].includes(params.status)) {
+      const err = new Error(`COMPANY_STATUS_TRANSITION_INVALID: Transition ${prevStatus} -> ${params.status} interdite.`);
+      (err as any).statusCode = 409;
+      (err as any).errorCode = 'COMPANY_STATUS_TRANSITION_INVALID';
+      throw err;
+    }
+
+    if (prevStatus === params.status) return structuredClone(comp);
+
     comp.status = params.status;
     comp.updatedAt = new Date().toISOString();
     comp.history.unshift({

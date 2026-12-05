@@ -280,7 +280,7 @@ async function runBillingDocumentsTestSuite() {
     const linesSample = [
       {
         sku: 'TL-COOL-40FT',
-        description: { fr: 'Groupe Froid', en: 'Cooling Unit', ar: 'وحدة تبريد' },
+        description: { fr: 'Groupe Froid', en: 'Cooling Unit', ar: 'وحدة تبريد', es: 'refrigeración unidad' },
         quantity: 2,
         unit: 'unité',
         unitPrice: '12000.00',
@@ -312,7 +312,7 @@ async function runBillingDocumentsTestSuite() {
     const linesTn = [
       {
         sku: 'TL-SENSOR-TN',
-        description: { fr: 'Capteur', en: 'Sensor', ar: 'مستشعر' },
+        description: { fr: 'Capteur', en: 'Sensor', ar: 'مستشعر', es: 'sensor' },
         quantity: 1,
         unit: 'pièce',
         unitPrice: '5000.00',
@@ -343,7 +343,7 @@ async function runBillingDocumentsTestSuite() {
       lines: [
         {
           sku: 'TL-COOL-40FT',
-          description: { fr: 'Groupe Froid Industriel 40ft', en: 'Cooling Unit 40ft', ar: 'وحدة تبريد' },
+          description: { fr: 'Groupe Froid Industriel 40ft', en: 'Cooling Unit 40ft', ar: 'وحدة تبريد', es: 'refrigeración unidad 40ft' },
           quantity: 2,
           unit: 'unité',
           unitPrice: '12000.00',
@@ -704,7 +704,7 @@ async function runBillingDocumentsTestSuite() {
           lines: [
             {
               sku: 'TL-COOL-40FT',
-              description: { fr: 'Groupe Froid 40ft', en: 'Cooling Unit 40ft', ar: 'وحدة تبريد' },
+              description: { fr: 'Groupe Froid 40ft', en: 'Cooling Unit 40ft', ar: 'وحدة تبريد', es: 'refrigeración unidad 40ft' },
               quantity: 1,
               unit: 'unité',
               unitPrice: '12000.00',

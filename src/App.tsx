@@ -8,6 +8,7 @@
 
 import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 import './i18n/config';
 import { AppProvider } from './contexts/AppContext';
 import { AppLayout } from './components/layout/AppLayout';
@@ -24,6 +25,24 @@ const EditorialPublicPage = lazy(() =>
 );
 const AuthPortalPage = lazy(() =>
   import('./pages/PublicAndAuthPages').then((m) => ({ default: m.AuthPortalPage }))
+);
+const EmailOtpVerificationPage = lazy(() =>
+  import('./pages/AuthAccountPages').then((m) => ({ default: m.EmailOtpVerificationPage }))
+);
+const AccountFrozenPage = lazy(() =>
+  import('./pages/AuthAccountPages').then((m) => ({ default: m.AccountFrozenPage }))
+);
+const ForgotPasswordOtpPage = lazy(() =>
+  import('./pages/AuthAccountPages').then((m) => ({ default: m.ForgotPasswordOtpPage }))
+);
+const VerifyResetOtpPage = lazy(() =>
+  import('./pages/AuthAccountPages').then((m) => ({ default: m.VerifyResetOtpPage }))
+);
+const ResetPasswordPage = lazy(() =>
+  import('./pages/AuthAccountPages').then((m) => ({ default: m.ResetPasswordPage }))
+);
+const InvoiceVerificationPage = lazy(() =>
+  import('./pages/InvoiceVerificationPage').then((m) => ({ default: m.InvoiceVerificationPage }))
 );
 const PublicCataloguePage = lazy(() =>
   import('./pages/PublicAndAuthPages').then((m) => ({ default: m.PublicCataloguePage }))
@@ -74,10 +93,26 @@ const ErrorSystemPage = lazy(() =>
   }))
 );
 
+const DevelopmentDataNotice: React.FC = () => {
+  const { t } = useTranslation();
+
+  if (import.meta.env.PROD) return null;
+
+  return (
+    <aside
+      role="status"
+      className="bg-amber-100 px-4 py-2 text-center text-xs font-semibold text-amber-950 dark:bg-amber-950 dark:text-amber-100"
+    >
+      {t('common.demo_data_notice')}
+    </aside>
+  );
+};
+
 export const App: React.FC = () => {
   return (
     <AppProvider>
       <BrowserRouter>
+        <DevelopmentDataNotice />
         <Suspense fallback={<PageSkeletonLoader />}>
           <Routes>
             {/* ZONE PUBLIQUE (Pages 1 à 5 & Institutionnelles) */}
@@ -97,9 +132,16 @@ export const App: React.FC = () => {
             {/* ZONE AUTHENTIFICATION (Pages 6 à 10) */}
             <Route path="/register" element={<AuthPortalPage mode="register" />} />
             <Route path="/login" element={<AuthPortalPage mode="login" />} />
-            <Route path="/verify-otp" element={<AuthPortalPage mode="otp" />} />
+            <Route path="/verify-otp" element={<EmailOtpVerificationPage />} />
             <Route path="/forgot-password" element={<AuthPortalPage mode="forgot" />} />
+            <Route path="/forgot-password-otp" element={<ForgotPasswordOtpPage />} />
+            <Route path="/verify-reset-otp" element={<VerifyResetOtpPage />} />
+            <Route path="/reset-password" element={<ResetPasswordPage />} />
+            <Route path="/account-frozen" element={<AccountFrozenPage />} />
             <Route path="/mfa" element={<AuthPortalPage mode="mfa" />} />
+
+            {/* VÉRIFICATION PUBLIQUE DE FACTURE (QR Code — aucune auth requise) */}
+            <Route path="/verify/invoice/:token" element={<InvoiceVerificationPage />} />
 
             {/* ESPACES PRIVÉS PROTÉGÉS PAR ROLEGUARD & MFA (Pages 11 à 79) */}
             <Route
@@ -118,6 +160,7 @@ export const App: React.FC = () => {
                       <Route path="/admin/finance" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="finance" /></RoleGuard>} />
                       <Route path="/admin/logistique" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="logistique" /></RoleGuard>} />
                       <Route path="/admin/security" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="security" /></RoleGuard>} />
+                      <Route path="/admin/security/frozen" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="security-frozen" /></RoleGuard>} />
                       <Route path="/admin/import-export" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="import-export" /></RoleGuard>} />
                       <Route path="/admin/ai-config" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="ai-config" /></RoleGuard>} />
                       <Route path="/admin/room-live" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="room-live" /></RoleGuard>} />
@@ -126,6 +169,13 @@ export const App: React.FC = () => {
                       <Route path="/admin/backups" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="backups" /></RoleGuard>} />
                       <Route path="/admin/reports" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="reports" /></RoleGuard>} />
                       <Route path="/admin/parametres" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="parametres" /></RoleGuard>} />
+                      <Route path="/admin/companies" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="companies" /></RoleGuard>} />
+                      <Route path="/admin/roles-permissions" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="roles-permissions" /></RoleGuard>} />
+                      <Route path="/admin/messagerie" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="messagerie" /></RoleGuard>} />
+                      <Route path="/admin/notifications" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="notifications" /></RoleGuard>} />
+                      <Route path="/admin/support-tickets" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="support-tickets" /></RoleGuard>} />
+                      <Route path="/admin/translation" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="translation" /></RoleGuard>} />
+                      <Route path="/admin/settings" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="settings" /></RoleGuard>} />
 
                       {/* CLIENT B2B (Pages 23 à 39 — Réservé CLIENT & ADMIN) */}
                       <Route path="/client/dashboard" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="dashboard" /></RoleGuard>} />
@@ -133,6 +183,8 @@ export const App: React.FC = () => {
                       <Route path="/client/kyc/upload" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="kyc-upload" /></RoleGuard>} />
                       <Route path="/client/catalogue" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="catalogue" /></RoleGuard>} />
                       <Route path="/client/catalogue/:id" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="product-detail" /></RoleGuard>} />
+                      <Route path="/client/favoris" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="favoris" /></RoleGuard>} />
+                      <Route path="/client/fournisseurs" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="fournisseurs" /></RoleGuard>} />
                       <Route path="/client/panier" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="panier" /></RoleGuard>} />
                       <Route path="/client/checkout" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="checkout" /></RoleGuard>} />
                       <Route path="/client/commandes" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="commandes" /></RoleGuard>} />
@@ -144,6 +196,10 @@ export const App: React.FC = () => {
                       <Route path="/client/logistique" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="logistique" /></RoleGuard>} />
                       <Route path="/client/documents" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="documents" /></RoleGuard>} />
                       <Route path="/client/room-live" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="room-live" /></RoleGuard>} />
+                      <Route path="/client/messagerie" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="messagerie" /></RoleGuard>} />
+                      <Route path="/client/entreprise" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="entreprise" /></RoleGuard>} />
+                      <Route path="/client/notifications" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="notifications" /></RoleGuard>} />
+                      <Route path="/client/support" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="support" /></RoleGuard>} />
                       <Route path="/client/parametres" element={<RoleGuard allowedRoles={['CLIENT', 'ADMIN']} workspaceLabel="Espace Client B2B"><ClientWorkspacePage section="parametres" /></RoleGuard>} />
 
                       {/* FOURNISSEUR (Pages 40 à 52 — Réservé FOURNISSEUR & ADMIN) */}
@@ -162,6 +218,10 @@ export const App: React.FC = () => {
                       <Route path="/fournisseur/logistique" element={<RoleGuard allowedRoles={['FOURNISSEUR', 'ADMIN']} workspaceLabel="Espace Fournisseur"><SupplierWorkspacePage section="logistique" /></RoleGuard>} />
                       <Route path="/fournisseur/ia" element={<RoleGuard allowedRoles={['FOURNISSEUR', 'ADMIN']} workspaceLabel="Espace Fournisseur"><SupplierWorkspacePage section="assistant-ia" /></RoleGuard>} />
                       <Route path="/fournisseur/room-live" element={<RoleGuard allowedRoles={['FOURNISSEUR', 'ADMIN']} workspaceLabel="Espace Fournisseur"><SupplierWorkspacePage section="room-live" /></RoleGuard>} />
+                      <Route path="/fournisseur/messagerie" element={<RoleGuard allowedRoles={['FOURNISSEUR', 'ADMIN']} workspaceLabel="Espace Fournisseur"><SupplierWorkspacePage section="messagerie" /></RoleGuard>} />
+                      <Route path="/fournisseur/entreprise" element={<RoleGuard allowedRoles={['FOURNISSEUR', 'ADMIN']} workspaceLabel="Espace Fournisseur"><SupplierWorkspacePage section="entreprise" /></RoleGuard>} />
+                      <Route path="/fournisseur/notifications" element={<RoleGuard allowedRoles={['FOURNISSEUR', 'ADMIN']} workspaceLabel="Espace Fournisseur"><SupplierWorkspacePage section="notifications" /></RoleGuard>} />
+                      <Route path="/fournisseur/support" element={<RoleGuard allowedRoles={['FOURNISSEUR', 'ADMIN']} workspaceLabel="Espace Fournisseur"><SupplierWorkspacePage section="support" /></RoleGuard>} />
                       <Route path="/fournisseur/parametres" element={<RoleGuard allowedRoles={['FOURNISSEUR', 'ADMIN']} workspaceLabel="Espace Fournisseur"><SupplierWorkspacePage section="parametres" /></RoleGuard>} />
 
                       {/* TRANSPORTEUR (Pages 53 à 61 — Réservé TRANSPORTEUR & ADMIN) */}
@@ -173,6 +233,10 @@ export const App: React.FC = () => {
                       <Route path="/transporteur/documents" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="documents" /></RoleGuard>} />
                       <Route path="/transporteur/incidents" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="incidents" /></RoleGuard>} />
                       <Route path="/transporteur/communication" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="communication" /></RoleGuard>} />
+                      <Route path="/transporteur/messagerie" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="messagerie" /></RoleGuard>} />
+                      <Route path="/transporteur/entreprise" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="entreprise" /></RoleGuard>} />
+                      <Route path="/transporteur/notifications" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="notifications" /></RoleGuard>} />
+                      <Route path="/transporteur/support" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="support" /></RoleGuard>} />
                       <Route path="/transporteur/ia" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="assistant-ia" /></RoleGuard>} />
                       <Route path="/transporteur/room-live" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="room-live" /></RoleGuard>} />
                       <Route path="/transporteur/parametres" element={<RoleGuard allowedRoles={['TRANSPORTEUR', 'ADMIN']} workspaceLabel="Espace Transporteur"><CarrierWorkspacePage section="parametres" /></RoleGuard>} />
@@ -186,6 +250,10 @@ export const App: React.FC = () => {
                       <Route path="/comptable/etats-financiers" element={<RoleGuard allowedRoles={['COMPTABLE', 'ADMIN']} workspaceLabel="Espace Comptable"><AccountingWorkspacePage section="etats-financiers" /></RoleGuard>} />
                       <Route path="/comptable/calcul" element={<RoleGuard allowedRoles={['COMPTABLE', 'ADMIN']} workspaceLabel="Espace Comptable"><AccountingWorkspacePage section="calcul" /></RoleGuard>} />
                       <Route path="/comptable/ia" element={<RoleGuard allowedRoles={['COMPTABLE', 'ADMIN']} workspaceLabel="Espace Comptable"><AccountingWorkspacePage section="assistant-ia" /></RoleGuard>} />
+                      <Route path="/comptable/messagerie" element={<RoleGuard allowedRoles={['COMPTABLE', 'ADMIN']} workspaceLabel="Espace Comptable"><AccountingWorkspacePage section="messagerie" /></RoleGuard>} />
+                      <Route path="/comptable/entreprise" element={<RoleGuard allowedRoles={['COMPTABLE', 'ADMIN']} workspaceLabel="Espace Comptable"><AccountingWorkspacePage section="entreprise" /></RoleGuard>} />
+                      <Route path="/comptable/notifications" element={<RoleGuard allowedRoles={['COMPTABLE', 'ADMIN']} workspaceLabel="Espace Comptable"><AccountingWorkspacePage section="notifications" /></RoleGuard>} />
+                      <Route path="/comptable/support" element={<RoleGuard allowedRoles={['COMPTABLE', 'ADMIN']} workspaceLabel="Espace Comptable"><AccountingWorkspacePage section="support" /></RoleGuard>} />
                       <Route path="/comptable/parametres" element={<RoleGuard allowedRoles={['COMPTABLE', 'ADMIN']} workspaceLabel="Espace Comptable"><AccountingWorkspacePage section="parametres" /></RoleGuard>} />
 
                       {/* SUPPORT (Pages 69 à 73 — Réservé SUPPORT & ADMIN) */}
@@ -197,6 +265,9 @@ export const App: React.FC = () => {
                       <Route path="/support/base-connaissances" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="base-connaissances" /></RoleGuard>} />
                       <Route path="/support/ia" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="assistant-ia" /></RoleGuard>} />
                       <Route path="/support/room-live" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="room-live" /></RoleGuard>} />
+                      <Route path="/support/messagerie" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="messagerie" /></RoleGuard>} />
+                      <Route path="/support/entreprise" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="entreprise" /></RoleGuard>} />
+                      <Route path="/support/notifications" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="notifications" /></RoleGuard>} />
                       <Route path="/support/parametres" element={<RoleGuard allowedRoles={['SUPPORT', 'ADMIN']} workspaceLabel="Espace Support"><SupportWorkspacePage section="parametres" /></RoleGuard>} />
 
                       <Route path="/settings" element={<RoleGuard allowedRoles={['ADMIN', 'CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']} workspaceLabel="Espace Paramètres"><SettingsWorkspacePage /></RoleGuard>} />

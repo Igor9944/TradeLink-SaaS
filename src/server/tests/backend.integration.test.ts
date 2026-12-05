@@ -27,8 +27,8 @@ function createInitialTestDatabase(): DatabaseStateSnapshot {
         supplierId: 'usr-supp-01',
         supplierName: 'EuroTech GmbH',
         category: 'Chaîne du Froid',
-        name: { fr: 'Conteneur Pharma IoT', en: 'Pharma IoT Container', ar: 'حاوية تبريد' },
-        description: { fr: 'Desc FR', en: 'Desc EN', ar: 'Desc AR' },
+        name: { fr: 'Conteneur Pharma IoT', en: 'Pharma IoT Container', ar: 'حاوية تبريد', es: 'pharma iot container' },
+        description: { fr: 'Desc FR', en: 'Desc EN', ar: 'Desc AR', es: 'desc en' },
         unitPrice: '1000.00',
         currency: 'EUR',
         taxRate: '20.00',
@@ -49,8 +49,8 @@ function createInitialTestDatabase(): DatabaseStateSnapshot {
         supplierId: 'usr-supp-01',
         supplierName: 'EuroTech GmbH',
         category: 'Terminaux',
-        name: { fr: 'Scanner 5G', en: '5G Scanner', ar: 'ماسح ضوئي' },
-        description: { fr: 'Desc FR', en: 'Desc EN', ar: 'Desc AR' },
+        name: { fr: 'Scanner 5G', en: '5G Scanner', ar: 'ماسح ضوئي', es: '5g scanner' },
+        description: { fr: 'Desc FR', en: 'Desc EN', ar: 'Desc AR', es: 'desc en' },
         unitPrice: '500.00',
         currency: 'EUR',
         taxRate: '20.00',
@@ -324,6 +324,71 @@ export function runBackendIntegrationTests(): { passed: number; results: string[
     );
     assert.equal(replayOrder.headers['X-Idempotent-Replay'], 'true');
     assert.equal(repo.findActiveProductById('prod-test-01')?.stockAvailable, 7);
+
+    const mismatchedPayloadReplay = app.handleRequest(
+      makeReq({
+        method: 'POST',
+        path: '/api/v1/orders',
+        headers: { 'idempotency-key': 'idem-order-key-001' },
+        user: {
+          id: 'usr-client-01',
+          email: 'client@atlas.ma',
+          role: 'CLIENT',
+          sessionId: clientActiveSession,
+          companyName: 'Atlas Import',
+        },
+        body: {
+          shippingAddress: 'Different payload',
+          lines: [{ productId: 'prod-missing-idempotency', quantity: 1 }],
+        },
+      })
+    );
+    assert.equal(mismatchedPayloadReplay.statusCode, 409);
+    assert.equal(mismatchedPayloadReplay.body.error?.code, 'IDEMPOTENCY_KEY_REUSE_CONFLICT');
+
+    const otherClientSession = 'sess-client-02-idempotency';
+    registerSingleActiveSession('usr-client-02', otherClientSession, true);
+    const crossUserReplay = app.handleRequest(
+      makeReq({
+        method: 'POST',
+        path: '/api/v1/orders',
+        headers: { 'idempotency-key': 'idem-order-key-001' },
+        user: {
+          id: 'usr-client-02',
+          email: 'other-client@atlas.ma',
+          role: 'CLIENT',
+          sessionId: otherClientSession,
+          companyName: 'Other Import',
+        },
+        body: {
+          shippingAddress: 'Other client request',
+          lines: [{ productId: 'prod-missing-idempotency', quantity: 1 }],
+        },
+      })
+    );
+    assert.notEqual(crossUserReplay.headers['X-Idempotent-Replay'], 'true');
+
+    const crossOrganizationReplay = app.handleRequest(
+      makeReq({
+        method: 'POST',
+        path: '/api/v1/orders',
+        headers: { 'idempotency-key': 'idem-order-key-001' },
+        user: {
+          id: 'usr-client-01',
+          email: 'client@atlas.ma',
+          role: 'CLIENT',
+          sessionId: clientActiveSession,
+          companyName: 'Different Organization',
+          organizationId: 'org-other-client',
+        },
+        body: {
+          shippingAddress: 'Different organization request',
+          lines: [{ productId: 'prod-missing-idempotency', quantity: 1 }],
+        },
+      })
+    );
+    assert.notEqual(crossOrganizationReplay.headers['X-Idempotent-Replay'], 'true');
+
     passed++;
     results.push('✓ TEST 4 : Transaction Commande, Rollback atomique sur stock insuffisant & Idempotency-Key validés');
   }

@@ -4,6 +4,9 @@
 // ============================================================================
 
 import { translations } from '../../i18n/translations';
+import frLocale from '../../i18n/locales/fr.json';
+import enLocale from '../../i18n/locales/en.json';
+import arLocale from '../../i18n/locales/ar.json';
 import { Locale } from '../../types';
 
 function assert(condition: boolean, message: string) {
@@ -39,6 +42,20 @@ export function runI18nRtlTestSuite() {
     assert(missingCount === 0, `Langue ${loc} ne doit avoir aucune clé manquante (manquantes: ${missingCount})`);
   }
   console.log(`  -> [PASS] 100% de parité linguistique vérifiée sur les 3 langues (${frKeys.length} clés par langue).\n`);
+  passed++;
+
+  // 1b. Clés consommées par i18next existent dans les ressources JSON réellement chargées
+  console.log('TEST 1b : Ressources JSON i18next complètes pour le hero...');
+  const jsonLocales = { fr: frLocale, en: enLocale, ar: arLocale };
+  for (const loc of locales) {
+    for (const key of ['badge', 'title', 'desc'] as const) {
+      assert(
+        Boolean(jsonLocales[loc].hero[key]?.trim()),
+        `La clé hero.${key} doit exister dans la ressource JSON ${loc}`
+      );
+    }
+  }
+  console.log('  -> [PASS] Les clés du hero existent dans les trois ressources i18next JSON.\n');
   passed++;
 
   // 2. Détection et application de la directionnalité RTL
@@ -91,7 +108,7 @@ export function runI18nRtlTestSuite() {
   passed++;
 
   console.log('====================================================================');
-  console.log(`RÉSULTAT SUITE i18n & RTL : ${passed} / 4 TESTS RÉUSSIS (100%) !`);
+  console.log(`RÉSULTAT SUITE i18n & RTL : ${passed} / 5 TESTS RÉUSSIS (100%) !`);
   console.log('====================================================================\n');
 }
 

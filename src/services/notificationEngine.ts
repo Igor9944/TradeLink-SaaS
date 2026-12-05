@@ -1,5 +1,6 @@
 // Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 
+import type * as NodemailerTypes from 'nodemailer';
 import type {
   NotificationRecord,
   NotificationCategory,
@@ -349,8 +350,232 @@ export class NotificationJobQueue {
     return false;
   }
 
+  public async processNextAsync(
+    jobId: string,
+    executeFn: () => Promise<boolean> | boolean
+  ): Promise<boolean> {
+    const job = this.jobs.find((j) => j.id === jobId);
+    if (!job) return false;
+
+    job.attempts += 1;
+    try {
+      const ok = await executeFn();
+      if (ok) {
+        job.status = 'SUCCESS';
+        job.error = undefined;
+        return true;
+      }
+      if (!job.error) {
+        job.error = 'Gateway returned false';
+      }
+    } catch (err: unknown) {
+      job.error = err instanceof Error ? err.message : 'Gateway error';
+    }
+
+    if (job.attempts >= job.maxAttempts) {
+      job.status = 'FAILED';
+    } else {
+      job.nextRetryAt = Date.now() + Math.pow(2, job.attempts) * 1000;
+    }
+    return false;
+  }
+
+  public async processAllAsync(
+    handler: (job: NotificationQueueJob) => Promise<boolean> | boolean
+  ): Promise<{ processed: number; succeeded: number; failed: number }> {
+    const now = Date.now();
+    const eligible = this.listPending().filter((j) => !j.nextRetryAt || j.nextRetryAt <= now);
+    let succeeded = 0;
+    let failed = 0;
+
+    for (const job of eligible) {
+      const ok = await this.processNextAsync(job.id, () => handler(job));
+      if (ok) {
+        succeeded += 1;
+      } else if (job.status === 'FAILED') {
+        failed += 1;
+      }
+    }
+
+    return {
+      processed: eligible.length,
+      succeeded,
+      failed,
+    };
+  }
+
   public getJobs(): NotificationQueueJob[] {
     return [...this.jobs];
+  }
+}
+
+// ============================================================================
+// TRANSPORT SMTP RÉEL (NODEMAILER) AVEC REPLI JOURNALISÉ SÉCURISÉ EN DEV
+// ============================================================================
+
+export interface SmtpTransportConfig {
+  host?: string;
+  port?: number;
+  secure?: boolean;
+  auth?: {
+    user?: string;
+    pass?: string;
+  };
+  from?: string;
+}
+
+export interface SmtpSendResult {
+  sent: boolean;
+  mode: 'SMTP' | 'NOT_CONFIGURED';
+  messageId: string;
+  from: string;
+  to: string;
+  subject: string;
+  accepted: string[];
+  rejected: string[];
+  error?: string;
+}
+
+export class SmtpEmailTransport {
+  private readonly overrideConfig?: SmtpTransportConfig;
+
+  constructor(config?: SmtpTransportConfig) {
+    this.overrideConfig = config;
+  }
+
+  private resolveConfig(): {
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    pass: string;
+    from: string;
+  } {
+    const host = (this.overrideConfig?.host ?? process.env.SMTP_HOST ?? '').trim();
+    const rawPort = this.overrideConfig?.port ?? Number(process.env.SMTP_PORT || '587');
+    const port = Number.isFinite(rawPort) && rawPort > 0 ? rawPort : 587;
+    const secure =
+      this.overrideConfig?.secure ??
+      (process.env.SMTP_SECURE === 'true' || port === 465);
+    const user = (this.overrideConfig?.auth?.user ?? process.env.SMTP_USER ?? '').trim();
+    const pass = this.overrideConfig?.auth?.pass ?? process.env.SMTP_PASS ?? '';
+    const from =
+      (this.overrideConfig?.from ?? process.env.SMTP_FROM ?? '').trim() ||
+      'notifications@tradelink-saas.com';
+
+    return { host, port, secure, user, pass, from };
+  }
+
+  public isConfigured(): boolean {
+    const cfg = this.resolveConfig();
+    return cfg.host.length > 0;
+  }
+
+  public getRedactedConfigSummary(): {
+    configured: boolean;
+    host: string;
+    port: number;
+    secure: boolean;
+    hasAuth: boolean;
+    user: string;
+    from: string;
+  } {
+    const cfg = this.resolveConfig();
+    return {
+      configured: cfg.host.length > 0,
+      host: cfg.host || '(non configuré — mode dev local)',
+      port: cfg.port,
+      secure: cfg.secure,
+      hasAuth: Boolean(cfg.user && cfg.pass),
+      user: cfg.user ? `${cfg.user.slice(0, 3)}***` : '',
+      from: cfg.from,
+    };
+  }
+
+  private async createNodemailerTransporter() {
+    if (typeof window !== 'undefined' || typeof process === 'undefined' || !process.versions?.node) {
+      throw new Error('SMTP_TRANSPORT_UNAVAILABLE_IN_BROWSER');
+    }
+
+    const moduleName = 'nodemailer';
+    let nodemailerMod: typeof NodemailerTypes | null = null;
+    const dynamicReq = typeof require === 'function' ? require : null;
+    if (dynamicReq) {
+      nodemailerMod = dynamicReq(moduleName) as typeof NodemailerTypes;
+    } else {
+      const imported = (await import(/* @vite-ignore */ moduleName)) as {
+        default?: typeof NodemailerTypes;
+      } & typeof NodemailerTypes;
+      nodemailerMod = imported.default ?? imported;
+    }
+
+    const cfg = this.resolveConfig();
+    return nodemailerMod.createTransport({
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.secure,
+      auth: cfg.user && cfg.pass ? { user: cfg.user, pass: cfg.pass } : undefined,
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
+    });
+  }
+
+  public async verify(): Promise<{ ok: boolean; mode: 'SMTP' | 'NOT_CONFIGURED'; message: string }> {
+    if (!this.isConfigured()) {
+      return {
+        ok: false,
+        mode: 'NOT_CONFIGURED',
+        message: 'SMTP_HOST absent : aucun envoi email réel n\'est effectué.',
+      };
+    }
+
+    const transporter = await this.createNodemailerTransporter();
+    await transporter.verify();
+    return {
+      ok: true,
+      mode: 'SMTP',
+      message: `Connexion SMTP vérifiée (${this.resolveConfig().host}:${this.resolveConfig().port}).`,
+    };
+  }
+
+  public async sendMail(email: EmailRenderOutput): Promise<SmtpSendResult> {
+    const cfg = this.resolveConfig();
+    const from = cfg.from || email.from || 'notifications@tradelink-saas.com';
+
+    if (!this.isConfigured()) {
+      return {
+        sent: false,
+        mode: 'NOT_CONFIGURED',
+        messageId: '',
+        from,
+        to: email.to,
+        subject: email.subject,
+        accepted: [],
+        rejected: [],
+        error: 'SMTP_NOT_CONFIGURED',
+      };
+    }
+
+    const transporter = await this.createNodemailerTransporter();
+    const info = await transporter.sendMail({
+      from,
+      to: email.to,
+      subject: email.subject,
+      text: email.text,
+      html: email.html,
+    });
+
+    return {
+      sent: true,
+      mode: 'SMTP',
+      messageId: info.messageId || `smtp-${Date.now()}`,
+      from,
+      to: email.to,
+      subject: email.subject,
+      accepted: (info.accepted || []).map(String),
+      rejected: (info.rejected || []).map(String),
+    };
   }
 }
 
@@ -361,11 +586,21 @@ export class NotificationJobQueue {
 export class CentralNotificationDispatcher {
   private deduplicator: NotificationDeduplicator;
   private jobQueue: NotificationJobQueue;
+  private emailTransport: SmtpEmailTransport;
   private persistenceListeners: Array<(notification: NotificationRecord) => void> = [];
 
-  constructor() {
+  constructor(emailTransport?: SmtpEmailTransport) {
     this.deduplicator = new NotificationDeduplicator(5 * 60 * 1000); // 5 min
     this.jobQueue = new NotificationJobQueue();
+    this.emailTransport = emailTransport ?? new SmtpEmailTransport();
+  }
+
+  public getEmailTransport(): SmtpEmailTransport {
+    return this.emailTransport;
+  }
+
+  public setEmailTransport(transport: SmtpEmailTransport): void {
+    this.emailTransport = transport;
   }
 
   public registerPersistenceListener(listener: (notification: NotificationRecord) => void): void {
@@ -487,12 +722,17 @@ export class CentralNotificationDispatcher {
               recipientEmail,
               recipientName
             );
-            this.jobQueue.enqueue(notification.id, 'EMAIL', emailOutput);
+            const job = this.jobQueue.enqueue(notification.id, 'EMAIL', emailOutput);
             dispatchedChannels.push({
               channel: 'EMAIL',
-              status: 'DELIVERED',
-              deliveredAt: currentTime.toISOString(),
-              gatewayPayload: { to: recipientEmail, subject: emailOutput.subject },
+              status: 'QUEUED',
+              gatewayPayload: {
+                to: recipientEmail,
+                subject: emailOutput.subject,
+                jobId: job.id,
+                jobStatus: job.status,
+                transportMode: 'NOT_CONFIGURED',
+              },
             });
           } else {
             dispatchedChannels.push({
@@ -504,35 +744,203 @@ export class CentralNotificationDispatcher {
           break;
 
         case 'WEB_PUSH': {
-          const pushPayload = NotificationTemplateEngine.renderWebPush(notification);
-          this.jobQueue.enqueue(notification.id, 'WEB_PUSH', pushPayload);
           dispatchedChannels.push({
             channel: 'WEB_PUSH',
-            status: 'DELIVERED',
-            deliveredAt: currentTime.toISOString(),
-            gatewayPayload: pushPayload,
+            status: 'FAILED',
+            error: 'WEB_PUSH_INFRASTRUCTURE_NOT_CONFIGURED',
           });
           break;
         }
 
         case 'SMS': {
-          const phone = recipientPhone || preferences?.smsPhoneNumber;
-          if (phone) {
-            const smsPayload = NotificationTemplateEngine.renderSms(notification, phone);
-            this.jobQueue.enqueue(notification.id, 'SMS', smsPayload);
-            dispatchedChannels.push({
-              channel: 'SMS',
-              status: 'DELIVERED',
-              deliveredAt: currentTime.toISOString(),
-              gatewayPayload: smsPayload,
+          dispatchedChannels.push({
+            channel: 'SMS',
+            status: 'FAILED',
+            error: 'SMS_PROVIDER_NOT_CONFIGURED',
+          });
+          break;
+        }
+      }
+    }
+
+    const inAppDelivered = dispatchedChannels.some(
+      (c) => c.channel === 'IN_APP' && c.status === 'DELIVERED'
+    );
+    if (inAppDelivered) {
+      for (const listener of this.persistenceListeners) {
+        try {
+          listener(notification);
+        } catch {
+          // Ne jamais bloquer l'exécution métier si un listener échoue
+        }
+      }
+    }
+
+    return {
+      notification,
+      dispatchedChannels,
+      isDeduplicated: false,
+    };
+  }
+
+  /**
+   * Dispatch asynchrone avec livraison SMTP réelle (via Nodemailer / SmtpEmailTransport)
+   * et suivi d'état PENDING -> SUCCESS | FAILED dans la file d'attente.
+   */
+  public async dispatchAsync(params: {
+    notification: NotificationRecord;
+    preferences?: NotificationPreferencesRecord;
+    recipientEmail?: string;
+    recipientPhone?: string;
+    recipientName?: string;
+    currentTime?: Date;
+  }): Promise<NotificationDispatchResult> {
+    const {
+      notification,
+      preferences,
+      recipientEmail,
+      recipientPhone,
+      recipientName,
+      currentTime = new Date(),
+    } = params;
+
+    // 1. Déduplication
+    if (notification.deduplicationKey) {
+      const suppressed = this.deduplicator.shouldSuppress(
+        notification.deduplicationKey,
+        currentTime.getTime()
+      );
+      if (suppressed) {
+        return {
+          notification,
+          dispatchedChannels: notification.channels.map((ch) => ({
+            channel: ch,
+            status: 'QUEUED',
+            error: 'Deduplicated (recent identical notification within 5 min window)',
+          })),
+          isDeduplicated: true,
+        };
+      }
+    }
+
+    // 2. Vérification de la catégorie dans les préférences
+    if (preferences && preferences.enabledCategories[notification.category] === false) {
+      return {
+        notification,
+        dispatchedChannels: notification.channels.map((ch) => ({
+          channel: ch,
+          status: 'DISABLED',
+          error: `Category "${notification.category}" disabled by user preferences`,
+        })),
+        isDeduplicated: false,
+      };
+    }
+
+    // 3. Calcul des heures silencieuses
+    const isQuiet =
+      preferences?.quietHoursEnabled &&
+      QuietHoursManager.isInQuietHours(
+        preferences.quietHoursStart,
+        preferences.quietHoursEnd,
+        currentTime
+      );
+    const bypassQuietHours = notification.priority === 'CRITICAL';
+
+    const dispatchedChannels: NotificationDispatchChannelResult[] = [];
+
+    for (const channel of notification.channels) {
+      if (preferences && preferences.enabledChannels[channel] === false) {
+        dispatchedChannels.push({
+          channel,
+          status: 'DISABLED',
+          error: `Channel ${channel} disabled in preferences`,
+        });
+        continue;
+      }
+
+      if (isQuiet && !bypassQuietHours && channel !== 'IN_APP') {
+        dispatchedChannels.push({
+          channel,
+          status: 'SUPPRESSED_QUIET_HOURS',
+          error: `Suppressed during quiet hours (${preferences?.quietHoursStart} - ${preferences?.quietHoursEnd})`,
+        });
+        continue;
+      }
+
+      switch (channel) {
+        case 'IN_APP':
+          dispatchedChannels.push({
+            channel: 'IN_APP',
+            status: 'DELIVERED',
+            deliveredAt: currentTime.toISOString(),
+          });
+          break;
+
+        case 'EMAIL':
+          if (recipientEmail) {
+            const emailOutput = NotificationTemplateEngine.renderEmail(
+              notification,
+              recipientEmail,
+              recipientName
+            );
+            const job = this.jobQueue.enqueue(notification.id, 'EMAIL', emailOutput);
+            let smtpResult: SmtpSendResult | undefined;
+            const delivered = await this.jobQueue.processNextAsync(job.id, async () => {
+              smtpResult = await this.emailTransport.sendMail(emailOutput);
+              return smtpResult.sent;
             });
+
+            if (delivered) {
+              dispatchedChannels.push({
+                channel: 'EMAIL',
+                status: 'DELIVERED',
+                deliveredAt: currentTime.toISOString(),
+                gatewayPayload: {
+                  to: recipientEmail,
+                  subject: emailOutput.subject,
+                  messageId: smtpResult?.messageId,
+                  transportMode: smtpResult?.mode,
+                  jobId: job.id,
+                  jobStatus: job.status,
+                },
+              });
+            } else {
+              dispatchedChannels.push({
+                channel: 'EMAIL',
+                status: 'FAILED',
+                error: job.error || 'SMTP delivery failed',
+                gatewayPayload: {
+                  to: recipientEmail,
+                  subject: emailOutput.subject,
+                  jobId: job.id,
+                  jobStatus: job.status,
+                },
+              });
+            }
           } else {
             dispatchedChannels.push({
-              channel: 'SMS',
+              channel: 'EMAIL',
               status: 'FAILED',
-              error: 'Recipient phone number missing for SMS channel',
+              error: 'Recipient email address missing',
             });
           }
+          break;
+
+        case 'WEB_PUSH': {
+          dispatchedChannels.push({
+            channel: 'WEB_PUSH',
+            status: 'FAILED',
+            error: 'WEB_PUSH_INFRASTRUCTURE_NOT_CONFIGURED',
+          });
+          break;
+        }
+
+        case 'SMS': {
+          dispatchedChannels.push({
+            channel: 'SMS',
+            status: 'FAILED',
+            error: 'SMS_PROVIDER_NOT_CONFIGURED',
+          });
           break;
         }
       }
@@ -595,7 +1003,18 @@ export class CentralNotificationDispatcher {
 
   public createKycNotification(params: {
     userId: string;
-    milestone: 'DOCUMENT_UPLOADED' | 'VALIDATED' | 'REJECTED' | 'COMPLEMENT_REQUESTED' | 'J+1' | 'J+3' | 'J+5' | 'J+6' | 'J+7';
+    milestone:
+      | 'DOCUMENT_UPLOADED'
+      | 'SUBMITTED'
+      | 'VALIDATED'
+      | 'REJECTED'
+      | 'COMPLEMENT_REQUESTED'
+      | 'REACTIVATED'
+      | 'J+1'
+      | 'J+3'
+      | 'J+5'
+      | 'J+6'
+      | 'J+7';
     reason?: string;
     daysRemaining?: number;
   }): NotificationRecord {
@@ -608,6 +1027,9 @@ export class CentralNotificationDispatcher {
     if (params.milestone === 'DOCUMENT_UPLOADED') {
       title = 'Nouveau document KYC téléversé avec succès';
       body = 'Votre document a été chiffré KMS AES-256 et placé dans le coffre d’analyse.';
+    } else if (params.milestone === 'SUBMITTED') {
+      title = 'Votre dossier KYC a été soumis';
+      body = 'Votre dossier complet est en attente de vérification administrative.';
     } else if (params.milestone === 'VALIDATED') {
       title = 'Félicitations ! Votre dossier KYC est validé';
       body = 'Votre compte entreprise est désormais certifié et pleinement opérationnel sur TRADELINK.';
@@ -617,6 +1039,11 @@ export class CentralNotificationDispatcher {
     } else if (params.milestone === 'COMPLEMENT_REQUESTED') {
       title = 'Complément de pièces demandé pour votre KYC';
       body = params.reason ? `Pièces requises : ${params.reason}` : 'Des justificatifs supplémentaires sont requis.';
+    } else if (params.milestone === 'REACTIVATED') {
+      title = 'Votre dossier KYC a été réactivé';
+      body = params.reason
+        ? `Votre dossier a été réactivé après examen administratif : ${params.reason}`
+        : 'Votre dossier a été réactivé après examen administratif.';
     } else if (isReminder) {
       title = `Rappel KYC (${params.milestone}) : ${params.daysRemaining ?? 'quelques'} jour(s) restant(s)`;
       body = `Veuillez soumettre vos justificatifs légaux avant l'échéance des 7 jours pour éviter la suspension.`;

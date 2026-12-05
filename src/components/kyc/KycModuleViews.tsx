@@ -5,20 +5,17 @@
 // Conforme aux guides modern-web-guidance : progress, validate-input-after-interaction, dialog
 // ============================================================================
 
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
-  Clock,
-  ExternalLink,
   Eye,
   FileCheck2,
   FileText,
   Globe,
   History,
-  Link2,
   Lock,
   MessageSquarePlus,
   Play,
@@ -28,11 +25,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
-import { translateStatus } from '../../i18n/translations';
+import { translations, translateStatus } from '../../i18n/translations';
 import { evaluateKYCDossierRule } from '../../services/backendServices';
 import {
   checkMandatoryKycCompletion,
-  generateKycPresignedDocumentUrl,
   getRequiredDocsForDossier,
   KYC_REQUIRED_DOCUMENTS_BY_PROFILE,
   KycActorProfile,
@@ -54,9 +50,15 @@ export const ActorKycWorkspaceView: React.FC<{
 
   // Sélection du dossier correspondant au profil actif
   const myDossier: KYCDossier | undefined =
-    kycDossiers.find((d) => d.userId === currentUser.id) ??
-    kycDossiers.find((d) => d.actorType === actorProfile) ??
-    kycDossiers[0];
+    kycDossiers.find(
+      (d) => d.actorType === actorProfile && d.organizationId === currentUser.organizationId
+    ) ??
+    kycDossiers.find(
+      (d) =>
+        d.actorType === actorProfile &&
+        d.userId === currentUser.id &&
+        !d.organizationId
+    );
 
   if (!myDossier) {
     return (
@@ -89,68 +91,77 @@ const ActorKycWorkspaceContent: React.FC<{
   const {
     locale,
     uploadKycDocumentForDossier,
+    submitKycDossier,
     recordKycDocumentPreview,
     updateKycProfile,
+    notifyToast,
   } = useApp();
 
   const progressId = useId();
-  const docRefInputId = useId();
-  const docRefHintId = useId();
-  const docRefErrorId = useId();
 
   const requiredSpecs = getRequiredDocsForDossier(actorProfile, myDossier.jurisdiction);
   const completion = checkMandatoryKycCompletion(actorProfile, myDossier.documents, myDossier.jurisdiction);
   const ruleEval = evaluateKYCDossierRule(myDossier);
+  const isDossierEditable =
+    myDossier.status === 'PENDING_SUBMISSION' || myDossier.status === 'COMPLEMENT_REQUESTED';
+  const isSubmitted =
+    Boolean(myDossier.submittedAt) ||
+    myDossier.status === 'SUBMITTED_IN_TIME_PENDING_REVIEW' ||
+    myDossier.status === 'VALIDATED';
 
   const [selectedDocType, setSelectedDocType] = useState<string>(
     requiredSpecs[0]?.docType ?? 'CIN_DIRIGEANT'
   );
-  const [documentReferenceNumber, setDocumentReferenceNumber] = useState<string>('REF-2026-99401');
-  const [selectedFileName, setSelectedFileName] = useState<string>(
-    `${requiredSpecs[0]?.docType ?? 'DOC'}_${myDossier.companyName.replace(/\s+/g, '_')}_2026.pdf`
-  );
-  const [refInputInvalid, setRefInputInvalid] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const [isSubmittingKyc, setIsSubmittingKyc] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [previewDoc, setPreviewDoc] = useState<KYCDocumentItem | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  useEffect(
+    () => () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    },
+    [previewUrl]
+  );
 
   // Formulaire d'informations juridiques et représentant légal (Prompt 02)
   const [profileFormOpen, setProfileFormOpen] = useState(false);
+  useEffect(() => {
+    if (!isDossierEditable) setProfileFormOpen(false);
+  }, [isDossierEditable]);
+
   const [representativeName, setRepresentativeName] = useState(
     myDossier.representativeName ?? myDossier.userName
   );
   const [representativeIdNumber, setRepresentativeIdNumber] = useState(
-    myDossier.representativeIdNumber ?? 'CIN-AB98214'
+    myDossier.representativeIdNumber ?? ''
   );
   const [representativeNationality, setRepresentativeNationality] = useState(
-    myDossier.representativeNationality ??
-      (myDossier.jurisdiction === 'MA'
-        ? 'Marocaine'
-        : myDossier.jurisdiction === 'FR'
-        ? 'Française'
-        : myDossier.jurisdiction === 'DE'
-        ? 'Allemande'
-        : 'Internationale')
+    myDossier.representativeNationality ?? ''
   );
   const [companyLegalType, setCompanyLegalType] = useState(
-    myDossier.companyLegalType ?? 'SARL'
+    myDossier.companyLegalType ?? ''
   );
   const [registrationNumber, setRegistrationNumber] = useState(
-    myDossier.registrationNumber ?? 'ICE-002948192000034'
+    myDossier.registrationNumber ?? ''
   );
   const [businessAddress, setBusinessAddress] = useState(
-    myDossier.businessAddress ?? 'Zone Industrielle Ain Sebaâ, Boulevard Chefchaouni'
+    myDossier.businessAddress ?? ''
   );
-  const [city, setCity] = useState(myDossier.city ?? 'Casablanca');
-  const [postalCode, setPostalCode] = useState(myDossier.postalCode ?? '20250');
-  const [phoneNumber, setPhoneNumber] = useState(
-    myDossier.phoneNumber ?? '+212 522 99 88 77'
-  );
+  const [city, setCity] = useState(myDossier.city ?? '');
+  const [postalCode, setPostalCode] = useState(myDossier.postalCode ?? '');
+  const [phoneNumber, setPhoneNumber] = useState(myDossier.phoneNumber ?? '');
   const [legalCapital, setLegalCapital] = useState(
-    myDossier.legalCapital ? String(myDossier.legalCapital) : '100000'
+    myDossier.legalCapital ? String(myDossier.legalCapital) : ''
   );
 
-  const handleSaveLegalProfile = (e: React.FormEvent) => {
+  const handleSaveLegalProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateKycProfile(myDossier.id, {
+    const saved = await updateKycProfile(myDossier.id, {
       representativeName,
       representativeIdNumber,
       representativeNationality,
@@ -160,20 +171,61 @@ const ActorKycWorkspaceContent: React.FC<{
       city,
       postalCode,
       phoneNumber,
-      legalCapital: Number(legalCapital) || 100000,
+      legalCapital: legalCapital ? Number(legalCapital) : undefined,
     });
-    setProfileFormOpen(false);
+    if (saved) setProfileFormOpen(false);
   };
 
-  const handleUploadSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSubmitDossier = async () => {
+    setIsSubmittingKyc(true);
+    try {
+      if (await submitKycDossier(myDossier.id)) setProfileFormOpen(false);
+    } finally {
+      setIsSubmittingKyc(false);
+    }
+  };
+
+  const handleUploadSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!/^[A-Za-z0-9\-_/]{4,40}$/.test(documentReferenceNumber.trim())) {
-      setRefInputInvalid(true);
+    const form = e.currentTarget;
+    if (!selectedFile) {
+      setUploadError('Sélectionnez un fichier à déposer.');
       return;
     }
-    setRefInputInvalid(false);
-    const finalFileName = selectedFileName.trim() || `${selectedDocType}_2026.pdf`;
-    uploadKycDocumentForDossier(myDossier.id, selectedDocType, finalFileName, 524_288);
+    setIsUploading(true);
+    setUploadError(null);
+    try {
+      await uploadKycDocumentForDossier(myDossier.id, selectedDocType, selectedFile);
+      setSelectedFile(null);
+      form.reset();
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : 'Le dépôt du document a échoué.');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const openDocumentPreview = async (document: KYCDocumentItem) => {
+    setPreviewLoading(true);
+    try {
+      const url = await recordKycDocumentPreview(myDossier.id, document.id);
+      setPreviewUrl(url);
+      setPreviewDoc(document);
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'La prévisualisation a échoué.', 'error');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const closeDocumentPreview = () => {
+    setPreviewDoc(null);
+    setPreviewUrl(null);
+  };
+
+  const clearSelectedFile = () => {
+    setSelectedFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   return (
@@ -253,6 +305,28 @@ const ActorKycWorkspaceContent: React.FC<{
               max={100}
               value={completion.progressPercent}
             />
+            {completion.allMandatoryUploaded && isDossierEditable && (
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2">
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  {translations[locale]['kyc.submit.ready']}
+                </p>
+                <Button
+                  type="button"
+                  variant="primary"
+                  onClick={() => void handleSubmitDossier()}
+                  disabled={isSubmittingKyc}
+                >
+                  {isSubmittingKyc
+                    ? translations[locale]['kyc.submit.pending']
+                    : translations[locale]['kyc.submit.button']}
+                </Button>
+              </div>
+            )}
+            {myDossier.status === 'SUBMITTED_IN_TIME_PENDING_REVIEW' && (
+              <p role="status" className="pt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                {translations[locale]['kyc.submit.locked']}
+              </p>
+            )}
           </div>
 
           {/* Frise chronologique J+0 -> J+1 -> J+3 -> J+5 -> J+6 -> J+7 */}
@@ -290,17 +364,19 @@ const ActorKycWorkspaceContent: React.FC<{
               },
               {
                 day: 'J+7',
-                label: completion.allMandatoryUploaded
+                label: isSubmitted
                   ? 'Protégé (Soumis à temps)'
-                  : 'Suspension si non soumis',
-                sent: completion.allMandatoryUploaded,
+                  : completion.allMandatoryUploaded
+                    ? 'Pièces prêtes — soumission requise'
+                    : 'Suspension si non soumis',
+                sent: isSubmitted,
                 active: myDossier.daysElapsed >= 7,
               },
             ].map((step) => (
               <div
                 key={step.day}
                 className={`p-3 rounded-xl border transition-all ${
-                  step.day === 'J+7' && completion.allMandatoryUploaded
+                  step.day === 'J+7' && isSubmitted
                     ? 'bg-emerald-500/15 border-emerald-500 text-emerald-900 dark:text-emerald-200 font-bold'
                     : step.active
                     ? 'bg-orange-500/15 border-[#E85D22] font-bold'
@@ -321,12 +397,13 @@ const ActorKycWorkspaceContent: React.FC<{
       {/* Profil Juridique de l'Entreprise et du Représentant Légal (PROMPT 02) */}
       <Card
         title="Informations Légales & Identité du Représentant"
-        subtitle={`Raison sociale : ${myDossier.companyName} • Forme : ${myDossier.companyLegalType ?? 'SARL'} • Immatriculation : ${myDossier.registrationNumber ?? 'ICE / SIRET'}`}
+        subtitle={`Raison sociale : ${myDossier.companyName} • Forme : ${myDossier.companyLegalType || 'Non renseignée'} • Immatriculation : ${myDossier.registrationNumber || 'Non renseignée'}`}
         action={
           <Button
             size="sm"
             variant="secondary"
             onClick={() => setProfileFormOpen((prev) => !prev)}
+            disabled={!isDossierEditable}
           >
             <Building2 className="w-3.5 h-3.5" />
             {profileFormOpen ? 'Fermer le formulaire' : 'Modifier les coordonnées légales'}
@@ -334,7 +411,8 @@ const ActorKycWorkspaceContent: React.FC<{
         }
       >
         {profileFormOpen ? (
-          <form onSubmit={handleSaveLegalProfile} className="space-y-4 text-xs">
+          <form onSubmit={handleSaveLegalProfile}>
+            <fieldset disabled={!isDossierEditable} className="space-y-4 text-xs">
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
               <div>
                 <label className="block font-bold mb-1 text-slate-700 dark:text-slate-200">
@@ -469,6 +547,7 @@ const ActorKycWorkspaceContent: React.FC<{
                 Enregistrer les Coordonnées Légales
               </Button>
             </div>
+            </fieldset>
           </form>
         ) : (
           <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
@@ -478,34 +557,35 @@ const ActorKycWorkspaceContent: React.FC<{
                 {myDossier.representativeName ?? myDossier.userName}
               </p>
               <p className="text-[11px] text-slate-500 font-mono">
-                {myDossier.representativeIdNumber ?? 'CIN-AB98214'} ({myDossier.representativeNationality ?? 'Marocaine'})
+                {myDossier.representativeIdNumber || 'Non renseigné'}
+                {myDossier.representativeNationality ? ` (${myDossier.representativeNationality})` : ''}
               </p>
             </div>
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800">
               <span className="text-slate-400">Forme & Immatriculation :</span>
               <p className="font-bold text-[#E85D22] mt-0.5">
-                {myDossier.companyLegalType ?? 'SARL'}
+                {myDossier.companyLegalType || 'Non renseigné'}
               </p>
               <p className="text-[11px] text-slate-500 font-mono">
-                N° : {myDossier.registrationNumber ?? 'ICE-002948192000034'}
+                N° : {myDossier.registrationNumber || 'Non renseigné'}
               </p>
             </div>
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800">
               <span className="text-slate-400">Siège social :</span>
               <p className="font-medium text-slate-800 dark:text-slate-100 mt-0.5 truncate">
-                {myDossier.businessAddress ?? 'Zone Industrielle Ain Sebaâ'}
+                {myDossier.businessAddress || 'Non renseigné'}
               </p>
               <p className="text-[11px] text-slate-500">
-                {myDossier.city ?? 'Casablanca'} ({myDossier.postalCode ?? '20250'})
+                {[myDossier.city, myDossier.postalCode].filter(Boolean).join(' • ') || 'Non renseigné'}
               </p>
             </div>
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800">
               <span className="text-slate-400">Juridiction & Contact :</span>
               <p className="font-bold text-slate-800 dark:text-slate-100 mt-0.5">
-                {myDossier.jurisdiction} • {myDossier.phoneNumber ?? '+212 522 99 88 77'}
+                {myDossier.jurisdiction} • {myDossier.phoneNumber || 'Contact non renseigné'}
               </p>
               <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
-                Capital : {myDossier.legalCapital ? `${myDossier.legalCapital} EUR` : '100 000 EUR'}
+                Capital : {myDossier.legalCapital ?? 'Non renseigné'}
               </p>
             </div>
           </div>
@@ -519,14 +599,15 @@ const ActorKycWorkspaceContent: React.FC<{
       >
         <div className="grid md:grid-cols-2 gap-4">
           {requiredSpecs.map((spec) => {
-            const uploadedDoc = myDossier.documents.find(
+            const uploadedDoc = [...myDossier.documents].reverse().find(
               (d) =>
-                d.docType === spec.docType ||
-                (spec.docType === 'CIN_DIRIGEANT' && d.docType === 'CIN') ||
-                (spec.docType === 'PATENTE_FISCAL' && d.docType === 'PATENTE') ||
-                ((spec.docType === 'RNE_KBIS' || spec.docType === 'RNE_HANDELSREGISTER') &&
-                  d.docType === 'RNE') ||
-                (spec.docType === 'PERMIS_CE_CARTE_GRISE' && d.docType === 'PERMIS')
+                d.status !== 'SUPERSEDED' &&
+                (d.docType === spec.docType ||
+                  (spec.docType === 'CIN_DIRIGEANT' && d.docType === 'CIN') ||
+                  (spec.docType === 'PATENTE_FISCAL' && d.docType === 'PATENTE') ||
+                  ((spec.docType === 'RNE_KBIS' || spec.docType === 'RNE_HANDELSREGISTER') &&
+                    d.docType === 'RNE') ||
+                  (spec.docType === 'PERMIS_CE_CARTE_GRISE' && d.docType === 'PERMIS'))
             );
 
             return (
@@ -555,7 +636,9 @@ const ActorKycWorkspaceContent: React.FC<{
                             ? 'Validé Admin'
                             : uploadedDoc.status === 'REJECTED'
                             ? 'Rejeté'
-                            : 'Déposé & Chiffré'}
+                            : uploadedDoc.storageStatus === 'PRIVATE_ENCRYPTED'
+                            ? 'Déposé & Chiffré'
+                            : 'Stockage non confirmé'}
                         </Badge>
                       ) : (
                         <Badge variant="warning">Pièce manquante</Badge>
@@ -581,22 +664,36 @@ const ActorKycWorkspaceContent: React.FC<{
                       <span className="font-mono truncate max-w-[220px] ltr-preserve">
                         {uploadedDoc.fileName}
                       </span>
-                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                        ✓ AES-256-GCM
+                      <span
+                        className={
+                          uploadedDoc.storageStatus === 'PRIVATE_ENCRYPTED' &&
+                          uploadedDoc.virusScanStatus === 'CLEAN' &&
+                          uploadedDoc.virusScanEngine &&
+                          uploadedDoc.virusScannedAt
+                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                            : 'text-amber-600 dark:text-amber-400 font-semibold'
+                        }
+                      >
+                        {uploadedDoc.storageStatus === 'PRIVATE_ENCRYPTED'
+                          ? 'AES-256-GCM'
+                          : 'Chiffrement non confirmé'}
                       </span>
                     </div>
+                    <p className="text-[11px] text-slate-500">
+                      {uploadedDoc.virusScanStatus === 'CLEAN' &&
+                      uploadedDoc.virusScanEngine &&
+                      uploadedDoc.virusScannedAt
+                        ? `Antivirus : ${uploadedDoc.virusScanEngine} • ${new Date(
+                            uploadedDoc.virusScannedAt
+                          ).toLocaleString(locale)}`
+                        : 'Résultat antivirus non confirmé'}
+                    </p>
                     <div className="flex items-center justify-between gap-2">
                       <Button
                         size="sm"
                         variant="secondary"
-                        onClick={() => {
-                          recordKycDocumentPreview(
-                            myDossier.id,
-                            uploadedDoc.id,
-                            uploadedDoc.fileName
-                          );
-                          setPreviewDoc(uploadedDoc);
-                        }}
+                        onClick={() => void openDocumentPreview(uploadedDoc)}
+                        disabled={previewLoading}
                       >
                         <Eye className="w-3.5 h-3.5" />
                         Prévisualiser (Déchiffrement KMS)
@@ -606,9 +703,7 @@ const ActorKycWorkspaceContent: React.FC<{
                         variant="ghost"
                         onClick={() => {
                           setSelectedDocType(spec.docType);
-                          setSelectedFileName(
-                            `${spec.docType}_${myDossier.companyName.replace(/\s+/g, '_')}_MAJ.pdf`
-                          );
+                          clearSelectedFile();
                         }}
                       >
                         Remplacer
@@ -622,9 +717,7 @@ const ActorKycWorkspaceContent: React.FC<{
                       variant="primary"
                       onClick={() => {
                         setSelectedDocType(spec.docType);
-                        setSelectedFileName(
-                          `${spec.docType}_${myDossier.companyName.replace(/\s+/g, '_')}_2026.pdf`
-                        );
+                        clearSelectedFile();
                       }}
                     >
                       <Upload className="w-3.5 h-3.5" />
@@ -647,7 +740,7 @@ const ActorKycWorkspaceContent: React.FC<{
             : 'Chaque fichier est contrôlé par l’antivirus, haché en SHA-256 et chiffré avant stockage S3/MinIO.'
         }
       >
-        <form onSubmit={handleUploadSubmit} className="grid sm:grid-cols-3 gap-4 items-start text-xs">
+        <form onSubmit={(event) => void handleUploadSubmit(event)} className="grid sm:grid-cols-2 gap-4 items-start text-xs">
           <div>
             <label className="block font-bold mb-1 text-slate-700 dark:text-slate-200">
               1. Type de document requis ({actorProfile})
@@ -657,11 +750,10 @@ const ActorKycWorkspaceContent: React.FC<{
             </span>
             <select
               value={selectedDocType}
+              disabled={!isDossierEditable}
               onChange={(e) => {
                 setSelectedDocType(e.target.value);
-                setSelectedFileName(
-                  `${e.target.value}_${myDossier.companyName.replace(/\s+/g, '_')}_2026.pdf`
-                );
+                clearSelectedFile();
               }}
               className="w-full rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#082225] px-3 py-2.5 text-xs font-semibold"
             >
@@ -673,70 +765,40 @@ const ActorKycWorkspaceContent: React.FC<{
             </select>
           </div>
 
-          {/* Champ avec validation différée après interaction (validate-input-after-interaction) */}
-          <div>
-            <label
-              htmlFor={docRefInputId}
-              className="block font-bold mb-1 text-slate-700 dark:text-slate-200"
-            >
-              2. N° de référence officielle de la pièce
-            </label>
-            {/* Indication placée AU-DESSUS de l'input pour ne jamais être masquée par le clavier ou l'autofill */}
-            <span id={docRefHintId} className="block text-[11px] text-slate-500 mb-1.5">
-              Format : 4 à 40 caractères alphanumériques (ex: RC-448912 ou ICE-002918)
-            </span>
-            <input
-              id={docRefInputId}
-              type="text"
-              required
-              pattern="[A-Za-z0-9\-_/]{4,40}"
-              value={documentReferenceNumber}
-              aria-invalid={refInputInvalid ? 'true' : 'false'}
-              aria-describedby={
-                refInputInvalid ? `${docRefHintId} ${docRefErrorId}` : docRefHintId
-              }
-              data-error={docRefErrorId}
-              onChange={(e) => {
-                setDocumentReferenceNumber(e.target.value);
-                if (refInputInvalid && /^[A-Za-z0-9\-_/]{4,40}$/.test(e.target.value.trim())) {
-                  setRefInputInvalid(false);
-                }
-              }}
-              onBlur={(e) => {
-                const valid = /^[A-Za-z0-9\-_/]{4,40}$/.test(e.target.value.trim());
-                setRefInputInvalid(!valid);
-              }}
-              className="tradelink-validated-input w-full rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#082225] px-3 py-2.5 text-xs font-mono"
-            />
-            {refInputInvalid && (
-              <div id={docRefErrorId} className="text-red-600 dark:text-red-400 text-[11px] mt-1 font-semibold">
-                <span role="img" aria-label="Erreur">
-                  ❌
-                </span>{' '}
-                Veuillez saisir un numéro de pièce valide (4 à 40 caractères : lettres, chiffres, tirets).
-              </div>
-            )}
-          </div>
-
           <div>
             <label className="block font-bold mb-1 text-slate-700 dark:text-slate-200">
-              3. Fichier à chiffrer et déposer (PDF, JPG, PNG)
+              2. Fichier à déposer (PDF, JPG, PNG)
             </label>
             <span className="block text-[11px] text-slate-500 mb-1.5">
-              Taille maximale : 10 Mo • Scan ClamAV automatique
+              Taille maximale : 10 Mo • Le serveur vérifie le contenu et exige un scan antivirus effectif.
             </span>
             <div className="flex gap-2">
               <input
-                type="text"
-                value={selectedFileName}
-                onChange={(e) => setSelectedFileName(e.target.value)}
-                className="flex-1 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#082225] px-3 py-2.5 text-xs font-mono"
+                type="file"
+                ref={fileInputRef}
+                disabled={!isDossierEditable}
+                accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+                required
+                onChange={(e) => {
+                  setSelectedFile(e.target.files?.[0] ?? null);
+                  setUploadError(null);
+                }}
+                className="min-w-0 flex-1 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#082225] px-3 py-2.5 text-xs"
               />
-              <Button type="submit" variant="primary">
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={isUploading || !selectedFile || !isDossierEditable}
+              >
                 <Lock className="w-3.5 h-3.5" />
-                Chiffrer & Déposer
+                {isUploading ? 'Dépôt…' : 'Vérifier & Déposer'}
               </Button>
             </div>
+            {uploadError && (
+              <p role="alert" className="mt-2 text-[11px] font-semibold text-red-600 dark:text-red-400">
+                {uploadError}
+              </p>
+            )}
           </div>
         </form>
       </Card>
@@ -796,7 +858,7 @@ const ActorKycWorkspaceContent: React.FC<{
       {/* Visionneuse de Prévisualisation Sécurisée (Modale native <dialog>) */}
       <Modal
         open={Boolean(previewDoc)}
-        onClose={() => setPreviewDoc(null)}
+        onClose={closeDocumentPreview}
         title={`Prévisualisation Sécurisée KMS : ${previewDoc?.fileName ?? ''}`}
       >
         {previewDoc && (
@@ -808,7 +870,19 @@ const ActorKycWorkspaceContent: React.FC<{
                   Déchiffrement à la volée AES-256-GCM autorisé & journalisé dans l’Audit
                 </span>
               </div>
-              <Badge variant="success">{previewDoc.virusScanStatus ?? 'CLEAN'}</Badge>
+              <Badge
+                variant={
+                  previewDoc.virusScanStatus === 'CLEAN' &&
+                  previewDoc.virusScanEngine &&
+                  previewDoc.virusScannedAt
+                    ? 'success'
+                    : 'warning'
+                }
+              >
+                {previewDoc.virusScanEngine && previewDoc.virusScannedAt
+                  ? `Scan : ${previewDoc.virusScanEngine}`
+                  : 'Scan non confirmé'}
+              </Badge>
             </div>
 
             <div className="grid grid-cols-2 gap-3 p-4 rounded-xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800">
@@ -838,67 +912,28 @@ const ActorKycWorkspaceContent: React.FC<{
               )}
             </div>
 
-            {/* Aperçu visuel simulé du document officiel */}
             <div className="p-5 rounded-2xl bg-white dark:bg-[#061C1E] border-2 border-dashed border-slate-300 dark:border-teal-700 space-y-2">
-              <div className="flex items-center justify-between border-b border-slate-200 dark:border-teal-800 pb-2">
-                <span className="font-extrabold text-sm">
-                  APERÇU DOCUMENT OFFICIEL CERTIFIÉ — {myDossier.companyName}
-                </span>
-                <Badge variant="orange">{myDossier.jurisdiction}</Badge>
-              </div>
-              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                <strong>Intitulé :</strong> {previewDoc.label}
-              </p>
-              <p className="text-slate-600 dark:text-slate-300">
-                <strong>Titulaire :</strong> {myDossier.companyName} ({myDossier.userName})
-              </p>
-              <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono">
-                ✓ Signature numérique et intégrité binaire vérifiées sans altération.
-              </p>
+              {previewUrl && previewDoc.mimeType === 'application/pdf' ? (
+                <iframe
+                  title={`Prévisualisation ${previewDoc.fileName}`}
+                  src={previewUrl}
+                  className="h-[65vh] min-h-96 w-full rounded-lg"
+                />
+              ) : previewUrl && previewDoc.mimeType?.startsWith('image/') ? (
+                <img
+                  src={previewUrl}
+                  alt={`Document ${previewDoc.label}`}
+                  className="mx-auto max-h-[65vh] max-w-full object-contain"
+                />
+              ) : (
+                <p role="status" className="text-amber-700 dark:text-amber-300">
+                  Le contenu réel du document n’est pas disponible pour prévisualisation.
+                </p>
+              )}
             </div>
 
-            {/* Lien Présigné Sécurisé (Validité 15 min / 900s) */}
-            {(() => {
-              const presigned = generateKycPresignedDocumentUrl({
-                dossierId: myDossier.id,
-                docId: previewDoc.id,
-                fileName: previewDoc.fileName,
-              });
-              return (
-                <div className="p-3.5 rounded-xl bg-orange-500/10 border border-orange-500/30 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold flex items-center gap-1.5 text-[#E85D22]">
-                      <Link2 className="w-4 h-4" />
-                      Lien de Téléchargement Présigné S3/MinIO (Valide 15 min)
-                    </span>
-                    <Badge variant="orange">900 s restantes</Badge>
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Jeton HMAC-SHA256 éphémère restreint à votre identité. Évite toute exposition de clé d'API.
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      readOnly
-                      value={presigned.url}
-                      className="flex-1 font-mono text-[10px] bg-white dark:bg-[#082225] border border-slate-300 dark:border-teal-700 rounded-lg px-2 py-1 truncate"
-                    />
-                    <a
-                      href={presigned.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-1 bg-[#E85D22] text-white rounded-lg text-xs font-semibold flex items-center gap-1"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Ouvrir
-                    </a>
-                  </div>
-                </div>
-              );
-            })()}
-
             <div className="flex justify-end">
-              <Button variant="primary" onClick={() => setPreviewDoc(null)}>
+              <Button variant="primary" onClick={closeDocumentPreview}>
                 Fermer la visionneuse
               </Button>
             </div>
@@ -917,12 +952,15 @@ export const AdminKycSupervisionView: React.FC<{
   selectedDossierIdParam?: string;
 }> = ({ selectedDossierIdParam }) => {
   const {
+    currentUser,
     locale,
     kycDossiers,
     reviewKYCDossier,
+    assignKycDossierToSelf,
     addAdminKycComment,
     triggerKycScheduledCron,
     recordKycDocumentPreview,
+    notifyToast,
   } = useApp();
 
   const [profileFilter, setProfileFilter] = useState<'ALL' | KycActorProfile>('ALL');
@@ -935,6 +973,7 @@ export const AdminKycSupervisionView: React.FC<{
   const [selectedComplementDocs, setSelectedComplementDocs] = useState<string[]>([]);
   const [decisionReason, setDecisionReason] = useState('');
   const [newAdminComment, setNewAdminComment] = useState('');
+  const [cronRunning, setCronRunning] = useState(false);
   const [commentVisibility, setCommentVisibility] = useState<
     'SHARED_WITH_APPLICANT' | 'INTERNAL_ADMIN_ONLY'
   >('SHARED_WITH_APPLICANT');
@@ -943,6 +982,54 @@ export const AdminKycSupervisionView: React.FC<{
     dossier: KYCDossier;
     doc: KYCDocumentItem;
   } | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [assigningDossierId, setAssigningDossierId] = useState<string | null>(null);
+
+  useEffect(
+    () => () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    },
+    [previewUrl]
+  );
+
+  const openAdminDocumentPreview = async (dossier: KYCDossier, doc: KYCDocumentItem) => {
+    setPreviewLoading(true);
+    try {
+      const url = await recordKycDocumentPreview(dossier.id, doc.id);
+      setPreviewUrl(url);
+      setPreviewDoc({ dossier, doc });
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'La prévisualisation a échoué.', 'error');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const runKycCron = async () => {
+    setCronRunning(true);
+    try {
+      setCronReport(await triggerKycScheduledCron());
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : 'Le traitement KYC a échoué.', 'error');
+    } finally {
+      setCronRunning(false);
+    }
+  };
+
+  const assignDossierToSelf = async (dossierId: string) => {
+    setAssigningDossierId(dossierId);
+    try {
+      await assignKycDossierToSelf(dossierId);
+    } finally {
+      setAssigningDossierId(null);
+    }
+  };
+
+  const closeAdminDocumentPreview = () => {
+    setPreviewDoc(null);
+    setPreviewUrl(null);
+  };
 
   const filteredDossiers = kycDossiers.filter((d) => {
     if (profileFilter !== 'ALL' && d.actorType !== profileFilter) return false;
@@ -952,7 +1039,7 @@ export const AdminKycSupervisionView: React.FC<{
   });
 
   const focusedDossier = selectedDossierIdParam
-    ? kycDossiers.find((d) => d.id === selectedDossierIdParam) ?? kycDossiers[0]
+    ? kycDossiers.find((d) => d.id === selectedDossierIdParam)
     : null;
 
   return (
@@ -963,21 +1050,9 @@ export const AdminKycSupervisionView: React.FC<{
         subtitle="Règle métier stricte : Suspension à J+7 uniquement si les pièces obligatoires ne sont pas soumises à temps. Les dossiers soumis dans les délais en attente de revue Admin ne sont jamais suspendus."
         action={
           <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => setCronReport(triggerKycScheduledCron())}
-            >
+            <Button size="sm" variant="secondary" disabled={cronRunning} onClick={() => void runKycCron()}>
               <Play className="w-3.5 h-3.5" />
-              Exécuter Cron Quotidien (J courant)
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => setCronReport(triggerKycScheduledCron(7))}
-            >
-              <Clock className="w-3.5 h-3.5" />
-              Simuler Échéance J+7 (Test Protection vs Suspension)
+              {cronRunning ? 'Traitement en cours…' : 'Exécuter le traitement KYC'}
             </Button>
           </div>
         }
@@ -1057,7 +1132,13 @@ export const AdminKycSupervisionView: React.FC<{
                 <li>
                   <strong>Dossiers incomplets suspendus automatiquement à J+7 :</strong>{' '}
                   {cronReport.suspendedAtJ7
-                    .map((s) => `${s.companyName} (manquant: ${s.missingDocs.join(', ')})`)
+                    .map((s) =>
+                      `${s.companyName} (${
+                        s.missingDocs.length
+                          ? `manquants: ${s.missingDocs.join(', ')}`
+                          : 'soumission non confirmée'
+                      })`
+                    )
                     .join(' ; ') || 'Aucun'}
                 </li>
                 <li>
@@ -1102,6 +1183,24 @@ export const AdminKycSupervisionView: React.FC<{
                     </Button>
                   </Link>
                 )}
+                {currentUser.role === 'ADMIN' && (
+                  dos.assignedToUserId ? (
+                    <Badge variant={dos.assignedToUserId === currentUser.id ? 'success' : 'neutral'}>
+                      {translations[locale]['kyc.assignment.' + (dos.assignedToUserId === currentUser.id ? 'self' : 'other')]}
+                    </Badge>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void assignDossierToSelf(dos.id)}
+                      disabled={assigningDossierId === dos.id}
+                    >
+                      {translations[locale][
+                        assigningDossierId === dos.id ? 'kyc.assignment.pending' : 'kyc.assignment.claim'
+                      ]}
+                    </Button>
+                  )
+                )}
                 <Badge
                   variant={
                     dos.status === 'VALIDATED' ||
@@ -1141,14 +1240,15 @@ export const AdminKycSupervisionView: React.FC<{
               {/* Grille des documents requis vs déposés */}
               <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {specs.map((spec) => {
-                  const uploaded = dos.documents.find(
+                  const uploaded = [...dos.documents].reverse().find(
                     (d) =>
-                      d.docType === spec.docType ||
-                      (spec.docType === 'CIN_DIRIGEANT' && d.docType === 'CIN') ||
-                      (spec.docType === 'PATENTE_FISCAL' && d.docType === 'PATENTE') ||
-                      ((spec.docType === 'RNE_KBIS' || spec.docType === 'RNE_HANDELSREGISTER') &&
-                        d.docType === 'RNE') ||
-                      (spec.docType === 'PERMIS_CE_CARTE_GRISE' && d.docType === 'PERMIS')
+                      d.status !== 'SUPERSEDED' &&
+                      (d.docType === spec.docType ||
+                        (spec.docType === 'CIN_DIRIGEANT' && d.docType === 'CIN') ||
+                        (spec.docType === 'PATENTE_FISCAL' && d.docType === 'PATENTE') ||
+                        ((spec.docType === 'RNE_KBIS' || spec.docType === 'RNE_HANDELSREGISTER') &&
+                          d.docType === 'RNE') ||
+                        (spec.docType === 'PERMIS_CE_CARTE_GRISE' && d.docType === 'PERMIS'))
                   );
 
                   return (
@@ -1162,7 +1262,13 @@ export const AdminKycSupervisionView: React.FC<{
                             {spec.docType}
                           </span>
                           <Badge variant={uploaded ? 'success' : spec.mandatory ? 'danger' : 'neutral'}>
-                            {uploaded ? 'Chiffré KMS' : spec.mandatory ? 'Manquant' : 'Optionnel'}
+                            {uploaded
+                              ? uploaded.storageStatus === 'PRIVATE_ENCRYPTED'
+                                ? 'Chiffré KMS'
+                                : 'Stockage non confirmé'
+                              : spec.mandatory
+                              ? 'Manquant'
+                              : 'Optionnel'}
                           </Badge>
                         </div>
                         <p className="font-semibold mt-1 line-clamp-2">{spec.labelFr}</p>
@@ -1177,10 +1283,8 @@ export const AdminKycSupervisionView: React.FC<{
                             size="sm"
                             variant="secondary"
                             className="w-full"
-                            onClick={() => {
-                              recordKycDocumentPreview(dos.id, uploaded.id, uploaded.fileName);
-                              setPreviewDoc({ dossier: dos, doc: uploaded });
-                            }}
+                            onClick={() => void openAdminDocumentPreview(dos, uploaded)}
+                            disabled={previewLoading}
                           >
                             <Eye className="w-3.5 h-3.5" />
                             Inspecter / Déchiffrer
@@ -1225,9 +1329,9 @@ export const AdminKycSupervisionView: React.FC<{
                       <Button
                         size="sm"
                         variant="primary"
-                        onClick={() => {
-                          addAdminKycComment(dos.id, newAdminComment, commentVisibility);
-                          setNewAdminComment('');
+                        onClick={async () => {
+                          const added = await addAdminKycComment(dos.id, newAdminComment, commentVisibility);
+                          if (added) setNewAdminComment('');
                         }}
                       >
                         Publier
@@ -1414,9 +1518,18 @@ export const AdminKycSupervisionView: React.FC<{
               variant={modalAction?.decision === 'REJECTED' ? 'danger' : 'primary'}
               onClick={() => {
                 if (modalAction) {
-                  reviewKYCDossier(modalAction.dossierId, modalAction.decision, decisionReason);
-                  setModalAction(null);
-                  setDecisionReason('');
+                  void reviewKYCDossier(
+                    modalAction.dossierId,
+                    modalAction.decision,
+                    decisionReason,
+                    selectedComplementDocs
+                  ).then((saved) => {
+                    if (saved) {
+                      setModalAction(null);
+                      setDecisionReason('');
+                      setSelectedComplementDocs([]);
+                    }
+                  });
                 }
               }}
             >
@@ -1429,7 +1542,7 @@ export const AdminKycSupervisionView: React.FC<{
       {/* Modale de Prévisualisation Déchiffrée Admin */}
       <Modal
         open={Boolean(previewDoc)}
-        onClose={() => setPreviewDoc(null)}
+        onClose={closeAdminDocumentPreview}
         title={`Inspection Cryptographique Admin : ${previewDoc?.doc.fileName ?? ''}`}
       >
         {previewDoc && (
@@ -1456,54 +1569,34 @@ export const AdminKycSupervisionView: React.FC<{
               </p>
             </div>
 
-            {/* Lien Présigné Sécurisé (Validité 15 min / 900s) */}
-            {(() => {
-              const presigned = generateKycPresignedDocumentUrl({
-                dossierId: previewDoc.dossier.id,
-                docId: previewDoc.doc.id,
-                fileName: previewDoc.doc.fileName,
-              });
-              return (
-                <div className="p-3.5 rounded-xl bg-orange-500/10 border border-orange-500/30 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold flex items-center gap-1.5 text-[#E85D22]">
-                      <Link2 className="w-4 h-4" />
-                      Lien Administrateur Présigné S3/MinIO (Valide 15 min)
-                    </span>
-                    <Badge variant="orange">Signature HMAC-SHA256</Badge>
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    URL sécurisée avec jeton cryptographique à usage temporaire (900 s). Journalisation dans l’audit de consultation.
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      readOnly
-                      value={presigned.url}
-                      className="flex-1 font-mono text-[10px] bg-white dark:bg-[#082225] border border-slate-300 dark:border-teal-700 rounded-lg px-2 py-1 truncate"
-                    />
-                    <a
-                      href={presigned.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-1 bg-[#E85D22] text-white rounded-lg text-xs font-semibold flex items-center gap-1"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Télécharger
-                    </a>
-                  </div>
-                </div>
-              );
-            })()}
+            <div className="rounded-xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#061C1E] p-3">
+              {previewUrl && previewDoc.doc.mimeType === 'application/pdf' ? (
+                <iframe
+                  title={`Prévisualisation ${previewDoc.doc.fileName}`}
+                  src={previewUrl}
+                  className="h-[65vh] min-h-96 w-full rounded-lg"
+                />
+              ) : previewUrl && previewDoc.doc.mimeType?.startsWith('image/') ? (
+                <img
+                  src={previewUrl}
+                  alt={`Document ${previewDoc.doc.label}`}
+                  className="mx-auto max-h-[65vh] max-w-full object-contain"
+                />
+              ) : (
+                <p role="status" className="text-amber-700 dark:text-amber-300">
+                  Le contenu réel du document n’est pas disponible pour prévisualisation.
+                </p>
+              )}
+            </div>
             <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setPreviewDoc(null)}>
+              <Button variant="secondary" onClick={closeAdminDocumentPreview}>
                 Fermer
               </Button>
               <Button
                 variant="primary"
                 onClick={() => {
                   reviewKYCDossier(previewDoc.dossier.id, 'VALIDATED');
-                  setPreviewDoc(null);
+                  closeAdminDocumentPreview();
                 }}
               >
                 <FileText className="w-3.5 h-3.5" />

@@ -10,8 +10,8 @@ interface OcrSecureUploaderProps {
   className?: string;
 }
 
-const ALLOWED_EXTENSIONS = ['.pdf', '.jpg', '.jpeg', '.png', '.webp'];
-const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 Mo
+const ALLOWED_EXTENSIONS = ['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.tiff', '.tif', '.bmp'];
+const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 Mo
 
 const PROFILE_LABELS: Record<OcrDocumentProfile, { fr: string; en: string; ar: string; icon: string }> = {
   KYC: {
@@ -113,16 +113,22 @@ export const OcrSecureUploader: React.FC<OcrSecureUploaderProps> = ({
         // WebP: RIFF ... WEBP (52 49 46 46 ... 57 45 42 50)
         const isRiff = bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46;
         const isWebp = isRiff && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+        // TIFF: Little-Endian II*\0 (49 49 2A 00) ou Big-Endian MM\0* (4D 4D 00 2A)
+        const isTiff =
+          (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2A && bytes[3] === 0x00) ||
+          (bytes[0] === 0x4D && bytes[1] === 0x4D && bytes[2] === 0x00 && bytes[3] === 0x2A);
+        // BMP: BM (42 4D) avec en-tête DIB minimal (14 octets)
+        const isBmp = bytes.length >= 14 && bytes[0] === 0x42 && bytes[1] === 0x4D;
 
-        if (isPdf || isJpeg || isPng || isWebp) {
+        if (isPdf || isJpeg || isPng || isWebp || isTiff || isBmp) {
           resolve({ valid: true });
         } else {
           resolve({
             valid: false,
             reason: t(
-              'En-tête de fichier invalide. Formats acceptés : PDF, JPG, PNG, WebP.',
-              'Invalid file header. Allowed formats: PDF, JPG, PNG, WebP.',
-              'ترويسة الملف غير صالحة. التنسيقات المسموحة: PDF، JPG، PNG، WebP.'
+              'En-tête de fichier invalide. Formats acceptés : PDF, JPG, PNG, WebP, TIFF, BMP.',
+              'Invalid file header. Allowed formats: PDF, JPG, PNG, WebP, TIFF, BMP.',
+              'ترويسة الملف غير صالحة. التنسيقات المسموحة: PDF، JPG، PNG، WebP، TIFF، BMP.'
             ),
           });
         }
@@ -135,13 +141,13 @@ export const OcrSecureUploader: React.FC<OcrSecureUploaderProps> = ({
   const handleFileValidation = async (file: File) => {
     setErrorMessage(null);
 
-    // 1. Contrôle taille (15 Mo max)
+    // 1. Contrôle taille (50 Mo max)
     if (file.size > MAX_FILE_SIZE_BYTES) {
       setErrorMessage(
         t(
-          `Fichier trop volumineux (${(file.size / (1024 * 1024)).toFixed(2)} Mo). Limite stricte : 15 Mo.`,
-          `File too large (${(file.size / (1024 * 1024)).toFixed(2)} MB). Strict limit: 15 MB.`,
-          `الملف كبير جداً (${(file.size / (1024 * 1024)).toFixed(2)} ميغابايت). الحد الأقصى: 15 ميغابايت.`
+          `Fichier trop volumineux (${(file.size / (1024 * 1024)).toFixed(2)} Mo). Limite stricte : 50 Mo.`,
+          `File too large (${(file.size / (1024 * 1024)).toFixed(2)} MB). Strict limit: 50 MB.`,
+          `الملف كبير جداً (${(file.size / (1024 * 1024)).toFixed(2)} ميغابايت). الحد الأقصى: 50 ميغابايت.`
         )
       );
       setSelectedFile(null);
@@ -349,7 +355,7 @@ export const OcrSecureUploader: React.FC<OcrSecureUploaderProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,.jpg,.jpeg,.png,.webp"
+          accept=".pdf,.jpg,.jpeg,.png,.webp,.tiff,.tif,.bmp"
           className="hidden"
           onChange={handleFileInputChange}
           disabled={isProcessing}
@@ -374,9 +380,9 @@ export const OcrSecureUploader: React.FC<OcrSecureUploaderProps> = ({
             </p>
             <p className="text-xs text-slate-500 mt-1">
               {t(
-                'Formats autorisés : PDF, JPG, PNG, WebP • Max 15 Mo par document',
-                'Allowed formats: PDF, JPG, PNG, WebP • Max 15 MB per document',
-                'التنسيقات المسموح بها: PDF، JPG، PNG، WebP • الحد الأقصى 15 ميغابايت لكل مستند'
+                'Formats autorisés : PDF, JPG, PNG, WebP, TIFF, BMP • Max 50 Mo par document',
+                'Allowed formats: PDF, JPG, PNG, WebP, TIFF, BMP • Max 50 MB per document',
+                'التنسيقات المسموح بها: PDF، JPG، PNG، WebP، TIFF، BMP • الحد الأقصى 50 ميغابايت لكل مستند'
               )}
             </p>
           </div>

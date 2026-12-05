@@ -3,9 +3,8 @@
 // - 8 États canoniques : NON_COMMENCE, EN_COURS, DOCUMENTS_SOUMIS, EN_VERIFICATION,
 //   COMPLEMENT_DEMANDE, VALIDE, REJETE, SUSPENDU (+ alias historiques)
 // - Référentiel des documents requis selon le profil et la juridiction (MA, FR, DE, ES, AE, INTL)
-// - Upload sécurisé, scan antivirus, condensat SHA-256 et chiffrement par enveloppe AES-256-GCM (KMS)
-// - Génération d'URLs présignées S3/MinIO temporaires (expiration 15 min / 900s) avec signature HMAC-SHA256
-// - Prévisualisation sécurisée et journalisée anti-IDOR
+// - Règles documentaires par profil/juridiction; stockage sécurisé orchestré côté serveur
+// - Prévisualisation déchiffrée côté serveur et journalisée anti-IDOR
 // - Historique horodaté, Commentaires administratifs & Notifications multicanales
 // - Tâche programmée KYCCronService (Relances J+1, J+3, J+5, J+6 et suspension conditionnelle J+7)
 // - Règle d'or : Un dossier dont les pièces obligatoires ont été soumises à temps
@@ -19,14 +18,8 @@ import {
   KYCDocumentItem,
   KYCStatus,
   UserRoleCode,
-  KYCPresignedUrlResponse,
 } from '../types';
-import {
-  generateSha256Hash,
-  hmacSha256Hex,
-  getServiceHmacSecret,
-  getSecureRandomAlphanumeric,
-} from './securityCrypto';
+import { getSecureRandomAlphanumeric } from './securityCrypto';
 
 export type KycActorProfile = 'CLIENT' | 'FOURNISSEUR' | 'TRANSPORTEUR';
 
@@ -60,9 +53,10 @@ export interface KycHistoryEvent {
     | 'DOSSIER_INITIALIZED'
     | 'DOCUMENT_UPLOADED_ENCRYPTED'
     | 'DOCUMENT_PREVIEWED'
-    | 'PRESIGNED_URL_GENERATED'
     | 'PROFILE_INFO_UPDATED'
+    | 'ALL_MANDATORY_DOCUMENTS_UPLOADED'
     | 'ALL_MANDATORY_SUBMITTED_IN_TIME'
+    | 'KYC_SUBMITTED'
     | 'CRON_REMINDER_SENT'
     | 'CRON_J7_PROTECTED_IN_TIME'
     | 'CRON_J7_SUSPENDED_MISSING_DOCS'
@@ -94,19 +88,6 @@ export interface KycNotificationItem {
   title: string;
   message: string;
   sentAt: string;
-}
-
-export interface EncryptedKycMetadata {
-  cipherAlgorithm: 'AES-256-GCM';
-  kekAlias: string;
-  dekId: string;
-  ivHex: string;
-  authTagHex: string;
-  sha256: string;
-  encryptedVaultUri: string;
-  mimeType: string;
-  fileSizeBytes: number;
-  virusScanStatus: 'CLEAN' | 'QUARANTINED';
 }
 
 // 8 États canoniques TRADELINK V6.0
@@ -572,135 +553,6 @@ export function getRequiredDocsForDossier(
   return KYC_REQUIRED_DOCUMENTS_BY_PROFILE.CLIENT;
 }
 
-// Génération d'une URL présignée temporaire (expiration 15 min / 900s) pour téléchargement privé
-export function generateKycPresignedDocumentUrl(params: {
-  dossierId: string;
-  docId: string;
-  fileName: string;
-  s3ObjectKey?: string;
-  expiresInSeconds?: number;
-  signingSecret?: string;
-}): KYCPresignedUrlResponse {
-  const expiresInSeconds = params.expiresInSeconds ?? 900; // 15 minutes par défaut
-  const nowMs = Date.now();
-  const expiresAtMs = nowMs + expiresInSeconds * 1000;
-  const issuedAt = new Date(nowMs).toISOString();
-  const expiresAt = new Date(expiresAtMs).toISOString();
-
-  const objectKey =
-    params.s3ObjectKey ??
-    `vault/${params.dossierId}/${params.docId}_${params.fileName.replace(/\s+/g, '_')}`;
-
-  const secret = params.signingSecret ?? getServiceHmacSecret('KYC_SIGNING_SECRET');
-  const signingPayload = `${objectKey}:${expiresAtMs}:${params.docId}`;
-  const signatureSha256 = hmacSha256Hex(secret, signingPayload);
-
-  const url = `https://s3.tradelink-kyc.internal/${objectKey}?X-TL-Algorithm=HMAC-SHA256&X-TL-Credential=tradelink-kyc-vault-agent&X-TL-Date=${encodeURIComponent(
-    issuedAt
-  )}&X-TL-Expires=${expiresInSeconds}&X-TL-Signature=${signatureSha256}`;
-
-  return {
-    url,
-    s3ObjectKey: objectKey,
-    docType: params.docId.split('-')[0] ?? 'DOCUMENT',
-    fileName: params.fileName,
-    expiresInSeconds,
-    expiresAt,
-    issuedAt,
-    signatureSha256,
-  };
-}
-
-// Hachage cryptographique SHA-256 réel (NIST FIPS 180-4) pour métadonnées d'enveloppe AES-256-GCM
-function deterministicHex(seed: string, length: number): string {
-  const fullHash = generateSha256Hash(seed);
-  if (length <= fullHash.length) {
-    return fullHash.slice(0, length);
-  }
-  const secondHash = generateSha256Hash(`${seed}:ext`);
-  return (fullHash + secondHash).slice(0, length);
-}
-
-export function encryptAndStoreKycDocument(params: {
-  dossierId: string;
-  actorType: KycActorProfile;
-  docType: string;
-  fileName: string;
-  fileSizeBytes?: number;
-  mimeType?: string;
-}): {
-  documentItem: KYCDocumentItem & {
-    encryptedMeta: EncryptedKycMetadata;
-    previewSummary: string;
-  };
-} {
-  const cleanName = params.fileName.trim();
-  const lower = cleanName.toLowerCase();
-
-  // Sécurité : Rejet des extensions exécutables ou scripts malveillants
-  if (
-    lower.endsWith('.exe') ||
-    lower.endsWith('.bat') ||
-    lower.endsWith('.cmd') ||
-    lower.endsWith('.sh') ||
-    lower.endsWith('.js') ||
-    lower.endsWith('.vbs')
-  ) {
-    throw new Error('KYC_SECURITY_MALICIOUS_FILE_EXTENSION');
-  }
-
-  const size = params.fileSizeBytes ?? 428_500;
-  if (size > 10 * 1024 * 1024) {
-    throw new Error('KYC_FILE_SIZE_EXCEEDS_10MB');
-  }
-
-  const seed = `${params.dossierId}:${params.docType}:${cleanName}:${Date.now()}`;
-  const sha256 = deterministicHex(`sha256:${seed}`, 64);
-  const ivHex = deterministicHex(`iv:${seed}`, 24);
-  const authTagHex = deterministicHex(`tag:${seed}`, 32);
-  const dekId = `dek-aes256-${deterministicHex(`dek:${seed}`, 12)}`;
-  const kekAlias = 'alias/tradelink-kyc-kek-v6';
-  const encryptedVaultUri = `s3://tradelink-kyc-encrypted-vault/${params.actorType.toLowerCase()}/${params.dossierId}/${params.docType}_${sha256.slice(0, 12)}.enc`;
-
-  const specList = KYC_REQUIRED_DOCUMENTS_BY_PROFILE[params.actorType] ?? [];
-  const foundSpec = specList.find((s) => s.docType === params.docType);
-  const label = foundSpec?.labelFr ?? `Justificatif ${params.docType}`;
-
-  const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
-
-  return {
-    documentItem: {
-      id: `kdoc-${Date.now().toString(36)}-${getSecureRandomAlphanumeric(4)}`,
-      docType: params.docType as KYCDocumentItem['docType'],
-      label,
-      fileName: cleanName,
-      uploadedAt: nowStr,
-      sha256,
-      encryptionKeyId: `${kekAlias} -> ${dekId}`,
-      status: 'UPLOADED',
-      encryptedMeta: {
-        cipherAlgorithm: 'AES-256-GCM',
-        kekAlias,
-        dekId,
-        ivHex,
-        authTagHex,
-        sha256,
-        encryptedVaultUri,
-        mimeType:
-          params.mimeType ??
-          (lower.endsWith('.png')
-            ? 'image/png'
-            : lower.endsWith('.jpg') || lower.endsWith('.jpeg')
-            ? 'image/jpeg'
-            : 'application/pdf'),
-        fileSizeBytes: size,
-        virusScanStatus: 'CLEAN',
-      },
-      previewSummary: `Pièce officielle [${params.docType}] (${cleanName}) déchiffrée à la volée via KMS (${kekAlias}). Empreinte SHA-256 vérifiée : ${sha256.slice(0, 24)}... — Scan Antivirus ClamAV : CLEAN.`,
-    },
-  };
-}
-
 // Vérifie si tous les documents obligatoires du profil ont été déposés
 export function checkMandatoryKycCompletion(
   actorType: KycActorProfile,
@@ -716,7 +568,9 @@ export function checkMandatoryKycCompletion(
   const specs = getRequiredDocsForDossier(actorType, jurisdiction);
   const mandatorySpecs = specs.filter((s) => s.mandatory);
   const uploadedTypes = new Set(
-    documents.filter((d) => d.status !== 'REJECTED').map((d) => String(d.docType))
+    documents
+      .filter((document) => document.status !== 'REJECTED' && document.status !== 'SUPERSEDED')
+      .map((document) => String(document.docType))
   );
 
   // Compatibilité avec les codes courts existants ('CIN', 'PATENTE', 'RNE', etc.)
@@ -788,14 +642,19 @@ export function computeKycCountdown7Days(startedAtStr: string, referenceNowMs = 
 }
 
 // Exécution de la tâche programmée KYCCronService :
-// - Envoie les relances J+1, J+3, J+5 et J+6 si les pièces obligatoires ne sont pas toutes soumises
-// - Suspend à J+7 UNIQUEMENT si les documents obligatoires ne sont pas soumis dans les délais
-// - Protège intégralement les comptes dont les documents ont été soumis à temps et attendent validation Admin
+// - Envoie les relances J+1, J+3, J+5 et J+6 tant que le dossier n'est pas explicitement soumis
+// - Suspend à J+7 UNIQUEMENT si le dossier n'a pas été soumis dans les délais
+// - Protège les dossiers explicitement soumis à temps pendant la revue administrative
 export interface KycCronExecutionReport {
   executedAt: string;
   evaluatedCount: number;
   remindersTriggered: { dossierId: string; companyName: string; milestone: 'J+1' | 'J+3' | 'J+5' | 'J+6' }[];
-  suspendedAtJ7: { dossierId: string; companyName: string; missingDocs: string[] }[];
+  suspendedAtJ7: {
+    dossierId: string;
+    companyName: string;
+    missingDocs: string[];
+    submissionMissing: boolean;
+  }[];
   protectedInTimeAtJ7: { dossierId: string; companyName: string; status: KYCStatus }[];
   generatedNotifications: KycNotificationItem[];
 }
@@ -826,8 +685,7 @@ export function executeKycCronBatch(
       dos.status === 'EN_VERIFICATION' ||
       dos.status === 'UNDER_REVIEW' ||
       dos.status === 'VALIDATED' ||
-      dos.status === 'VALIDE' ||
-      completion.allMandatoryUploaded;
+      dos.status === 'VALIDE';
 
     // 1. Si déjà validé, rien à suspendre ni relancer
     if (dos.status === 'VALIDATED' || dos.status === 'VALIDE') {
@@ -849,11 +707,13 @@ export function executeKycCronBatch(
             id: `notif-kyc-${Date.now()}-${getSecureRandomAlphanumeric(5)}`,
             dossierId: dos.id,
             recipientUserId: dos.userId,
-            channel: 'EMAIL',
+            channel: 'IN_APP',
             milestone: m,
             severity: dayNum >= 5 ? 'warning' : 'info',
             title: `Relance automatique KYC ${m} — ${dos.companyName}`,
-            message: `Il vous reste ${Math.max(1, 7 - dayNum)} jour(s) pour déposer vos pièces obligatoires (${completion.missingMandatoryDocTypes.join(', ')}) afin d'éviter la suspension automatique à J+7.`,
+            message: completion.allMandatoryUploaded
+              ? `Toutes les pièces obligatoires sont déposées. Soumettez votre dossier dans les ${Math.max(1, 7 - dayNum)} jour(s) restants pour éviter la suspension automatique à J+7.`
+              : `Il vous reste ${Math.max(1, 7 - dayNum)} jour(s) pour déposer vos pièces obligatoires (${completion.missingMandatoryDocTypes.join(', ')}) afin d'éviter la suspension automatique à J+7.`,
             sentAt: nowIso,
           });
         }
@@ -882,12 +742,13 @@ export function executeKycCronBatch(
           dossierId: dos.id,
           companyName: dos.companyName,
           missingDocs: completion.missingMandatoryDocTypes,
+          submissionMissing: true,
         });
         generatedNotifications.push({
           id: `notif-kyc-j7-${Date.now()}-${getSecureRandomAlphanumeric(5)}`,
           dossierId: dos.id,
           recipientUserId: dos.userId,
-          channel: 'EMAIL',
+          channel: 'IN_APP',
           milestone: 'J+7',
           severity: 'danger',
           title: `Suspension automatique J+7 — Dossier KYC incomplet (${dos.companyName})`,

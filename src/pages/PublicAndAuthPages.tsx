@@ -1,4 +1,4 @@
-// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — ZONE PUBLIQUE & VISITEUR (PAGES 1 À 10 & INSTITUTIONNELLES)
 // CONFORME AU PROMPT ESPACE PUBLIC ET VISITEUR :
@@ -13,6 +13,7 @@
 
 import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import QRCode from 'qrcode';
 import {
   ArrowRight,
   Eye,
@@ -21,27 +22,24 @@ import {
   Sun,
   KeyRound,
   Smartphone,
-  RefreshCw,
   Lock,
-  Star,
   ChevronRight,
+  Building2,
+  ShoppingBag,
+  Truck,
 } from 'lucide-react';
-import { useApp, DemoUserKey } from '../contexts/AppContext';
+import { useApp } from '../contexts/AppContext';
 import { BrandLogo } from '../components/layout/AppLayout';
 import { ALL_3D_ICONS, Icon3D } from '../components/ui/Icon3D';
 import { Badge, Button, Card, Input, SearchBar, ToastNotification } from '../components/ui/DesignSystem';
 import {
-  buildOtpAuthUri,
-  computeCurrentTotpCode,
-  generateTotpSecretBase32,
-  getSecureRandomAlphanumeric,
   getSecureRandomInt,
-  hashPasswordArgon2id,
-  verifyTotpCode,
+  getSecureRandomAlphanumeric,
 } from '../services/securityCrypto';
 import { imgWebp } from '../utils/imgWebp';
 import { formatCurrency } from '../i18n/translations';
 import { ProductItem } from '../types';
+import { catalogApi } from '../services/catalogApi';
 
 // ============================================================================
 // BANDEAU DE CONSENTEMENT COOKIES RGPD (COMPLIANCE CNIL / EU)
@@ -115,13 +113,13 @@ export const PublicNavbar: React.FC = () => {
               {t('nav.home')}
             </Link>
             <Link to="/catalogue" className="hover:text-[#E85D22] transition-colors">
-              Catalogue Public
+              {t('nav.catalogue')}
             </Link>
             <Link to="/services" className="hover:text-[#E85D22] transition-colors">
-              Nos Services
+              {t('nav.services')}
             </Link>
             <Link to="/how-it-works" className="hover:text-[#E85D22] transition-colors">
-              Comment ça marche
+              {t('nav.how_it_works')}
             </Link>
             <Link to="/about" className="hover:text-[#E85D22] transition-colors">
               {t('nav.about')}
@@ -194,18 +192,9 @@ export const PublicNavbar: React.FC = () => {
 // ============================================================================
 
 export const LandingPage: React.FC = () => {
-  const { locale, t, resolvedDark, switchUserAccount } = useApp();
-  const navigate = useNavigate();
+  const { locale, t, resolvedDark } = useApp();
   const [iconFilter, setIconFilter] = useState<string>('ALL');
 
-  const openRoleWorkspace = (
-    userKey: DemoUserKey,
-    targetPath: string
-  ) => {
-    if (import.meta.env.PROD) return;
-    switchUserAccount(userKey);
-    navigate(targetPath);
-  };
 
   const categories = ['ALL', ...Array.from(new Set(ALL_3D_ICONS.map((i) => i.category)))];
   const filteredIcons =
@@ -248,36 +237,6 @@ export const LandingPage: React.FC = () => {
                 </Button>
               </Link>
             </div>
-
-            {!import.meta.env.PROD && (
-              <div className="pt-4">
-                <p className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2.5">
-                  Accès direct aux 6 espaces métier (RBAC & Gouvernance étanche) :
-                </p>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  {[
-                    { key: 'ADMIN_1' as const, path: '/admin/dashboard', label: '1. Espace Admin (MFA & KMS)', icon: 'secure-parcel' as const },
-                    { key: 'CLIENT' as const, path: '/client/dashboard', label: '2. Espace Client B2B', icon: 'pallet-load' as const },
-                    { key: 'FOURNISSEUR' as const, path: '/fournisseur/dashboard', label: '3. Espace Fournisseur', icon: 'warehouse' as const },
-                    { key: 'TRANSPORTEUR' as const, path: '/transporteur/dashboard', label: '4. Espace Transporteur', icon: 'semi-truck' as const },
-                    { key: 'COMPTABLE' as const, path: '/comptable/dashboard', label: '5. Espace Comptable (Decimal.js)', icon: 'analytics' as const },
-                    { key: 'SUPPORT' as const, path: '/support/dashboard', label: '6. Espace Support Client', icon: 'support' as const },
-                  ].map((r) => (
-                    <button
-                      key={r.path}
-                      type="button"
-                      onClick={() => openRoleWorkspace(r.key, r.path)}
-                      className="group flex items-center gap-2.5 p-2.5 rounded-xl bg-white dark:bg-[#0B2E32] border border-slate-200 dark:border-teal-800 hover:border-[#E85D22] dark:hover:border-orange-400 text-start shadow-xs transition-all"
-                    >
-                      <Icon3D name={r.icon} size="sm" />
-                      <span className="text-xs font-bold group-hover:text-[#E85D22] transition-colors">
-                        {r.label}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
 
           <div className="lg:col-span-5 space-y-4">
@@ -414,8 +373,8 @@ export const LandingPage: React.FC = () => {
             },
             {
               num: '03',
-              title: 'Séquestre Stripe & Transit Tracé',
-              desc: 'Paiement garanti sur compte de séquestre, affectation du transporteur, suivi de télémétrie IoT (température/GPS) et lettre de voiture CMR.',
+              title: 'Paiement & Suivi logistique',
+              desc: 'Paiement selon les conditions de la commande, affectation du transporteur, suivi événementiel des statuts et documents de transport CMR.',
             },
             {
               num: '04',
@@ -432,65 +391,6 @@ export const LandingPage: React.FC = () => {
               <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{stp.desc}</p>
             </div>
           ))}
-        </div>
-      </section>
-
-      {/* SECTION : TÉMOIGNAGES RÉELS ET AUTORISÉS */}
-      <section className="py-16 bg-slate-100/60 dark:bg-[#062023] border-y border-slate-200 dark:border-teal-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
-          <div className="text-center max-w-2xl mx-auto space-y-2">
-            <Badge variant="info">RETOURS D'EXPÉRIENCE CERTIFIÉS</Badge>
-            <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
-              Ils Pilotent Leurs Flux Internationaux avec TRADELINK
-            </h2>
-            <p className="text-xs text-slate-500">Témoignages autorisés de nos partenaires industriels et distributeurs.</p>
-          </div>
-
-          <div className="grid md:grid-cols-3 gap-6 text-xs">
-            {[
-              {
-                quote:
-                  'Grâce à la pré-validation cryptographique des certificats EUR.1 et au suivi thermique IoT, nous avons divisé par 3 nos délais de dédouanement à Tanger Med sur nos importations de produits laitiers.',
-                author: 'Youssef Berrada',
-                role: 'Directeur Général',
-                company: 'Atlas Import & Distribution S.A. (Maroc)',
-              },
-              {
-                quote:
-                  'La gestion des réservations de stock en temps réel et le paiement garanti par séquestre Stripe B2B nous permettent d’expédier nos machines industrielles en toute confiance vers l’Afrique du Nord.',
-                author: 'Marc Vandenberg',
-                role: 'Directeur Export',
-                company: 'EuroTech Industrial & ColdChain GmbH (Allemagne)',
-              },
-              {
-                quote:
-                  'La lettre de voiture CMR numérique et la signature électronique sur smartphone ont éradiqué les litiges de livraison. Nos conducteurs gagnent un temps précieux à chaque déchargement.',
-                author: 'Nadia El Amrani',
-                role: 'Responsable Flotte & Dispatch',
-                company: 'MedFreight Multimodal Carriers (Espagne / Maroc)',
-              },
-            ].map((tst, idx) => (
-              <div
-                key={idx}
-                className="p-6 rounded-3xl bg-white dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-4 shadow-sm flex flex-col justify-between"
-              >
-                <div className="space-y-3">
-                  <div className="flex gap-1 text-amber-400">
-                    {[...Array(5)].map((_, i) => (
-                      <Star key={i} className="w-4 h-4 fill-amber-400" />
-                    ))}
-                  </div>
-                  <p className="text-slate-700 dark:text-slate-300 italic leading-relaxed">
-                    "{tst.quote}"
-                  </p>
-                </div>
-                <div className="pt-3 border-t border-slate-200 dark:border-teal-800">
-                  <strong className="text-slate-900 dark:text-white block font-bold">{tst.author}</strong>
-                  <span className="text-[11px] text-slate-400">{tst.role} • {tst.company}</span>
-                </div>
-              </div>
-            ))}
-          </div>
         </div>
       </section>
 
@@ -604,41 +504,135 @@ export const LandingPage: React.FC = () => {
 // ============================================================================
 
 export const PublicCataloguePage: React.FC = () => {
-  const { products, locale } = useApp();
+  const { products, categories, locale, t } = useApp();
   const { id: paramProductId } = useParams();
+  const navigate = useNavigate();
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [selectedOrigin, setSelectedOrigin] = useState<string>('ALL');
-  const [selectedModalProduct, setSelectedModalProduct] = useState<ProductItem | null>(() => {
-    if (paramProductId) {
-      return products.find((p) => p.id === paramProductId || p.sku.toLowerCase() === paramProductId.toLowerCase()) || null;
-    }
-    return null;
+  const [selectedType, setSelectedType] = useState<'ALL' | 'PRODUCT' | 'SERVICE'>('ALL');
+  const [sortBy, setSortBy] = useState<'NEWEST' | 'PRICE_ASC' | 'PRICE_DESC'>('NEWEST');
+  const [page, setPage] = useState(1);
+  const [result, setResult] = useState<{ products: ProductItem[]; total: number; totalPages: number }>({
+    products: [],
+    total: 0,
+    totalPages: 0,
   });
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [detailProduct, setDetailProduct] = useState<ProductItem | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
 
-  // Catégories autorisées
-  const availableCategories = useMemo(() => {
-    return ['ALL', ...Array.from(new Set(products.map((p) => p.category)))];
-  }, [products]);
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setLoading(true);
+      setLoadError('');
+      catalogApi
+        .listProducts({
+          search: search.trim() || undefined,
+          categoryId: selectedCategory === 'ALL' ? undefined : selectedCategory,
+          originCountry: selectedOrigin === 'ALL' ? undefined : selectedOrigin,
+          productType: selectedType === 'ALL' ? undefined : selectedType,
+          status: 'PUBLISHED',
+          visibility: 'PUBLIC',
+          sortBy,
+          page,
+          limit: 12,
+        })
+        .then((response) => {
+          if (cancelled) return;
+          setResult({
+            products: response.products,
+            total: response.total,
+            totalPages: response.totalPages,
+          });
+        })
+        .catch((cause: unknown) => {
+          if (cancelled) return;
+          setResult({ products: [], total: 0, totalPages: 0 });
+          setLoadError(cause instanceof Error ? cause.message : t('public_catalog.load_error'));
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, search.trim() ? 250 : 0);
 
-  // Filtrage public des produits
-  const filteredProducts = useMemo(() => {
-    return products.filter((p) => {
-      // Un produit non publié n'est jamais affiché publiquement
-      if (!p.isPublished) return false;
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [search, selectedCategory, selectedOrigin, selectedType, sortBy, page, t]);
 
-      const pName = p.name[locale] || p.name.fr;
-      const pDesc = p.description[locale] || p.description.fr;
-      const matchSearch =
-        pName.toLowerCase().includes(search.toLowerCase()) ||
-        pDesc.toLowerCase().includes(search.toLowerCase()) ||
-        p.sku.toLowerCase().includes(search.toLowerCase());
-      const matchCat = selectedCategory === 'ALL' || p.category === selectedCategory;
-      const matchOrigin = selectedOrigin === 'ALL' || p.originCountry.toLowerCase().includes(selectedOrigin.toLowerCase());
+  useEffect(() => {
+    if (!paramProductId) {
+      setDetailProduct(null);
+      setDetailError('');
+      return;
+    }
 
-      return matchSearch && matchCat && matchOrigin;
-    });
-  }, [products, search, selectedCategory, selectedOrigin, locale]);
+    let cancelled = false;
+    const contextProduct = products.find(
+      (product) =>
+        product.id === paramProductId ||
+        product.sku.toLowerCase() === paramProductId.toLowerCase()
+    );
+    setDetailProduct(null);
+    setDetailError('');
+    setDetailLoading(true);
+
+    const loadProduct = contextProduct
+      ? Promise.resolve(contextProduct)
+      : catalogApi.getProduct(paramProductId).catch(async (cause: unknown) => {
+          const searchResult = await catalogApi.listProducts({
+            search: paramProductId,
+            status: 'PUBLISHED',
+            visibility: 'PUBLIC',
+            limit: 20,
+          });
+          const bySku = searchResult.products.find(
+            (product) => product.sku.toLowerCase() === paramProductId.toLowerCase()
+          );
+          if (!bySku) throw cause;
+          return bySku;
+        });
+
+    void loadProduct
+      .then((product) => {
+        if (cancelled) return;
+        const status = product.status || (product.isPublished ? 'PUBLISHED' : 'DRAFT');
+        if (status !== 'PUBLISHED' || product.isPublished === false || product.visibility === 'PRIVATE') {
+          setDetailError(t('public_catalog.product_unavailable'));
+          return;
+        }
+        setDetailProduct(product);
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) {
+          setDetailError(cause instanceof Error ? cause.message : t('public_catalog.product_unavailable'));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [paramProductId, products, t]);
+
+  const originOptions = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          [...products, ...result.products]
+            .map((product) => product.originCountry.trim())
+            .filter(Boolean)
+        )
+      ).sort((a, b) => a.localeCompare(b)),
+    [products, result.products]
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#071E21] text-slate-900 dark:text-slate-100">
@@ -649,18 +643,18 @@ export const PublicCataloguePage: React.FC = () => {
         {/* Bandeau d'en-tête du catalogue public */}
         <div className="rounded-3xl bg-white dark:bg-[#0B2D31] p-6 border border-slate-200 dark:border-teal-800 shadow-sm flex flex-wrap items-center justify-between gap-4">
           <div>
-            <Badge variant="orange">CATALOGUE COMMERCIAL B2B PUBLIC</Badge>
+            <Badge variant="orange">{t('public_catalog.badge')}</Badge>
             <h1 className="text-2xl sm:text-3xl font-extrabold mt-1 text-slate-900 dark:text-white">
-              Découvrez les Équipements & Produits Homologués
+              {t('public_catalog.title')}
             </h1>
             <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-              Consultez les caractéristiques techniques, normes ISO/GDP/ATP et disponibilités en stock. Les données sensibles fournisseurs sont protégées.
+              {t('public_catalog.description')}
             </p>
           </div>
 
           <Link to="/register">
             <Button variant="primary">
-              Ouvrir un Compte Acheteur (KYC J+7)
+              {t('public_catalog.open_account')}
             </Button>
           </Link>
         </div>
@@ -670,41 +664,94 @@ export const PublicCataloguePage: React.FC = () => {
           <div className="w-full sm:w-80">
             <SearchBar
               value={search}
-              onChange={setSearch}
-              placeholder="Rechercher par référence, désignation..."
+              onChange={(value) => {
+                setSearch(value);
+                setPage(1);
+              }}
+              placeholder={t('public_catalog.search_placeholder')}
             />
           </div>
 
-          <div className="flex flex-wrap gap-2 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 w-full lg:w-auto text-xs">
             <select
               value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
+              aria-label={t('public_catalog.category_filter')}
+              onChange={(e) => {
+                setSelectedCategory(e.target.value);
+                setPage(1);
+              }}
               className="px-3 py-2 rounded-xl bg-white dark:bg-[#0A292C] border border-slate-300 dark:border-teal-800 font-bold"
             >
-              {availableCategories.map((c) => (
-                <option key={c} value={c}>
-                  {c === 'ALL' ? 'Toutes les catégories' : c}
+              <option value="ALL">{t('public_catalog.all_categories')}</option>
+              {categories.filter((category) => category.isActive && !category.parentCategoryId).map((category) => (
+                <option key={category.id} value={category.id}>
+                  {category.name[locale] || category.name.fr}
                 </option>
               ))}
             </select>
 
             <select
               value={selectedOrigin}
-              onChange={(e) => setSelectedOrigin(e.target.value)}
+              aria-label={t('public_catalog.origin_filter')}
+              onChange={(e) => {
+                setSelectedOrigin(e.target.value);
+                setPage(1);
+              }}
               className="px-3 py-2 rounded-xl bg-white dark:bg-[#0A292C] border border-slate-300 dark:border-teal-800 font-bold"
             >
-              <option value="ALL">Toutes origines</option>
-              <option value="Allemagne">Allemagne (DE)</option>
-              <option value="France">France (FR)</option>
-              <option value="Maroc">Maroc (MA)</option>
-              <option value="Espagne">Espagne (ES)</option>
+              <option value="ALL">{t('public_catalog.all_origins')}</option>
+              {originOptions.map((origin) => <option key={origin} value={origin}>{origin}</option>)}
+            </select>
+
+            <select
+              value={selectedType}
+              aria-label={t('public_catalog.type_filter')}
+              onChange={(e) => {
+                setSelectedType(e.target.value as 'ALL' | 'PRODUCT' | 'SERVICE');
+                setPage(1);
+              }}
+              className="px-3 py-2 rounded-xl bg-white dark:bg-[#0A292C] border border-slate-300 dark:border-teal-800 font-bold"
+            >
+              <option value="ALL">{t('public_catalog.all_types')}</option>
+              <option value="PRODUCT">{t('public_catalog.products')}</option>
+              <option value="SERVICE">{t('public_catalog.services')}</option>
+            </select>
+
+            <select
+              value={sortBy}
+              aria-label={t('public_catalog.sort_filter')}
+              onChange={(e) => {
+                setSortBy(e.target.value as 'NEWEST' | 'PRICE_ASC' | 'PRICE_DESC');
+                setPage(1);
+              }}
+              className="px-3 py-2 rounded-xl bg-white dark:bg-[#0A292C] border border-slate-300 dark:border-teal-800 font-bold"
+            >
+              <option value="NEWEST">{t('public_catalog.sort_newest')}</option>
+              <option value="PRICE_ASC">{t('public_catalog.sort_price_ascending')}</option>
+              <option value="PRICE_DESC">{t('public_catalog.sort_price_descending')}</option>
             </select>
           </div>
         </div>
 
-        {/* Grille des produits autorisés */}
-        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
-          {filteredProducts.map((prod) => {
+        {loadError && (
+          <div role="alert" className="rounded-2xl border border-red-300 bg-red-50 p-4 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/30 dark:text-red-200">
+            {loadError}
+          </div>
+        )}
+
+        <p className="text-sm text-slate-500" aria-live="polite">
+          {loading ? t('public_catalog.loading') : `${result.total} ${t('public_catalog.results')}`}
+        </p>
+
+        {loading ? (
+          <div role="status" className="py-16 text-center text-sm text-slate-500">{t('public_catalog.loading')}</div>
+        ) : result.products.length === 0 ? (
+          <div className="rounded-3xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2D31] p-10 text-center text-sm text-slate-500">
+            {t('public_catalog.no_results')}
+          </div>
+        ) : (
+          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {result.products.map((prod) => {
             const name = prod.name[locale] || prod.name.fr;
             const desc = prod.description[locale] || prod.description.fr;
             return (
@@ -727,15 +774,19 @@ export const PublicCataloguePage: React.FC = () => {
                   <div>
                     <h3 className="text-base font-extrabold text-slate-900 dark:text-white line-clamp-1">{name}</h3>
                     <p className="text-xs text-slate-500 mt-1 line-clamp-2 leading-relaxed">{desc}</p>
+                    <p className="text-xs text-slate-500 mt-2">
+                      {prod.productType === 'SERVICE' ? t('public_catalog.service') : t('public_catalog.product')}
+                      {' · '}{prod.supplierName}
+                    </p>
                   </div>
 
                   <div className="space-y-1 text-[11px] text-slate-400 border-t border-slate-100 dark:border-teal-800/60 pt-2">
                     <div className="flex justify-between">
-                      <span>Origine certifiée :</span>
+                      <span>{t('public_catalog.origin')}:</span>
                       <strong className="text-slate-700 dark:text-slate-200">{prod.originCountry}</strong>
                     </div>
                     <div className="flex justify-between">
-                      <span>Condition d’expédition :</span>
+                      <span>{t('public_catalog.shipping_term')}:</span>
                       <strong className="text-slate-700 dark:text-slate-200">{prod.incoterm}</strong>
                     </div>
                   </div>
@@ -743,94 +794,129 @@ export const PublicCataloguePage: React.FC = () => {
 
                 <div className="pt-3 border-t border-slate-200 dark:border-teal-800 flex items-center justify-between">
                   <div>
-                    <span className="text-[10px] text-slate-400 uppercase block font-semibold">Prix Public Indicatif</span>
+                    <span className="text-[10px] text-slate-400 uppercase block font-semibold">{t('public_catalog.indicative_price')}</span>
                     <span className="text-lg font-black text-slate-900 dark:text-white">
                       {formatCurrency(Number(prod.unitPrice), prod.currency, locale)}
                     </span>
                   </div>
 
-                  <Button size="sm" variant="primary" onClick={() => setSelectedModalProduct(prod)}>
-                    Fiche Détail
-                  </Button>
+                  <Link to={`/catalogue/${encodeURIComponent(prod.id)}`}>
+                    <Button size="sm" variant="primary">{t('public_catalog.details')}</Button>
+                  </Link>
                 </div>
               </div>
             );
-          })}
-        </div>
+            })}
+          </div>
+        )}
 
-        {/* Modal de Fiche Produit Publique */}
-        {selectedModalProduct && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn">
+        {result.totalPages > 1 && (
+          <nav aria-label={t('public_catalog.pagination')} className="flex items-center justify-center gap-4">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={page <= 1 || loading}
+              onClick={() => setPage((current) => Math.max(1, current - 1))}
+            >
+              {t('public_catalog.previous')}
+            </Button>
+            <span className="text-xs text-slate-500">
+              {page} / {result.totalPages}
+            </span>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={page >= result.totalPages || loading}
+              onClick={() => setPage((current) => Math.min(result.totalPages, current + 1))}
+            >
+              {t('public_catalog.next')}
+            </Button>
+          </nav>
+        )}
+
+        {(paramProductId || detailLoading) && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) navigate('/catalogue');
+            }}
+          >
             <div className="w-full max-w-xl p-6 rounded-3xl bg-white dark:bg-[#0B2D31] border border-slate-200 dark:border-teal-800 shadow-2xl space-y-5 text-xs">
               <div className="flex items-center justify-between border-b border-slate-200 dark:border-teal-800 pb-3">
                 <div className="flex items-center gap-2">
-                  <span className="font-mono font-bold text-[#E85D22]">{selectedModalProduct.sku}</span>
-                  <Badge variant="info">{selectedModalProduct.category}</Badge>
+                  <span className="font-mono font-bold text-[#E85D22]">{detailProduct?.sku}</span>
+                  {detailProduct && <Badge variant="info">{detailProduct.category}</Badge>}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setSelectedModalProduct(null)}
+                  aria-label={t('public_catalog.close')}
+                  onClick={() => navigate('/catalogue')}
                   className="text-slate-400 hover:text-slate-600 font-bold text-lg"
                 >
                   ✕
                 </button>
               </div>
 
-              <div className="space-y-3">
+              {detailLoading ? (
+                <div role="status" className="py-10 text-center text-sm text-slate-500">{t('public_catalog.loading')}</div>
+              ) : detailError ? (
+                <div role="alert" className="py-6 text-center text-sm text-red-700 dark:text-red-300">{detailError}</div>
+              ) : detailProduct && (
+                <div className="space-y-3">
                 <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
-                  {selectedModalProduct.name[locale] || selectedModalProduct.name.fr}
+                  {detailProduct.name[locale] || detailProduct.name.fr}
                 </h2>
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed text-sm">
-                  {selectedModalProduct.description[locale] || selectedModalProduct.description.fr}
+                  {detailProduct.description[locale] || detailProduct.description.fr}
                 </p>
 
                 <div className="grid sm:grid-cols-2 gap-3 p-3.5 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 font-mono">
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Origine Géographique :</span>
-                    <strong className="text-slate-800 dark:text-slate-200">{selectedModalProduct.originCountry}</strong>
+                    <span className="text-slate-400 block text-[10px]">{t('public_catalog.origin')}:</span>
+                    <strong className="text-slate-800 dark:text-slate-200">{detailProduct.originCountry}</strong>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Incoterm de Livraison :</span>
-                    <strong className="text-slate-800 dark:text-slate-200">{selectedModalProduct.incoterm}</strong>
+                    <span className="text-slate-400 block text-[10px]">{t('public_catalog.shipping_term')}:</span>
+                    <strong className="text-slate-800 dark:text-slate-200">{detailProduct.incoterm}</strong>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Délai Moyen d'Expédition :</span>
-                    <strong className="text-slate-800 dark:text-slate-200">{selectedModalProduct.leadTimeDays} jours ouvrés</strong>
+                    <span className="text-slate-400 block text-[10px]">{t('public_catalog.lead_time')}:</span>
+                    <strong className="text-slate-800 dark:text-slate-200">{detailProduct.leadTimeDays} {t('public_catalog.business_days')}</strong>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Disponibilité Entrepôt :</span>
-                    <strong className="text-emerald-600">{selectedModalProduct.stockAvailable} unités immédiatement disponibles</strong>
+                    <span className="text-slate-400 block text-[10px]">{t('public_catalog.declared_stock')}:</span>
+                    <strong className="text-emerald-600">{detailProduct.stockAvailable} {t('public_catalog.units_available')}</strong>
                   </div>
                 </div>
 
-                {/* Garantie de confidentialité : Données privées masquées */}
                 <div className="p-3 rounded-xl bg-teal-500/10 border border-teal-500/30 text-slate-600 dark:text-slate-300">
                   <span className="font-bold text-teal-800 dark:text-teal-200 block mb-0.5">
-                    Gouvernance de Confidentialité B2B :
+                    {t('public_catalog.additional_information')}
                   </span>
-                  Pour préserver le secret d'affaires, les marges réelles, remises sur volume et coordonnées directes des usines de production sont réservées aux comptes acheteurs vérifiés.
+                  {t('public_catalog.additional_information_description')}
                 </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-teal-800">
-                <div>
-                  <span className="text-[10px] text-slate-400 block">Tarif Hors Taxes :</span>
-                  <span className="text-xl font-black text-[#E85D22]">
-                    {formatCurrency(Number(selectedModalProduct.unitPrice), selectedModalProduct.currency, locale)}
-                  </span>
                 </div>
+              )}
 
-                <div className="flex gap-2">
-                  <Button variant="secondary" onClick={() => setSelectedModalProduct(null)}>
-                    Fermer
-                  </Button>
-                  <Link to={`/register?sku=${selectedModalProduct.sku}`}>
-                    <Button variant="primary">
-                      Demander un Devis B2B
+              {detailProduct && !detailError && (
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-teal-800">
+                  <div>
+                    <span className="text-[10px] text-slate-400 block">{t('public_catalog.price_excluding_tax')}:</span>
+                    <span className="text-xl font-black text-[#E85D22]">
+                      {formatCurrency(Number(detailProduct.unitPrice), detailProduct.currency, locale)}
+                    </span>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <Button variant="secondary" onClick={() => navigate('/catalogue')}>
+                      {t('public_catalog.close')}
                     </Button>
-                  </Link>
+                    <Link to={`/register?sku=${encodeURIComponent(detailProduct.sku)}`}>
+                      <Button variant="primary">{t('public_catalog.request_quote')}</Button>
+                    </Link>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           </div>
         )}
@@ -891,7 +977,7 @@ export const EditorialPublicPage: React.FC<{
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6 text-xs">
               {[
                 { title: 'Passerelle B2B & Séquestre Stripe', desc: 'Gestion sécurisée des paiements et dépôts de garantie Escrow avec déblocage à la livraison POD.' },
-                { title: 'Logistique Multimodale & IoT', desc: 'Télémétrie température temps réel (-25°C à +12°C), lettre de voiture CMR numérique et gestion de flotte frigorifique.' },
+                { title: 'Logistique multimodale', desc: 'Suivi événementiel des expéditions, documents de transport CMR et gestion des opérations de flotte.' },
                 { title: 'Dédouanement Anticipé EUR.1', desc: 'Pré-validation dématérialisée des certificats d’origine et sanitaires pour le passage couloir vert portuaire.' },
                 { title: 'Moteur Comptable Decimal.js', desc: 'Calcul déterministe d’agios (ACT/365, ACT/360, ACT/ACT), Grand Livre progressif et Bilan conforme PCG/IFRS.' },
                 { title: 'Room Live & Dépouillement OCR', desc: 'Assistance visuelle interactive WebRTC, extraction automatique de données de factures et horodatage SHA-256.' },
@@ -925,9 +1011,9 @@ export const EditorialPublicPage: React.FC<{
               </div>
 
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-2">
-                <strong className="text-base text-[#E85D22] block font-extrabold">Étape 3 : Paiement Séquestre Stripe & Expédition Suivie</strong>
+                <strong className="text-base text-[#E85D22] block font-extrabold">Étape 3 : Paiement & Suivi événementiel</strong>
                 <p className="text-slate-600 dark:text-slate-300">
-                  Les fonds sont cantonnés sur un compte de séquestre sécurisé. Le transporteur émet la lettre de voiture CMR, charge la marchandise et transmet la télémétrie thermique IoT jusqu'au port d'arrivée.
+                  Le paiement suit les conditions de la commande. Le transporteur émet la lettre de voiture CMR et enregistre les étapes de l'expédition dans sa chronologie.
                 </p>
               </div>
 
@@ -956,7 +1042,7 @@ export const EditorialPublicPage: React.FC<{
                 },
                 {
                   q: 'Comment TradeLink garantit-il la conformité de la chaîne du froid ?',
-                  r: 'Les véhicules affectés disposent obligatoirement d’un certificat d’agrément ATP de classe FRC et de sondes IoT transmettant la température en continu avec alerte automatique si dépassement de consigne.',
+                  r: 'Les certificats et relevés fournis pour une expédition peuvent être joints à ses documents. Les incidents et étapes de livraison sont consignés dans une chronologie; TradeLink ne fournit pas de télémétrie thermique continue.',
                 },
                 {
                   q: 'Mes données commerciales privées sont-elles visibles par mes concurrents ?',
@@ -983,7 +1069,7 @@ export const EditorialPublicPage: React.FC<{
                 }}
                 className="space-y-4"
               >
-                <Input label="Nom & Prénom *" placeholder="Ex: Youssef Berrada" required />
+                <Input label="Nom & Prénom *" placeholder="Ex: Demandeur TradeLink" required />
                 <Input label="Entreprise & Numéro SIREN / RC *" placeholder="Ex: Atlas Import S.A." required />
                 <Input label="Email Professionnel *" type="email" placeholder="contact@entreprise.com" required />
                 <Input label="Téléphone Mobile *" type="tel" placeholder="+212 / +33 / +49..." required />
@@ -1109,54 +1195,58 @@ export const EditorialPublicPage: React.FC<{
 // ============================================================================
 
 export const AuthPortalPage: React.FC<{
-  mode: 'login' | 'register' | 'otp' | 'forgot' | 'mfa';
+  mode: 'login' | 'register' | 'otp' | 'forgot' | 'forgot-otp' | 'verify-reset-otp' | 'reset-password' | 'frozen' | 'mfa';
 }> = ({ mode }) => {
-  const { currentUser, switchUserAccount, addAuditLog, notifyToast } = useApp();
+  const { notifyToast } = useApp();
   const navigate = useNavigate();
 
-  // États Login & Brute-Force Lockout
+  // États Login
   const [loginEmail, setLoginEmail] = useState(
-    !import.meta.env.PROD ? 'direction.sec@tradelink-saas.com' : ''
+    ''
   );
   const [loginPassword, setLoginPassword] = useState(
-    !import.meta.env.PROD ? 'TradeLink#Admin2026!' : ''
+    ''
   );
   const [showPassword, setShowPassword] = useState(false);
-  const [failedAttempts, setFailedAttempts] = useState(0);
-  const [lockedUntil, setLockedUntil] = useState<number | null>(null);
 
   // États Register Visiteur (Pré-Client)
-  const [regRole, setRegRole] = useState<'CLIENT' | 'FOURNISSEUR' | 'TRANSPORTEUR' | 'ADMIN_ATTEMPT'>('CLIENT');
-  const [regFullName, setRegFullName] = useState(!import.meta.env.PROD ? 'Youssef Berrada' : '');
-  const [regCompany, setRegCompany] = useState(!import.meta.env.PROD ? 'Atlas Import & Distribution S.A.' : '');
-  const [regEmail, setRegEmail] = useState(!import.meta.env.PROD ? 'achats@atlas-import-retail.ma' : '');
-  const [regPhone, setRegPhone] = useState(!import.meta.env.PROD ? '+212 6 61 00 22 44' : '');
-  const [regTaxId, setRegTaxId] = useState(!import.meta.env.PROD ? 'MA-ICE-002849100' : '');
-  const [regAddress, setRegAddress] = useState(!import.meta.env.PROD ? '14 Boulevard d’Anfa, Casablanca' : '');
-  const [regPassword, setRegPassword] = useState(!import.meta.env.PROD ? 'SecureTrade#2026!' : '');
+  const [registrationStep, setRegistrationStep] = useState<1 | 2>(1);
+  const [regRole, setRegRole] = useState<'CLIENT' | 'FOURNISSEUR' | 'TRANSPORTEUR'>('CLIENT');
+  const [regFirstName, setRegFirstName] = useState('');
+  const [regLastName, setRegLastName] = useState('');
+  const [regCompany, setRegCompany] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPhone, setRegPhone] = useState('');
+  const [regTaxId, setRegTaxId] = useState('');
+  const [regAddress, setRegAddress] = useState('');
+  const [regCity, setRegCity] = useState('');
+  const [regSector, setRegSector] = useState('');
+  const [regWebsite, setRegWebsite] = useState('');
+  const [regCommercialDescription, setRegCommercialDescription] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regPasswordConfirm, setRegPasswordConfirm] = useState('');
   const [regCountry, setRegCountry] = useState('Maroc (MA)');
-  const [termsAccepted, setTermsAccepted] = useState(!import.meta.env.PROD);
-  const [generatedArgonHash, setGeneratedArgonHash] = useState<string>(() =>
-    !import.meta.env.PROD ? hashPasswordArgon2id('SecureTrade#2026!', 'a1b2c3d4e5f60718') : ''
-  );
+  const [termsAccepted, setTermsAccepted] = useState(false);
+  const requiresBusinessDetails = regRole !== 'CLIENT' || Boolean(regCompany.trim());
 
   // États OTP & WebOTP API
-  const [otpCode, setOtpCode] = useState(!import.meta.env.PROD ? '482910' : '');
+  const [otpCode, setOtpCode] = useState('');
   const [otpAttemptsLeft, setOtpAttemptsLeft] = useState(5);
   const otpFormRef = useRef<HTMLFormElement>(null);
   const otpAbortRef = useRef<AbortController | null>(null);
 
   // États Mot de Passe Oublié & Jeton à Usage Unique
-  const [resetEmail, setResetEmail] = useState(!import.meta.env.PROD ? 'achats@atlas-import-retail.ma' : '');
+  const [resetEmail, setResetEmail] = useState('');
   const [singleUseResetToken, setSingleUseResetToken] = useState<string | null>(null);
   const [tokenConsumed, setTokenConsumed] = useState(false);
-  const [newResetPassword, setNewResetPassword] = useState(!import.meta.env.PROD ? 'NewArgon2id#2026!' : '');
+  const [newResetPassword, setNewResetPassword] = useState('');
 
-  // États MFA TOTP Admin & QR Code
-  const totpSecret = !import.meta.env.PROD ? generateTotpSecretBase32(currentUser.email) : '';
-  const otpAuthUri = !import.meta.env.PROD ? buildOtpAuthUri(currentUser.email, totpSecret) : '';
-  const liveTotpCode = !import.meta.env.PROD ? computeCurrentTotpCode(totpSecret, 0) : '';
-  const [mfaCodeInput, setMfaCodeInput] = useState(!import.meta.env.PROD ? liveTotpCode : '');
+  // États MFA TOTP Admin
+  const [mfaCodeInput, setMfaCodeInput] = useState('');
+  const [mfaSetup, setMfaSetup] = useState<{ secretBase32: string; otpauthUri: string } | null>(null);
+  const [mfaQrCode, setMfaQrCode] = useState('');
+  const [mfaError, setMfaError] = useState<string | null>(null);
+  const [mfaBusy, setMfaBusy] = useState(false);
 
   useEffect(() => {
     if (mode !== 'otp') return;
@@ -1190,78 +1280,72 @@ export const AuthPortalPage: React.FC<{
     }
   };
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (lockedUntil && Date.now() < lockedUntil) {
-      notifyToast(
-        'Compte temporairement verrouillé (Protection Brute-Force : 5 tentatives échouées).',
-        'error'
-      );
-      return;
-    }
-
-    if (loginPassword.length < 8) {
-      const nextFails = failedAttempts + 1;
-      setFailedAttempts(nextFails);
-      if (nextFails >= 5) {
-        setLockedUntil(Date.now() + 15 * 60 * 1000);
-        addAuditLog(
-          'AUTH_BRUTE_FORCE_LOCKOUT',
-          'User',
-          loginEmail,
-          'DENIED',
-          'Verrouillage automatique de 15 minutes après 5 échecs consécutifs.'
-        );
-        notifyToast('5 échecs consécutifs : Compte verrouillé pour 15 minutes (Protection Brute-Force).', 'error');
-      } else {
-        notifyToast(`Identifiants invalides (Tentative ${nextFails}/5 avant verrouillage).`, 'warning');
+    try {
+      const response = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: loginEmail,
+          password: loginPassword,
+          deviceName: 'Navigateur TradeLink',
+          userAgent: navigator.userAgent,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        const errorCode = payload?.error?.code;
+        const errorMsg = payload?.error?.message || 'Connexion refusée.';
+        // Redirect to dedicated frozen account page
+        if (errorCode === 'AUTH_ACCOUNT_FROZEN') {
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem('frozen_account_email', loginEmail.trim().toLowerCase());
+          }
+          navigate('/account-frozen');
+          return;
+        }
+        // Email not verified — redirect to OTP verification
+        if (errorCode === 'AUTH_EMAIL_NOT_VERIFIED') {
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem('pending_otp_email', loginEmail.trim().toLowerCase());
+          }
+          navigate('/verify-otp');
+          return;
+        }
+        notifyToast(errorMsg, 'error');
+        return;
       }
-      return;
-    }
 
-    setFailedAttempts(0);
+      const session = payload?.data;
+      if (!session) {
+        notifyToast('Réponse de connexion invalide.', 'error');
+        return;
+      }
 
-    // Détermination de la redirection selon le compte (simulateur désactivé en production)
-    if (import.meta.env.PROD) {
-      notifyToast('Authentification requise via le serveur API (/api/v1/auth/login).', 'info');
-      return;
-    }
-    if (loginEmail.includes('admin') || loginEmail.includes('direction')) {
-      addAuditLog('AUTH_ARGON2ID_VERIFIED', 'User', loginEmail, 'SUCCESS', 'Admin vérifié ; redirection vers MFA TOTP.');
-      navigate('/mfa');
-    } else if (loginEmail.includes('supp') || loginEmail.includes('eurotech')) {
-      switchUserAccount('FOURNISSEUR');
-      notifyToast('Connexion Fournisseur réussie.', 'success');
-      navigate('/fournisseur/dashboard');
-    } else if (loginEmail.includes('trans') || loginEmail.includes('medfreight')) {
-      switchUserAccount('TRANSPORTEUR');
-      notifyToast('Connexion Transporteur réussie.', 'success');
-      navigate('/transporteur/dashboard');
-    } else if (loginEmail.includes('compta') || loginEmail.includes('audit')) {
-      switchUserAccount('COMPTABLE');
-      notifyToast('Connexion Comptable réussie (Lecture Seule).', 'success');
-      navigate('/comptable/dashboard');
-    } else {
-      switchUserAccount('CLIENT');
-      notifyToast('Connexion Client B2B réussie.', 'success');
-      navigate('/client/dashboard');
+      if (!session.mfaVerified && session.role === 'ADMIN') {
+        navigate('/mfa');
+        return;
+      }
+      navigate(session.redirectTarget || '/');
+    } catch {
+      notifyToast('Impossible de joindre le service d’authentification.', 'error');
     }
   };
 
-  const handleRegisterSubmit = (e: React.FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (regRole === 'ADMIN_ATTEMPT') {
-      addAuditLog(
-        'AUTH_PUBLIC_ADMIN_REGISTER_BLOCKED',
-        'User',
-        regEmail,
-        'DENIED',
-        'Tentative d’inscription publique Administrateur bloquée (Provisionnement manuel obligatoire).'
-      );
-      notifyToast(
-        'Interdit : Les comptes Administrateur sont provisionnés manuellement et ne peuvent pas être créés publiquement.',
-        'error'
-      );
+    if (!/^\+?[0-9\s().-]{8,20}$/.test(regPhone)) {
+      notifyToast('Veuillez saisir un numéro de téléphone valide avec son indicatif international.', 'error');
+      return;
+    }
+    if (regPassword.length < 12) {
+      notifyToast('Le mot de passe doit contenir au moins 12 caractères.', 'error');
+      return;
+    }
+    if (regPassword !== regPasswordConfirm) {
+      notifyToast('Les deux mots de passe ne correspondent pas.', 'error');
       return;
     }
 
@@ -1270,20 +1354,109 @@ export const AuthPortalPage: React.FC<{
       return;
     }
 
-    const phc = hashPasswordArgon2id(regPassword);
-    setGeneratedArgonHash(phc);
-    addAuditLog(
-      'AUTH_VISITOR_REGISTERED_ARGON2ID',
-      'User',
-      regEmail,
-      'SUCCESS',
-      `Visiteur inscrit (${regRole}) avec hachage Argon2id. Démarrage compte à rebours KYC J+7.`
-    );
-    notifyToast(
-      `Compte ${regRole} créé avec succès (Hachage Argon2id) ! Vérifiez votre code OTP à 6 chiffres.`,
-      'success'
-    );
-    navigate('/verify-otp');
+    try {
+      const response = await fetch('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: regEmail,
+          password: regPassword,
+          fullName: `${regFirstName} ${regLastName}`.trim(),
+          firstName: regFirstName,
+          lastName: regLastName,
+          companyName: regCompany,
+          taxId: regTaxId,
+          country: regCountry,
+          phone: regPhone,
+          businessAddress: regAddress,
+          city: regCity,
+          sector: regSector,
+          website: regWebsite,
+          commercialDescription: regCommercialDescription,
+          requestedRole: regRole,
+          termsAccepted,
+          privacyAccepted: termsAccepted,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        notifyToast(payload?.error?.message || 'Inscription refusée.', 'error');
+        return;
+      }
+      notifyToast('Compte créé. Vérifiez votre code OTP à 6 chiffres.', 'success');
+      // Store email for OTP page
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem('pending_otp_email', regEmail.trim().toLowerCase());
+      }
+      navigate('/verify-otp');
+    } catch {
+      notifyToast('Impossible de joindre le service d’inscription.', 'error');
+    }
+  };
+
+  const handleMfaSetup = async () => {
+    setMfaError(null);
+    setMfaBusy(true);
+    try {
+      const response = await fetch('/api/v1/auth/mfa/setup', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const payload = await response.json();
+      const setupData = payload?.data;
+      if (
+        !response.ok ||
+        typeof setupData?.otpauthUri !== 'string' ||
+        typeof setupData?.secretBase32 !== 'string'
+      ) {
+        throw new Error(payload?.error?.message || 'Impossible de configurer la MFA.');
+      }
+      const setup = {
+        secretBase32: setupData.secretBase32,
+        otpauthUri: setupData.otpauthUri,
+      };
+      setMfaSetup(setup);
+      try {
+        setMfaQrCode(await QRCode.toDataURL(setup.otpauthUri, { width: 192, margin: 1 }));
+      } catch {
+        setMfaError('QR code indisponible. Utilisez la clé Base32 affichée ci-dessous.');
+      }
+    } catch (error) {
+      setMfaError(error instanceof Error ? error.message : 'Impossible de configurer la MFA.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleMfaSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMfaError(null);
+    if (!/^\d{6}$/.test(mfaCodeInput)) {
+      setMfaError('Saisissez un code TOTP valide à 6 chiffres.');
+      return;
+    }
+    setMfaBusy(true);
+    try {
+      const response = await fetch('/api/v1/auth/mfa/verify', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: mfaCodeInput }),
+      });
+      const payload = await response.json();
+      if (!response.ok || payload?.data?.mfaVerified !== true) {
+        throw new Error(payload?.error?.message || 'La vérification MFA a échoué.');
+      }
+      setMfaCodeInput('');
+      navigate('/admin/dashboard');
+    } catch (error) {
+      setMfaError(error instanceof Error ? error.message : 'La vérification MFA a échoué.');
+    } finally {
+      setMfaBusy(false);
+    }
   };
 
   return (
@@ -1351,17 +1524,10 @@ export const AuthPortalPage: React.FC<{
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between text-xs">
+                <div className="flex items-center justify-end text-xs">
                   <Link to="/forgot-password" className="text-[#E85D22] hover:underline font-semibold">
                     Mot de passe oublié ?
                   </Link>
-                  <button
-                    type="button"
-                    onClick={() => setLoginPassword('short')}
-                    className="text-slate-400 hover:underline"
-                  >
-                    Tester Lockout Brute-Force ({failedAttempts}/5)
-                  </button>
                 </div>
 
                 <Button type="submit" variant="primary" className="w-full" size="lg">
@@ -1369,35 +1535,6 @@ export const AuthPortalPage: React.FC<{
                 </Button>
               </form>
 
-              {!import.meta.env.PROD && (
-                <div className="pt-4 border-t border-slate-200 dark:border-teal-800">
-                  <p className="text-xs font-bold mb-2 text-slate-500">
-                    Accès direct par profil métier (redirection automatique) :
-                  </p>
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    {[
-                      { k: 'ADMIN_1' as const, l: 'Admin #1 (MFA Actif)', p: '/admin/dashboard' },
-                      { k: 'CLIENT' as const, l: 'Client B2B', p: '/client/dashboard' },
-                      { k: 'FOURNISSEUR' as const, l: 'Fournisseur', p: '/fournisseur/dashboard' },
-                      { k: 'TRANSPORTEUR' as const, l: 'Transporteur TIR', p: '/transporteur/dashboard' },
-                      { k: 'COMPTABLE' as const, l: 'Comptable (Lecture Seule)', p: '/comptable/dashboard' },
-                      { k: 'SUPPORT' as const, l: 'Support Client', p: '/support/dashboard' },
-                    ].map((item) => (
-                      <Button
-                        key={item.k}
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          switchUserAccount(item.k);
-                          navigate(item.p);
-                        }}
-                      >
-                        {item.l}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           )}
 
@@ -1405,156 +1542,109 @@ export const AuthPortalPage: React.FC<{
           {mode === 'register' && (
             <form onSubmit={handleRegisterSubmit} className="space-y-4">
               <div>
-                <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Créer un Compte Entreprise B2B</h1>
+                <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Créer votre compte TradeLink</h1>
                 <p className="text-xs text-slate-500 dark:text-slate-300 mt-1">
-                  Choisissez votre rôle métier pour démarrer votre période d'accès et votre processus KYC de 7 jours.
+                  Étape {registrationStep} sur 2 — Le formulaire s’adapte à votre profil professionnel.
                 </p>
               </div>
 
-              {/* Choix du profil métier */}
-              <div>
-                <label className="block text-xs font-semibold mb-1.5">Rôle Métier Opérationnel * :</label>
-                <div className="grid grid-cols-3 gap-2 text-xs">
-                  {[
-                    { id: 'CLIENT', label: 'Client Acheteur' },
-                    { id: 'FOURNISSEUR', label: 'Fournisseur' },
-                    { id: 'TRANSPORTEUR', label: 'Transporteur' },
-                  ].map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setRegRole(t.id as any)}
-                      className={`p-2.5 rounded-xl font-bold border transition-all ${
-                        regRole === t.id
-                          ? 'bg-[#E85D22] text-white border-[#E85D22] shadow-sm'
-                          : 'bg-slate-50 dark:bg-[#082225] border-slate-300 dark:border-teal-800 text-slate-700 dark:text-slate-200'
-                      }`}
-                    >
-                      {t.label}
-                    </button>
-                  ))}
+              {registrationStep === 1 ? (
+                <div className="space-y-4">
+                  <div className="grid sm:grid-cols-3 gap-3">
+                    {[
+                      { id: 'CLIENT' as const, label: 'Client / Acheteur', icon: ShoppingBag, description: 'Rechercher des fournisseurs, demander des devis et passer des commandes.' },
+                      { id: 'FOURNISSEUR' as const, label: 'Fournisseur / Vendeur', icon: Building2, description: 'Publier votre offre, gérer votre catalogue et recevoir des demandes commerciales.' },
+                      { id: 'TRANSPORTEUR' as const, label: 'Transporteur', icon: Truck, description: 'Gérer les missions, expéditions, preuves de livraison et incidents.' },
+                    ].map((profile) => {
+                      const Icon = profile.icon;
+                      const selected = regRole === profile.id;
+                      return (
+                        <button
+                          key={profile.id}
+                          type="button"
+                          onClick={() => {
+                            setRegRole(profile.id);
+                            if (profile.id !== 'FOURNISSEUR') {
+                              setRegWebsite('');
+                              setRegCommercialDescription('');
+                            }
+                          }}
+                          className={`min-h-44 p-4 rounded-2xl border text-start transition-all ${
+                            selected
+                              ? 'border-[#E85D22] bg-orange-50 dark:bg-[#4A281B] shadow-md'
+                              : 'border-slate-200 dark:border-teal-800 bg-slate-50 dark:bg-[#082225] hover:border-[#E85D22]'
+                          }`}
+                        >
+                          <Icon className={`w-7 h-7 mb-3 ${selected ? 'text-[#E85D22]' : 'text-slate-500 dark:text-teal-300'}`} />
+                          <span className="block font-bold text-sm">{profile.label}</span>
+                          <span className="block mt-1.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-300">{profile.description}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <Button type="button" variant="primary" className="w-full" size="lg" onClick={() => setRegistrationStep(2)}>
+                    Continuer
+                  </Button>
                 </div>
-              </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <Input label="Prénom *" id="reg-firstname" name="given-name" autoComplete="given-name" value={regFirstName} onChange={(e) => setRegFirstName(e.target.value)} required />
+                    <Input label="Nom *" id="reg-lastname" name="family-name" autoComplete="family-name" value={regLastName} onChange={(e) => setRegLastName(e.target.value)} required />
+                  </div>
 
-              <div className="grid sm:grid-cols-2 gap-3">
-                <Input
-                  label="Nom du Représentant Légal *"
-                  id="reg-fullname"
-                  name="fullname"
-                  autoComplete="name"
-                  value={regFullName}
-                  onChange={(e) => setRegFullName(e.target.value)}
-                  required
-                />
-                <Input
-                  label="Raison Sociale de l'Entreprise *"
-                  id="reg-org"
-                  name="organization"
-                  autoComplete="organization"
-                  value={regCompany}
-                  onChange={(e) => setRegCompany(e.target.value)}
-                  required
-                />
-              </div>
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <Input label="Adresse e-mail *" id="reg-email" name="email" type="email" autoComplete="email" value={regEmail} onChange={(e) => setRegEmail(e.target.value)} required />
+                    <Input label="Téléphone avec indicatif *" id="reg-tel" name="tel" type="tel" autoComplete="tel" value={regPhone} onChange={(e) => setRegPhone(e.target.value)} placeholder="+212..." required />
+                  </div>
 
-              <div className="grid sm:grid-cols-2 gap-3">
-                <Input
-                  label="Email Professionnel *"
-                  id="reg-email"
-                  name="email"
-                  type="email"
-                  autoComplete="email"
-                  spellCheck={false}
-                  value={regEmail}
-                  onChange={(e) => setRegEmail(e.target.value)}
-                  required
-                />
-                <Input
-                  label="Téléphone Mobile (Vérification OTP) *"
-                  id="reg-tel"
-                  name="tel"
-                  type="tel"
-                  autoComplete="tel"
-                  value={regPhone}
-                  onChange={(e) => setRegPhone(e.target.value)}
-                  required
-                />
-              </div>
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <Input label={regRole === 'CLIENT' ? 'Entreprise (facultatif)' : 'Raison sociale *'} id="reg-org" name="organization" autoComplete="organization" value={regCompany} onChange={(e) => setRegCompany(e.target.value)} required={regRole !== 'CLIENT'} />
+                    <Input label={requiresBusinessDetails ? "Secteur d'activité *" : "Secteur d'activité (facultatif)"} id="reg-sector" name="sector" value={regSector} onChange={(e) => setRegSector(e.target.value)} required={requiresBusinessDetails} />
+                  </div>
 
-              <div className="grid sm:grid-cols-2 gap-3">
-                <Input
-                  label="Identifiant Fiscal / ICE / SIRET *"
-                  id="reg-taxid"
-                  name="taxid"
-                  value={regTaxId}
-                  onChange={(e) => setRegTaxId(e.target.value)}
-                  required
-                />
-                <Input
-                  label="Adresse du Siège Social *"
-                  id="reg-address"
-                  name="address"
-                  value={regAddress}
-                  onChange={(e) => setRegAddress(e.target.value)}
-                  required
-                />
-              </div>
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold mb-1">Pays *</label>
+                      <select value={regCountry} onChange={(e) => setRegCountry(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A292C] border border-slate-300 dark:border-teal-800 text-xs font-bold">
+                        <option value="Maroc (MA)">Maroc (MA)</option>
+                        <option value="France (FR)">France (FR)</option>
+                        <option value="Allemagne (DE)">Allemagne (DE)</option>
+                        <option value="Espagne (ES)">Espagne (ES)</option>
+                        <option value="Émirats Arabes Unis (AE)">Émirats Arabes Unis (AE)</option>
+                      </select>
+                    </div>
+                    <Input label={requiresBusinessDetails ? 'Ville *' : 'Ville (facultatif)'} id="reg-city" name="address-level2" autoComplete="address-level2" value={regCity} onChange={(e) => setRegCity(e.target.value)} required={requiresBusinessDetails} />
+                  </div>
 
-              <div className="grid sm:grid-cols-2 gap-3">
-                <Input
-                  label="Mot de passe (Haché Argon2id) *"
-                  id="reg-new-password"
-                  name="new-password"
-                  type="password"
-                  autoComplete="new-password"
-                  value={regPassword}
-                  onChange={(e) => {
-                    setRegPassword(e.target.value);
-                    if (e.target.value.length >= 8) {
-                      setGeneratedArgonHash(hashPasswordArgon2id(e.target.value, 'a1b2c3d4e5f60718'));
-                    }
-                  }}
-                  required
-                />
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Pays d'Immatriculation :</label>
-                  <select
-                    value={regCountry}
-                    onChange={(e) => setRegCountry(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A292C] border border-slate-300 dark:border-teal-800 text-xs font-bold"
-                  >
-                    <option value="Maroc (MA)">Maroc (MA)</option>
-                    <option value="France (FR)">France (FR)</option>
-                    <option value="Allemagne (DE)">Allemagne (DE)</option>
-                    <option value="Espagne (ES)">Espagne (ES)</option>
-                    <option value="Émirats Arabes Unis (AE)">Émirats Arabes Unis (AE)</option>
-                  </select>
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <Input label={regRole === 'FOURNISSEUR' ? 'Numéro d’immatriculation *' : 'Identifiant fiscal (si applicable)'} id="reg-taxid" name="taxid" value={regTaxId} onChange={(e) => setRegTaxId(e.target.value)} required={regRole === 'FOURNISSEUR'} />
+                    <Input label={requiresBusinessDetails ? "Adresse de l'entreprise *" : "Adresse de l'entreprise (facultatif)"} id="reg-address" name="address" autoComplete="street-address" value={regAddress} onChange={(e) => setRegAddress(e.target.value)} required={requiresBusinessDetails} />
+                  </div>
+
+                  {regRole === 'FOURNISSEUR' && (
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <Input label="Site internet (facultatif)" id="reg-website" name="url" type="url" value={regWebsite} onChange={(e) => setRegWebsite(e.target.value)} />
+                      <Input label="Catégories ou activité commerciale *" id="reg-description" name="description" value={regCommercialDescription} onChange={(e) => setRegCommercialDescription(e.target.value)} required />
+                    </div>
+                  )}
+
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <Input label="Mot de passe *" id="reg-new-password" name="new-password" type="password" autoComplete="new-password" value={regPassword} onChange={(e) => setRegPassword(e.target.value)} required />
+                    <Input label="Confirmer le mot de passe *" id="reg-password-confirm" name="password-confirm" type="password" autoComplete="new-password" value={regPasswordConfirm} onChange={(e) => setRegPasswordConfirm(e.target.value)} required />
+                  </div>
+
+                  <label className="flex items-start gap-2 cursor-pointer text-xs text-slate-700 dark:text-slate-300">
+                    <input type="checkbox" checked={termsAccepted} onChange={(e) => setTermsAccepted(e.target.checked)} className="mt-0.5 rounded text-[#E85D22] focus:ring-[#E85D22]" />
+                    <span>J’accepte les <Link to="/legal" className="text-[#E85D22] underline">Conditions Générales</Link> et la <Link to="/privacy" className="text-[#E85D22] underline">Politique de Confidentialité</Link>.</span>
+                  </label>
+
+                  <div className="flex gap-2">
+                    <Button type="button" variant="secondary" className="flex-1" onClick={() => setRegistrationStep(1)}>Retour</Button>
+                    <Button type="submit" variant="primary" className="flex-1" size="lg">Créer mon compte</Button>
+                  </div>
                 </div>
-              </div>
-
-              {/* Acceptation des conditions */}
-              <div className="space-y-2 text-xs pt-2">
-                <label className="flex items-start gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
-                  <input
-                    type="checkbox"
-                    checked={termsAccepted}
-                    onChange={(e) => setTermsAccepted(e.target.checked)}
-                    className="mt-0.5 rounded text-[#E85D22] focus:ring-[#E85D22]"
-                  />
-                  <span>
-                    J'accepte les <Link to="/legal" className="text-[#E85D22] underline">Conditions Générales d'Utilisation</Link> et la <Link to="/privacy" className="text-[#E85D22] underline">Politique de Confidentialité</Link> de TRADELINK.
-                  </span>
-                </label>
-              </div>
-
-              <div className="p-3 rounded-xl bg-slate-100 dark:bg-[#082225] border border-slate-200 dark:border-teal-800 text-[11px] font-mono truncate">
-                <span className="text-slate-400">Empreinte Argon2id générée : </span>
-                <span className="text-emerald-600 dark:text-emerald-400">{generatedArgonHash.slice(0, 36)}...</span>
-              </div>
-
-              <Button type="submit" variant="primary" className="w-full" size="lg">
-                Créer Mon Compte & Recevoir le Code OTP
-              </Button>
+              )}
             </form>
           )}
 
@@ -1576,9 +1666,6 @@ export const AuthPortalPage: React.FC<{
                   'Code OTP vérifié ! Compte activé et compte à rebours KYC J+7 démarré avec succès.',
                   'success'
                 );
-                if (!import.meta.env.PROD) {
-                  switchUserAccount('CLIENT');
-                }
                 navigate('/client/kyc');
               }}
               className="space-y-4"
@@ -1723,69 +1810,34 @@ export const AuthPortalPage: React.FC<{
           )}
 
           {/* MFA TOTP OBLIGATOIRE ADMIN (/mfa) */}
+          {(mode === 'forgot-otp' || mode === 'verify-reset-otp' || mode === 'reset-password' || mode === 'frozen') && (
+            <div className="text-center py-4 text-sm text-slate-500 dark:text-slate-400">
+              {/* Ces pages sont rendues directement via les routes dédiées dans App.tsx */}
+              Redirection en cours...
+            </div>
+          )}
+
           {mode === 'mfa' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!verifyTotpCode(totpSecret, mfaCodeInput)) {
-                  notifyToast('Code TOTP invalide ou expiré.', 'error');
-                  return;
-                }
-                addAuditLog('AUTH_MFA_TOTP_VERIFIED', 'User', currentUser.email, 'SUCCESS', 'Second facteur TOTP vérifié.');
-                notifyToast('MFA TOTP validé avec succès ! Session Administrateur active.', 'success');
-                navigate('/admin/dashboard');
-              }}
-              className="space-y-4"
-            >
+            <form onSubmit={handleMfaSubmit} className="space-y-4">
               <div className="flex items-center gap-3">
                 <KeyRound className="w-6 h-6 text-[#E85D22]" />
                 <div>
                   <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Authentification MFA TOTP</h1>
                   <p className="text-xs text-slate-500">
-                    Obligatoire pour les comptes Administrateur (RFC 6238)
+                    Obligatoire pour les comptes Administrateur. Le code est vérifié côté serveur.
                   </p>
                 </div>
               </div>
 
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#082225] border border-slate-200 dark:border-teal-800 flex flex-col sm:flex-row items-center gap-4 text-xs">
-                <div className="p-2.5 bg-white rounded-xl border border-slate-200 shrink-0">
-                  <svg viewBox="0 0 100 100" className="w-24 h-24" aria-label="QR Code TOTP">
-                    <rect width="100" height="100" fill="#ffffff" />
-                    <rect x="8" y="8" width="26" height="26" fill="none" stroke="#0B3438" strokeWidth="6" />
-                    <rect x="16" y="16" width="10" height="10" fill="#E85D22" />
-                    <rect x="66" y="8" width="26" height="26" fill="none" stroke="#0B3438" strokeWidth="6" />
-                    <rect x="74" y="16" width="10" height="10" fill="#0B3438" />
-                    <rect x="8" y="66" width="26" height="26" fill="none" stroke="#0B3438" strokeWidth="6" />
-                    <rect x="16" y="74" width="10" height="10" fill="#0B3438" />
-                    <rect x="42" y="14" width="6" height="6" fill="#0B3438" />
-                    <rect x="52" y="22" width="6" height="12" fill="#0B3438" />
-                    <rect x="40" y="40" width="20" height="20" fill="#E85D22" />
-                    <rect x="14" y="44" width="18" height="6" fill="#0B3438" />
-                    <rect x="68" y="44" width="20" height="6" fill="#0B3438" />
-                    <rect x="44" y="68" width="12" height="20" fill="#0B3438" />
-                    <rect x="68" y="68" width="20" height="20" fill="#0B3438" />
-                  </svg>
-                </div>
-                <div className="space-y-1.5 min-w-0 flex-1">
-                  <p className="font-bold text-slate-900 dark:text-white">Scannez le QR Code dans votre Authenticator</p>
-                  <p className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
-                    Clé Base32 : {totpSecret}
+              {mfaSetup && (
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-teal-800 dark:bg-[#082225]">
+                  <p className="text-sm font-semibold">Scannez ce vrai QR code avec votre application d’authentification.</p>
+                  {mfaQrCode && <img src={mfaQrCode} alt="QR code de configuration TOTP" className="h-48 w-48 rounded border bg-white p-2" />}
+                  <p className="text-xs text-slate-500">
+                    Clé manuelle : <code className="select-all font-mono">{mfaSetup.secretBase32}</code>
                   </p>
-                  <p className="font-mono text-[10px] text-slate-400 truncate">
-                    URI : {otpAuthUri}
-                  </p>
-                  <div className="pt-1 flex items-center gap-2">
-                    <Badge variant="orange">Code Actuel : {liveTotpCode}</Badge>
-                    <button
-                      type="button"
-                      onClick={() => setMfaCodeInput(computeCurrentTotpCode(totpSecret, 0))}
-                      className="text-[11px] underline text-[#E85D22] inline-flex items-center gap-1"
-                    >
-                      <RefreshCw className="w-3 h-3" /> Synchroniser
-                    </button>
-                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="flex flex-col gap-1.5">
                 <label htmlFor="totp-input" className="text-xs font-bold text-slate-800 dark:text-slate-100">
@@ -1800,15 +1852,22 @@ export const AuthPortalPage: React.FC<{
                   pattern="\d{6}"
                   maxLength={6}
                   value={mfaCodeInput}
-                  onChange={(e) => setMfaCodeInput(e.target.value)}
+                  onChange={(e) => setMfaCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   required
                   className="w-full rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#062023] px-4 py-2.5 font-mono text-lg tracking-[0.3em] text-center"
                 />
               </div>
 
-              <Button type="submit" variant="primary" className="w-full" size="lg">
+              {mfaError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{mfaError}</p>}
+
+              <Button type="submit" variant="primary" className="w-full" size="lg" disabled={mfaBusy}>
                 Valider MFA TOTP & Ouvrir la Session
               </Button>
+              {!mfaSetup && (
+                <Button type="button" variant="secondary" className="w-full" onClick={() => void handleMfaSetup()} disabled={mfaBusy}>
+                  {mfaBusy ? 'Traitement…' : 'Configurer la MFA'}
+                </Button>
+              )}
             </form>
           )}
         </div>

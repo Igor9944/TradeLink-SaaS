@@ -18,6 +18,7 @@ import {
 import { TradeLinkRepositoryStore } from '../repositories/domain.repositories';
 import { TradeLinkApiApplication } from '../controllers/domain.controllers';
 import { registerSingleActiveSession, ServerRequestContext } from '../middlewares/errorAndSecurity.middleware';
+import { TradeLinkPostgresManager } from '../database/prisma.client';
 
 console.log('\n====================================================================');
 console.log('TRADELINK V6.0 — SUITE DE TESTS NOTIFICATIONS ET MESSAGERIE CENTRALISÉES');
@@ -109,17 +110,16 @@ async function runNotificationAndMessagingTests() {
     assert.strictEqual(inApp?.status, 'DELIVERED');
 
     const email = res.dispatchedChannels.find((c) => c.channel === 'EMAIL');
-    assert.strictEqual(email?.status, 'DELIVERED');
+    assert.strictEqual(email?.status, 'QUEUED');
     assert.strictEqual(email?.gatewayPayload?.to, 'youssef.berrada@atlastrading.ma');
 
     const push = res.dispatchedChannels.find((c) => c.channel === 'WEB_PUSH');
-    assert.strictEqual(push?.status, 'DELIVERED');
-    assert.ok(push?.gatewayPayload?.title.includes('CMD-2026-881'));
+    assert.strictEqual(push?.status, 'FAILED');
+    assert.strictEqual(push?.error, 'WEB_PUSH_INFRASTRUCTURE_NOT_CONFIGURED');
 
     const sms = res.dispatchedChannels.find((c) => c.channel === 'SMS');
-    assert.strictEqual(sms?.status, 'DELIVERED');
-    assert.strictEqual(sms?.gatewayPayload?.to, '+212 6 61 23 45 67');
-    assert.ok(sms?.gatewayPayload?.characterCount <= 160);
+    assert.strictEqual(sms?.status, 'FAILED');
+    assert.strictEqual(sms?.error, 'SMS_PROVIDER_NOT_CONFIGURED');
 
     // Vérification du template Email responsive
     const emailTemplate = NotificationTemplateEngine.renderEmail(
@@ -435,8 +435,8 @@ async function runNotificationAndMessagingTests() {
     const smsCrit = resNightCrit.dispatchedChannels.find((c) => c.channel === 'SMS');
 
     assert.strictEqual(inAppCrit?.status, 'DELIVERED');
-    assert.strictEqual(emailCrit?.status, 'DELIVERED'); // Dérogation validée
-    assert.strictEqual(smsCrit?.status, 'DELIVERED');   // Dérogation validée
+    assert.strictEqual(emailCrit?.status, 'QUEUED'); // Dérogation: mise en file réelle, pas livraison simulée
+    assert.strictEqual(smsCrit?.status, 'FAILED');   // Aucun fournisseur SMS configuré
 
     console.log('  ✅ [NOTIF-05] Heures silencieuses appliquées et dérogation CRITICAL certifiée.');
   }
@@ -504,10 +504,15 @@ async function runNotificationAndMessagingTests() {
       messaging.verifyAccess(conv, clientActor.id, clientActor.role);
     });
 
-    // Admin auditeur a accès
-    assert.doesNotThrow(() => {
-      messaging.verifyAccess(conv, adminActor.id, adminActor.role);
-    });
+    // Un administrateur non participant n'obtient pas d'accès implicite au contenu privé
+    assert.throws(
+      () => messaging.verifyAccess(conv, adminActor.id, adminActor.role),
+      (err: any) => err.message === 'FORBIDDEN_CONVERSATION_ACCESS_IDOR'
+    );
+    assert.throws(
+      () => messaging.verifyAccess(conv, 'usr-support-01', 'SUPPORT'),
+      (err: any) => err.message === 'FORBIDDEN_CONVERSATION_ACCESS_IDOR'
+    );
 
     // Tiers non participant rejeté (Anti-IDOR strict)
     assert.throws(
@@ -516,6 +521,10 @@ async function runNotificationAndMessagingTests() {
       },
       (err: any) => err.message === 'FORBIDDEN_CONVERSATION_ACCESS_IDOR'
     );
+
+    repo.createConversation(conv);
+    assert.strictEqual(repo.listConversationsForUser(clientActor.id).length, 1);
+    assert.strictEqual(repo.listConversationsForUser(adminActor.id).length, 0);
 
     console.log('  ✅ [MSG-01] Cloisonnement B2B et isolation anti-IDOR stricts vérifiés.');
   }
@@ -611,16 +620,16 @@ async function runNotificationAndMessagingTests() {
       (err: any) => err.message === 'MALICIOUS_FILE_EXTENSION_REJECTED'
     );
 
-    // 2. Rejet dépassement taille maximale 10 Mo
+    // 2. Rejet dépassement taille maximale 50 Mo
     assert.throws(
       () => {
         SecureAttachmentManager.validateAndProcess({
           fileName: 'heavy_archive.pdf',
-          fileSizeBytes: 12 * 1024 * 1024, // 12 Mo
+          fileSizeBytes: 52 * 1024 * 1024,
           mimeType: 'application/pdf',
         });
       },
-      (err: any) => err.message === 'FILE_SIZE_EXCEEDS_10MB_LIMIT'
+      (err: any) => err.message === 'FILE_SIZE_EXCEEDS_50MB_LIMIT'
     );
 
     // 3. Rejet discordance Magic Bytes
@@ -868,7 +877,26 @@ async function runNotificationAndMessagingTests() {
       },
     }));
     assert.strictEqual(sendMsgRes.statusCode, 201);
-    assert.strictEqual((sendMsgRes.body.data as any).message.originalText, 'Les documents douaniers sont prêts.');
+    const sentMessage = (sendMsgRes.body.data as any).message;
+    assert.strictEqual(sentMessage.originalText, 'Les documents douaniers sont prêts.');
+    const recipientNotification = repo.listNotifications({ userId: carrierActor.id })[0];
+    assert.ok(recipientNotification);
+    assert.ok(recipientNotification.body.includes('Client Atlas'));
+    assert.ok(!recipientNotification.body.includes(sentMessage.originalText));
+    assert.deepStrictEqual(recipientNotification.channels, ['IN_APP']);
+
+    // Traduire à la demande sans modifier le texte source.
+    const translationRes = app.handleRequest(req({
+      method: 'POST',
+      path: `/api/v1/messaging/conversations/${createdConvId}/messages/${sentMessage.id}/translation`,
+      user: carrierActor,
+      body: { targetLang: 'ar' },
+    }));
+    assert.strictEqual(translationRes.statusCode, 200);
+    const translatedMessage = (translationRes.body.data as any).message;
+    assert.strictEqual(translatedMessage.originalText, sentMessage.originalText);
+    assert.strictEqual(translatedMessage.targetLang, 'ar');
+    assert.ok(translatedMessage.translatedText);
 
     // 6. GET /api/v1/messaging/conversations/:id
     const getConvRes = app.handleRequest(req({
@@ -888,11 +916,198 @@ async function runNotificationAndMessagingTests() {
     }));
     assert.strictEqual(idorRes.statusCode, 403);
 
-    console.log('  ✅ [API-01] 7 endpoints REST /api/v1 (Notifications & Messaging) certifiés.');
+    const idorTranslationRes = app.handleRequest(req({
+      method: 'POST',
+      path: `/api/v1/messaging/conversations/${createdConvId}/messages/${sentMessage.id}/translation`,
+      user: outsiderActor,
+      body: { targetLang: 'ar' },
+    }));
+    assert.strictEqual(idorTranslationRes.statusCode, 403);
+
+    console.log('  ✅ [API-01] Endpoints REST, notifications de message, traduction à la demande et contrôles Anti-IDOR validés.');
+  }
+
+  // --------------------------------------------------------------------------
+  // TEST 13 : Persistance durable des conversations via les routes HTTP async
+  // --------------------------------------------------------------------------
+  console.log('🔹 [MSG-06] Persistance PostgreSQL des conversations et isolation après redémarrage...');
+  {
+    const request = (
+      opts: Partial<ServerRequestContext> & { method: string; path: string; user?: any }
+    ): ServerRequestContext => ({
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'corr-msg-persistence',
+      ipAddress: '127.0.0.1',
+      ...opts,
+    });
+
+    await TradeLinkPostgresManager.initDatabaseConnection();
+    const createRes = await app.handleAsyncRequest(request({
+      method: 'POST',
+      path: '/api/v1/messaging/conversations',
+      user: clientActor,
+      body: {
+        type: 'DIRECT',
+        title: 'Persistance B2B',
+        participants: [
+          { id: clientActor.id, name: 'Client Atlas', role: clientActor.role, email: clientActor.email },
+          { id: carrierActor.id, name: 'Carrier Maghreb', role: carrierActor.role, email: carrierActor.email },
+        ],
+      },
+    }));
+    assert.strictEqual(createRes.statusCode, 201);
+    const conversationId = (createRes.body.data as any).conversation.id;
+
+    const sendRes = await app.handleAsyncRequest(request({
+      method: 'POST',
+      path: `/api/v1/messaging/conversations/${conversationId}/messages`,
+      user: clientActor,
+      body: { text: 'Message conservé après redémarrage.' },
+    }));
+    assert.strictEqual(sendRes.statusCode, 201);
+    const messageId = (sendRes.body.data as any).message.id;
+
+    const storedObjects = new Map<string, Buffer>();
+    const privateObjectStore = {
+      async putObject(storageKey: string, content: Buffer) {
+        storedObjects.set(storageKey, Buffer.from(content));
+      },
+      async getObject(storageKey: string) {
+        const content = storedObjects.get(storageKey);
+        if (!content) throw new Error('TEST_ATTACHMENT_NOT_FOUND');
+        return Buffer.from(content);
+      },
+      async deleteObject(storageKey: string) {
+        storedObjects.delete(storageKey);
+      },
+    };
+    const restartedApp = new TradeLinkApiApplication(new TradeLinkRepositoryStore({
+      products: [],
+      orders: [],
+      kycDossiers: [],
+      backups: [],
+      rooms: [],
+      calcHistory: [],
+      auditLogs: [],
+    }), privateObjectStore);
+    const persistedRes = await restartedApp.handleAsyncRequest(request({
+      method: 'GET',
+      path: `/api/v1/messaging/conversations/${conversationId}`,
+      user: clientActor,
+    }));
+    assert.strictEqual(persistedRes.statusCode, 200);
+    const persistedBundle = persistedRes.body.data as any;
+    assert.strictEqual(persistedBundle.messages[0].id, messageId);
+    assert.strictEqual(persistedBundle.messages[0].originalText, 'Message conservé après redémarrage.');
+
+    const translationRes = await restartedApp.handleAsyncRequest(request({
+      method: 'POST',
+      path: `/api/v1/messaging/conversations/${conversationId}/messages/${messageId}/translation`,
+      user: carrierActor,
+      body: { targetLang: 'ar' },
+    }));
+    assert.strictEqual(translationRes.statusCode, 200);
+    assert.strictEqual((translationRes.body.data as any).message.originalText, 'Message conservé après redémarrage.');
+    assert.ok((translationRes.body.data as any).message.translatedText);
+
+    const readRes = await restartedApp.handleAsyncRequest(request({
+      method: 'PUT',
+      path: `/api/v1/messaging/conversations/${conversationId}/read`,
+      user: carrierActor,
+    }));
+    assert.strictEqual(readRes.statusCode, 200);
+
+    const searchRes = await restartedApp.handleAsyncRequest(request({
+      method: 'GET',
+      path: `/api/v1/messaging/conversations/${conversationId}/search`,
+      query: { q: 'redémarrage' },
+      user: clientActor,
+    }));
+    assert.strictEqual(searchRes.statusCode, 200);
+    assert.strictEqual((searchRes.body.data as any).messages[0].status, 'READ');
+    assert.strictEqual((searchRes.body.data as any).messages[0].targetLang, 'ar');
+
+    const attachmentContent = Buffer.from('%PDF-1.4\n%%EOF');
+    const uploadRes = await restartedApp.handleAsyncRequest(request({
+      method: 'POST',
+      path: `/api/v1/messaging/conversations/${conversationId}/attachments`,
+      user: clientActor,
+      body: {
+        fileName: 'shipping-document.pdf',
+        fileSizeBytes: attachmentContent.length,
+        mimeType: 'application/pdf',
+        base64Data: attachmentContent.toString('base64'),
+        magicBytesHeaderHex: attachmentContent.subarray(0, 12).toString('hex'),
+      },
+    }));
+    assert.strictEqual(uploadRes.statusCode, 201);
+    const attachment = (uploadRes.body.data as any).attachment;
+    assert.ok(storedObjects.has(attachment.storageKey));
+
+    const sendWithAttachmentRes = await restartedApp.handleAsyncRequest(request({
+      method: 'POST',
+      path: `/api/v1/messaging/conversations/${conversationId}/messages`,
+      user: clientActor,
+      body: { text: 'Document joint.', attachments: [attachment] },
+    }));
+    assert.strictEqual(sendWithAttachmentRes.statusCode, 201);
+
+    const freshApp = new TradeLinkApiApplication(new TradeLinkRepositoryStore({
+      products: [],
+      orders: [],
+      kycDossiers: [],
+      backups: [],
+      rooms: [],
+      calcHistory: [],
+      auditLogs: [],
+    }), privateObjectStore);
+    const downloadUrl = new URL(attachment.presignedDownloadUrl, 'https://tradelink.local');
+    const downloadQuery = {
+      expires: downloadUrl.searchParams.get('expires') || undefined,
+      token: downloadUrl.searchParams.get('token') || undefined,
+    };
+    const downloadRes = await freshApp.handleAsyncRequest(request({
+      method: 'GET',
+      path: `/api/v1/messaging/attachments/${attachment.id}/download`,
+      query: downloadQuery,
+      user: carrierActor,
+    }));
+    assert.strictEqual(downloadRes.statusCode, 200);
+    assert.ok((downloadRes.binaryBody as Buffer).equals(attachmentContent));
+
+    const outsiderRes = await restartedApp.handleAsyncRequest(request({
+      method: 'GET',
+      path: `/api/v1/messaging/conversations/${conversationId}`,
+      user: outsiderActor,
+    }));
+    assert.strictEqual(outsiderRes.statusCode, 403);
+
+    const outsiderAttachmentRes = await freshApp.handleAsyncRequest(request({
+      method: 'GET',
+      path: `/api/v1/messaging/attachments/${attachment.id}/download`,
+      query: downloadQuery,
+      user: outsiderActor,
+    }));
+    assert.strictEqual(outsiderAttachmentRes.statusCode, 403);
+
+    const listRes = await restartedApp.handleAsyncRequest(request({
+      method: 'GET',
+      path: '/api/v1/messaging/conversations',
+      user: clientActor,
+    }));
+    assert.strictEqual(listRes.statusCode, 200);
+    assert.ok((listRes.body.data as any).conversations.some(
+      (conversation: any) => conversation.id === conversationId
+    ));
+
+    console.log('  ✅ [MSG-06] Conversations/messages restaurés, pièces jointes privées persistées et accès tiers rejeté.');
   }
 
   console.log('\n====================================================================');
-  console.log('🎉 TOUS LES TESTS NOTIFICATIONS ET MESSAGERIE (12/12) ONT RÉUSSI !');
+  console.log('🎉 TOUS LES TESTS NOTIFICATIONS ET MESSAGERIE (13/13) ONT RÉUSSI !');
   console.log('Système de communication multi-canaux & messagerie B2B 100% opérationnels.');
   console.log('====================================================================\n');
 }

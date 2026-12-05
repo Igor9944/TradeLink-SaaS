@@ -11,7 +11,7 @@ import type {
   OcrCorrectionLog,
 } from '../services/aiIntelligenceEngine';
 
-export type Locale = 'fr' | 'en' | 'ar';
+export type Locale = 'fr' | 'en' | 'ar' | 'es';
 export type ThemeMode = 'system' | 'light' | 'dark';
 
 export type UserRoleCode =
@@ -126,7 +126,9 @@ export interface KYCDocumentItem {
   uploadedAt: string;
   sha256: string;
   encryptionKeyId: string;
-  status: 'UPLOADED' | 'VALIDATED' | 'REJECTED' | 'COMPLEMENT_NEEDED';
+  status: 'UPLOADED' | 'VALIDATED' | 'REJECTED' | 'COMPLEMENT_NEEDED' | 'SUPERSEDED';
+  version?: number;
+  supersededAt?: string;
   rejectionComment?: string;
   mimeType?: string;
   fileSizeBytes?: number;
@@ -134,6 +136,11 @@ export interface KYCDocumentItem {
   ivHex?: string;
   authTagHex?: string;
   virusScanStatus?: 'CLEAN' | 'QUARANTINED';
+  storageObjectKey?: string;
+  wrappedDataKey?: string;
+  storageStatus?: 'PRIVATE_ENCRYPTED';
+  virusScanEngine?: string;
+  virusScannedAt?: string;
 }
 
 export interface KYCDecisionHistoryRecord {
@@ -184,6 +191,7 @@ export interface KYCPresignedUrlResponse {
 export interface KYCDossier {
   id: string;
   userId: string;
+  organizationId?: string;
   userName: string;
   companyName: string;
   actorType: 'CLIENT' | 'FOURNISSEUR' | 'TRANSPORTEUR';
@@ -196,6 +204,7 @@ export interface KYCDossier {
   submittedAt?: string;
   reviewedAt?: string;
   reviewedBy?: string;
+  assignedToUserId?: string;
   rejectionReason?: string;
   complementReason?: string;
   complementRequestedDocs?: string[];
@@ -236,6 +245,7 @@ export interface KYCDossier {
 
 export interface UserProfile {
   id: string;
+  organizationId?: string;
   email: string;
   phone: string;
   firstName: string;
@@ -262,10 +272,36 @@ export interface UserProfile {
 
 export type ProductStatus =
   | 'DRAFT'
+  | 'INCOMPLETE'
   | 'PENDING_REVIEW'
   | 'PUBLISHED'
+  | 'REJECTED'
   | 'ARCHIVED'
-  | 'SUSPENDED';
+  | 'SUSPENDED'
+  | 'EXPIRED';
+
+export type CatalogProductType = 'PRODUCT' | 'SERVICE';
+export type CatalogVisibility = 'PUBLIC' | 'PRIVATE';
+export type CategoryAttributeType =
+  | 'TEXT'
+  | 'NUMBER'
+  | 'SELECT'
+  | 'MULTI_SELECT'
+  | 'BOOLEAN'
+  | 'MEASUREMENT'
+  | 'RANGE'
+  | 'DATE';
+
+export interface ProductCategoryAttribute {
+  id: string;
+  key: string;
+  label: Record<Locale, string>;
+  type: CategoryAttributeType;
+  required?: boolean;
+  options?: string[];
+  unit?: string;
+  dependsOn?: { attributeId: string; value: string };
+}
 
 export interface ProductVariant {
   id: string;
@@ -302,6 +338,7 @@ export interface ProductTechnicalDocument {
 export interface ProductCategoryRecord {
   id: string;
   code: string;
+  slug?: string;
   name: Record<Locale, string>;
   description: Record<Locale, string>;
   parentCategoryId?: string;
@@ -309,20 +346,31 @@ export interface ProductCategoryRecord {
   imageUrl?: string;
   displayOrder: number;
   isActive: boolean;
+  allowedProductTypes?: CatalogProductType[];
+  attributes?: ProductCategoryAttribute[];
+  seoMetadata?: Record<string, string>;
   subcategories?: ProductCategoryRecord[];
 }
 
 export interface ProductItem {
   id: string;
   sku: string;
+  productType?: CatalogProductType;
   supplierId: string;
   supplierName: string;
+  organizationId?: string;
   category: string;
   categoryId?: string;
   subcategory?: string;
   subcategoryId?: string;
   name: Record<Locale, string>;
+  shortDescription?: Record<Locale, string>;
   description: Record<Locale, string>;
+  brand?: string;
+  manufacturer?: string;
+  tags?: string[];
+  attributes?: Record<string, string | number | boolean | string[]>;
+  visibility?: CatalogVisibility;
   unitPrice: string; // Decimal string
   currency: string;
   taxRate: string;
@@ -348,6 +396,8 @@ export interface ProductItem {
   status?: ProductStatus;
   isReported?: boolean;
   reportReason?: string;
+  publishedAt?: string;
+  expiresAt?: string;
   adminRejectionReason?: string;
   supplierCountry?: string;
   supplierRating?: number;
@@ -574,6 +624,7 @@ export interface OrderRecord {
   invoiceId?: string;
   invoiceNumber?: string;
   idempotencyKey?: string;
+  assignedUserIds?: string[];
   paymentStatus?: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' | 'REFUNDED';
   paidAmount?: string;
   paymentMethod?: string;
@@ -639,6 +690,7 @@ export interface QuoteRecord {
   orderId?: string;
   orderNumber?: string;
   negotiationHistory?: QuoteNegotiationRound[];
+  assignedUserIds?: string[];
 }
 
 export interface InvoiceRecord {
@@ -662,6 +714,7 @@ export interface InvoiceRecord {
   paymentIds?: string[];
   accountingEntryId?: string;
   accountingEntryNumber?: string;
+  assignedUserIds?: string[];
 }
 
 export type PaymentProvider =
@@ -707,6 +760,7 @@ export interface PaymentRecord {
   metadata?: Record<string, string>;
   createdAt: string;
   updatedAt?: string;
+  assignedUserIds?: string[];
 }
 
 export interface PaymentReceiptRecord {
@@ -843,20 +897,6 @@ export interface ShipmentAddressDetail {
   specialInstructions?: string;
 }
 
-export interface ShipmentGpsLocationRecord {
-  id: string;
-  shipmentId: string;
-  latitude: number;
-  longitude: number;
-  altitudeMeters?: number;
-  speedKmh?: number;
-  headingDeg?: number;
-  ambientTempCelsius?: number;
-  batteryLevelPct?: number;
-  addressDescription?: string;
-  recordedAt: string;
-}
-
 export type IncidentCategory =
   | 'COLD_CHAIN_BREACH'
   | 'VEHICLE_BREAKDOWN'
@@ -883,11 +923,6 @@ export interface IncidentRecord {
   reporterName?: string;
   category?: IncidentCategory;
   evidencePhotos?: string[];
-  gpsLocation?: {
-    latitude: number;
-    longitude: number;
-    address?: string;
-  };
   notificationsSent?: Array<{
     recipientId: string;
     recipientRole: UserRoleCode;
@@ -956,8 +991,7 @@ export interface ShipmentRecord {
     reassignedBy: string;
     reason: string;
   }>;
-  currentGpsLocation?: ShipmentGpsLocationRecord;
-  gpsHistory?: ShipmentGpsLocationRecord[];
+  assignedUserIds?: string[];
   podData?: {
     recipientFullName: string;
     recipientIdNumber?: string;
@@ -965,8 +999,6 @@ export interface ShipmentRecord {
     signedAt: string;
     digitalSignatureSvg: string;
     proofPhotoUri?: string;
-    deliveryLatitude?: number;
-    deliveryLongitude?: number;
     deliveryNotes?: string;
     certificationSha256?: string;
   };
@@ -1295,6 +1327,23 @@ export interface KMSKeyRecord {
   nextRotationAt: string;
 }
 
+export type AuditLogCategory =
+  | 'AUTHENTICATION'
+  | 'ACCOUNT'
+  | 'AUTHORIZATION'
+  | 'ORGANIZATION'
+  | 'KYC'
+  | 'MARKETPLACE'
+  | 'TRANSACTION'
+  | 'DOCUMENT'
+  | 'COMMUNICATION'
+  | 'AI'
+  | 'SECURITY'
+  | 'PLATFORM';
+
+export type AuditLogSeverity = 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL';
+export type AuditActorType = 'USER' | 'ADMIN' | 'SYSTEM' | 'AI_AGENT';
+
 export interface AuditLogRecord {
   id: string;
   timestamp: string;
@@ -1303,10 +1352,58 @@ export interface AuditLogRecord {
   action: string;
   targetType: string;
   targetId: string;
-  result: 'SUCCESS' | 'DENIED' | 'WARNING';
+  result: 'SUCCESS' | 'DENIED' | 'WARNING' | 'FAILURE' | 'PARTIAL';
   correlationId: string;
   ipAddress: string;
   details: string;
+  actorId?: string;
+  actorType?: AuditActorType;
+  organizationId?: string;
+  category?: AuditLogCategory;
+  severity?: AuditLogSeverity;
+  userAgent?: string;
+  beforeState?: Record<string, unknown> | null;
+  afterState?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AdminAuditEvent extends AuditLogRecord {
+  actorType: AuditActorType;
+  category: AuditLogCategory;
+  severity: AuditLogSeverity;
+  description: string;
+  requestId: string;
+}
+
+export interface AuditLogFilters {
+  page: number;
+  limit: number;
+  search?: string;
+  actorId?: string;
+  organizationId?: string;
+  actorRole?: UserRoleCode;
+  category?: AuditLogCategory;
+  severity?: AuditLogSeverity;
+  result?: AuditLogRecord['result'];
+  action?: string;
+  targetType?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface AuditLogSummary {
+  total: number;
+  last24Hours: number;
+  successfulLogins: number;
+  failedLogins: number;
+  denied: number;
+  critical: number;
+  adminActions: number;
+  uniqueActors: number;
+  activityByHour: { hour: string; count: number }[];
+  byCategory: Partial<Record<AuditLogCategory, number>>;
+  bySeverity: Partial<Record<AuditLogSeverity, number>>;
+  generatedAt: string;
 }
 
 export interface FloatingButtonItem {
@@ -1366,7 +1463,7 @@ export type {
 // TYPES MOTEUR CENTRAL DE TRADUCTION AUTOMATIQUE IA (FR / EN / AR)
 // ============================================================================
 
-export type SupportedLocale = 'fr' | 'en' | 'ar';
+export type SupportedLocale = 'fr' | 'en' | 'ar' | 'es';
 
 export type TranslationEntityType =
   | 'PRODUCT'

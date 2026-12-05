@@ -9,7 +9,7 @@
 // 2. [HARM-02] Workflow B2B 1 : Client -> Catalogue -> Panier -> Commande directe (Réservation stock)
 // 3. [HARM-03] Workflow B2B 2 : Client -> RFQ Devis -> Fournisseur Chiffrage -> Acceptation & Conversion
 // 4. [HARM-04] Workflow B2B 3 : Fournisseur -> Préparation -> Mission Logistique -> Assignation Transporteur
-// 5. [HARM-05] Workflow B2B 4 : Transporteur -> Télémétrie en Transit -> Confirmation de Livraison POD
+// 5. [HARM-05] Workflow B2B 4 : Transporteur -> Suivi événementiel -> Confirmation de Livraison POD
 // 6. [HARM-06] Workflow B2B 5 : Facturation -> Paiement Séquestre Stripe -> Rapprochement & Débit = Crédit
 // 7. [HARM-07] Espace Support B2B & Sécurité RBAC (Classification IA & Rejet mutations sensibles)
 // 8. [HARM-08] Matrice Habilitation Stricte Room Live (Client strictement interdit de création - 403)
@@ -57,11 +57,13 @@ export function createHarmonisationInitialDatabase(): DatabaseStateSnapshot {
         fr: 'Unité Frigorifique Industrielle 400L ATP/GDP',
         en: 'Industrial Refrigeration Unit 400L ATP/GDP',
         ar: 'وحدة تبريد صناعية 400 لتر معتمدة للمختبرات',
+        es: 'industrial refrigeration unit 400l atp/gdp',
       },
       description: {
         fr: 'Groupe frigorifique renforcé classe FRC avec télémétrie IoT intégrée',
         en: 'Reinforced class FRC cooling group with integrated IoT telemetry',
         ar: 'مجموعة تبريد معززة من فئة FRC مع نظام تتبع عن بعد',
+        es: 'reinparaced class frc cooling group with integrated iot telemetry',
       },
       unitPrice: '2500.00',
       currency: 'EUR',
@@ -86,11 +88,13 @@ export function createHarmonisationInitialDatabase(): DatabaseStateSnapshot {
         fr: 'Prototype Privé Non Référencé',
         en: 'Unpublished Private Prototype',
         ar: 'نموذج أولي خاص غير منشور',
+        es: 'unpublished private prototype',
       },
       description: {
         fr: 'Article interne réservé aux tests techniques',
         en: 'Internal item reserved for technical evaluation',
         ar: 'عنصر داخلي مخصص للاختبارات الفنية',
+        es: 'internal item reserved para technical evaluation',
       },
       unitPrice: '99000.00',
       currency: 'EUR',
@@ -369,7 +373,7 @@ export function runFinalHarmonisationTests(): { passed: number; results: string[
   results.push('✓ [HARM-04] Workflow Métier 3 : Fournisseur -> Conditionnement -> Mission Logistique créée & Transporteur assigné');
 
   // ==========================================================================
-  // [HARM-05] Workflow B2B 4 : Transporteur -> Télémétrie Transit -> POD Livraison
+  // [HARM-05] Workflow B2B 4 : Transporteur -> Suivi événementiel -> POD Livraison
   // ==========================================================================
   // Transporteur accepte la mission
   const missionAcceptRes = makeReq({
@@ -421,8 +425,6 @@ export function runFinalHarmonisationTests(): { passed: number; results: string[
       recipientIdNumber: 'CNI-MA-889922',
       signedAt: '2026-11-24 14:30',
       digitalSignatureSvg: '<svg viewBox="0 0 100 50"><path d="M10 20 Q 30 5, 50 25 T 90 20" stroke="blue"/></svg>',
-      deliveryLatitude: 33.5731,
-      deliveryLongitude: -7.5898,
       deliveryNotes: '5 unités frigorifiques réceptionnées conformes sous température dirigée.',
     },
   });
@@ -430,7 +432,7 @@ export function runFinalHarmonisationTests(): { passed: number; results: string[
   assert((podRes.body.data as any).updatedShipment.status === 'DELIVERED', 'Expédition passée en DELIVERED');
   assert((podRes.body.data as any).updatedOrder.status === 'DELIVERED', 'Commande synchronisée en DELIVERED');
   passed++;
-  results.push('✓ [HARM-05] Workflow Métier 4 : Transporteur -> Télémétrie en Transit -> Confirmation de Livraison POD certifiée');
+  results.push('✓ [HARM-05] Workflow Métier 4 : Transporteur -> Suivi événementiel -> Confirmation de Livraison POD certifiée');
 
   // ==========================================================================
   // [HARM-06] Workflow B2B 5 : Facturation -> Paiement Stripe Escrow -> Comptabilité
@@ -640,8 +642,8 @@ export function runFinalHarmonisationTests(): { passed: number; results: string[
     }
   }
   assert(
-    fifthFailureStatus === 429 && fifthFailureCode === 'AUTH_ACCOUNT_LOCKED_BRUTE_FORCE',
-    'Attaque par force brute bloquée avec code 429 AUTH_ACCOUNT_LOCKED_BRUTE_FORCE après 5 tentatives'
+    fifthFailureStatus === 429 && fifthFailureCode === 'AUTH_SOURCE_RATE_LIMITED',
+    `Attaque par source non vérifiée limitée après trois tentatives avec code 429 AUTH_SOURCE_RATE_LIMITED (reçu ${fifthFailureStatus}/${fifthFailureCode})`
   );
   passed++;
   results.push('✓ [HARM-09] Sécurité : Single Active Session (Révocation concurrente) & Verrouillage Anti-Brute Force certifiés');

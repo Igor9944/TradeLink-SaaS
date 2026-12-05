@@ -5,7 +5,7 @@
 // - Machine d'états de livraison contrôlée côté serveur (blocage des sauts illégaux)
 // - Documents de transport internationaux certifiés (CMR international, EUR.1)
 // - Preuve de livraison (POD) certifiée avec signature électronique et synchronisation
-// - Incidents de transport avec gravité & Traçabilité géolocalisée (Waypoints carte)
+// - Incidents de transport avec gravité & Suivi événementiel des expéditions
 // ============================================================================
 
 import { TradeLinkRepositoryStore } from '../repositories/domain.repositories';
@@ -296,8 +296,6 @@ export function runLogisticsWorkflowTests(): { passed: number; results: string[]
       recipientIdNumber: 'CNI-FR-88992201',
       signedAt: '2026-11-20 16:30',
       digitalSignatureSvg: '<svg viewBox="0 0 100 50"><path d="M10 20 Q 30 5, 50 25 T 90 20" stroke="blue"/></svg>',
-      deliveryLatitude: 48.7497,
-      deliveryLongitude: 2.3556,
       deliveryNotes: '300 palettes réceptionnées intactes, enregistreur de température contrôlé conforme à +3.8°C.',
     },
   });
@@ -315,7 +313,7 @@ export function runLogisticsWorkflowTests(): { passed: number; results: string[]
   );
 
   // ==========================================================================
-  // [LOG-07] Incidents de transport & Tableau de bord géolocalisé (Waypoints)
+  // [LOG-07] Incidents de transport & suivi événementiel
   // ==========================================================================
   // 1. Déclaration d'incident logistique
   const incidentRes = makeReq({
@@ -332,18 +330,21 @@ export function runLogisticsWorkflowTests(): { passed: number; results: string[]
   assert(incidentRes.statusCode === 201, 'Déclaration incident logistique validée en 201');
   assert(incidentRes.body.data.status === 'OPEN', 'Statut incident = OPEN');
 
-  // 2. Vérification des waypoints géolocalisés pour la carte interactive
+  // 2. Vérification de la chronologie sans données géographiques
   const trackingRes = makeReq({
     method: 'GET',
     path: `/api/v1/logistics/shipments/${shipment.id}/tracking`,
     user: clientUser,
   });
-  assert(trackingRes.statusCode === 200, 'Suivi tracking géolocalisé retourne 200');
-  assert(trackingRes.body.data.hasGeoCoordinates === true, 'Coordonnées GPS réelles présentes pour la carte');
-  assert(trackingRes.body.data.waypoints.length >= 2, 'Étapes portuaires et douanières présentes dans l’itinéraire');
+  assert(trackingRes.statusCode === 200, 'Suivi événementiel retourne 200');
+  assert(Array.isArray(trackingRes.body.data.events), 'La chronologie des événements est disponible');
+  assert(
+    !('waypoints' in trackingRes.body.data) && !('hasGeoCoordinates' in trackingRes.body.data),
+    'Aucune donnée géographique ou carte n’est exposée'
+  );
   passed++;
   results.push(
-    `✓ [LOG-07] Déclaration d’incident logistique & Itinéraire géolocalisé pour carte interactive validés`
+    `✓ [LOG-07] Déclaration d'incident logistique & suivi événementiel validés`
   );
 
   return { passed, results };

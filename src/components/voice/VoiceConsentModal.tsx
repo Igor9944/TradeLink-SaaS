@@ -79,6 +79,28 @@ export const VoiceConsentModal: React.FC<VoiceConsentModalProps> = ({
       acceptBtn: 'Authorize and start dictating',
       rejectBtn: 'Decline',
     },
+    es: {
+      title: 'Autorización de Dictado por Voz TRADELINK',
+      subtitle: 'Cumplimiento estricto GDPR (UE) y CNDP (Marruecos)',
+      intro:
+        'Para permitirle dictar formularios, descripciones de productos, mensajes y solicitudes, TRADELINK solicita su consentimiento explícito para acceder al micrófono.',
+      points: [
+        {
+          title: 'Cero Retención de Audio',
+          desc: 'Ninguna grabación de voz se almacena en nuestros servidores. Los flujos de audio se procesan en memoria RAM efímera y se destruyen inmediatamente tras la transcripción.',
+        },
+        {
+          title: 'Salvaguardia de 60 Segundos',
+          desc: 'Toda sesión de dictado está estrictamente limitada a 60 segundos máximos con corte automático del micrófono.',
+        },
+        {
+          title: 'Transmisión Cifrada y Segura',
+          desc: 'Las transmisiones se realizan exclusivamente a través de canales TLS 1.3 cifrados con tokens de autenticación seguros.',
+        },
+      ],
+      acceptBtn: 'Autorizar y empezar a dictar',
+      rejectBtn: 'Rechazar',
+    },
     ar: {
       title: 'ترخيص الإملاء الصوتي لمنصة TRADELINK',
       subtitle: 'امتثال تام لمعايير حماية المعطيات الشخصية (CNDP / GDPR)',

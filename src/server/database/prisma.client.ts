@@ -13,6 +13,22 @@ import { PrismaClient } from '@prisma/client';
 import { PGlite } from '@electric-sql/pglite';
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
 import type { DatabaseStateSnapshot } from '../repositories/domain.repositories';
+import type { EncryptedAuthState } from '../../services/securityCrypto';
+import type {
+  ConversationMessageRecord,
+  ConversationRecord,
+  MessageAttachment,
+} from '../../types';
+
+function decodeMessagingJson<T>(value: unknown): T {
+  if (typeof value === 'string') {
+    return JSON.parse(value) as T;
+  }
+  if (value && typeof value === 'object') {
+    return value as T;
+  }
+  throw new Error('MESSAGING_PERSISTENCE_INVALID_JSON');
+}
 
 export interface PostgresHealthReport {
   status: 'UP' | 'DOWN';
@@ -30,6 +46,7 @@ export class TradeLinkPostgresManager {
   private static externalPostgresConnected = false;
   private static externalPostgresInitialized = false;
   private static lastExternalError: string | null = null;
+  private static authStateQueue: Promise<void> = Promise.resolve();
   private static defaultSnapshotFilePath = path.join(process.cwd(), 'dist', '.tradelink-pg16-persistent-state.json');
 
   /**
@@ -212,6 +229,263 @@ export class TradeLinkPostgresManager {
     }
   }
 
+  public static async saveMessagingBundle(
+    conversation: ConversationRecord,
+    messages: ConversationMessageRecord[]
+  ): Promise<void> {
+    const write = async (
+      execute: (sql: string, ...params: unknown[]) => Promise<unknown>
+    ): Promise<void> => {
+      await execute(
+        `INSERT INTO "Conversation" ("id", "participantIds", "conversationData", "createdAt", "updatedAt")
+         VALUES ($1, $2::TEXT[], $3::JSONB, $4, $5)
+         ON CONFLICT ("id") DO UPDATE SET
+           "participantIds" = EXCLUDED."participantIds",
+           "conversationData" = EXCLUDED."conversationData",
+           "updatedAt" = EXCLUDED."updatedAt"`,
+        conversation.id,
+        conversation.participantIds,
+        JSON.stringify(conversation),
+        conversation.createdAt,
+        conversation.updatedAt
+      );
+
+      for (const message of messages) {
+        await execute(
+          `INSERT INTO "ConversationMessage" ("id", "conversationId", "senderId", "messageData", "createdAt")
+           VALUES ($1, $2, $3, $4::JSONB, $5)
+           ON CONFLICT ("id") DO UPDATE SET
+             "conversationId" = EXCLUDED."conversationId",
+             "senderId" = EXCLUDED."senderId",
+             "messageData" = EXCLUDED."messageData"`,
+          message.id,
+          message.conversationId,
+          message.senderId,
+          JSON.stringify(message),
+          message.createdAt
+        );
+      }
+    };
+
+    this.assertDatabaseAvailable();
+    if (this.externalPostgresConnected && this.prismaInstance) {
+      await this.prismaInstance.$transaction((transaction) =>
+        write((sql, ...params) => transaction.$executeRawUnsafe(sql, ...params))
+      );
+      return;
+    }
+
+    await this.executeSqlTransaction((pg) =>
+      write((sql, ...params) => pg.query(sql, params).then(() => undefined))
+    );
+  }
+
+  public static async loadMessagingBundlesForUser(
+    userId: string
+  ): Promise<Array<{ conversation: ConversationRecord; messages: ConversationMessageRecord[] }>> {
+    const sql = `
+      SELECT c."conversationData", m."messageData"
+      FROM "Conversation" c
+      LEFT JOIN "ConversationMessage" m ON m."conversationId" = c."id"
+      WHERE c."participantIds" @> ARRAY[$1]::TEXT[]
+      ORDER BY c."updatedAt" DESC, m."createdAt" ASC
+    `;
+    let rows: Array<{ conversationData: unknown; messageData: unknown | null }>;
+    this.assertDatabaseAvailable();
+    if (this.externalPostgresConnected && this.prismaInstance) {
+      rows = await this.prismaInstance.$queryRawUnsafe(sql, userId);
+    } else {
+      const pg = await this.getOrInitPostgres16Engine();
+      const result = await pg.query<{ conversationData: unknown; messageData: unknown | null }>(
+        sql,
+        [userId]
+      );
+      rows = result.rows;
+    }
+
+    const bundles = new Map<string, { conversation: ConversationRecord; messages: ConversationMessageRecord[] }>();
+    for (const row of rows) {
+      const conversation = decodeMessagingJson<ConversationRecord>(row.conversationData);
+      let bundle = bundles.get(conversation.id);
+      if (!bundle) {
+        bundle = { conversation, messages: [] };
+        bundles.set(conversation.id, bundle);
+      }
+      if (row.messageData !== null) {
+        bundle.messages.push(decodeMessagingJson<ConversationMessageRecord>(row.messageData));
+      }
+    }
+    return Array.from(bundles.values());
+  }
+
+  public static async loadMessagingBundle(
+    conversationId: string
+  ): Promise<{ conversation: ConversationRecord; messages: ConversationMessageRecord[] } | null> {
+    const sql = `
+      SELECT c."conversationData", m."messageData"
+      FROM "Conversation" c
+      LEFT JOIN "ConversationMessage" m ON m."conversationId" = c."id"
+      WHERE c."id" = $1
+      ORDER BY m."createdAt" ASC
+    `;
+    let rows: Array<{ conversationData: unknown; messageData: unknown | null }>;
+    this.assertDatabaseAvailable();
+    if (this.externalPostgresConnected && this.prismaInstance) {
+      rows = await this.prismaInstance.$queryRawUnsafe(sql, conversationId);
+    } else {
+      const pg = await this.getOrInitPostgres16Engine();
+      const result = await pg.query<{ conversationData: unknown; messageData: unknown | null }>(
+        sql,
+        [conversationId]
+      );
+      rows = result.rows;
+    }
+    if (rows.length === 0) return null;
+
+    return {
+      conversation: decodeMessagingJson<ConversationRecord>(rows[0].conversationData),
+      messages: rows.flatMap((row) =>
+        row.messageData === null
+          ? []
+          : [decodeMessagingJson<ConversationMessageRecord>(row.messageData)]
+      ),
+    };
+  }
+
+  public static async saveMessagingAttachment(
+    conversationId: string,
+    attachment: MessageAttachment
+  ): Promise<void> {
+    const sql = `
+      INSERT INTO "MessageAttachmentObject"
+        ("id", "conversationId", "storageKey", "attachmentData", "createdAt", "updatedAt")
+      VALUES ($1, $2, $3, $4::JSONB, NOW(), NOW())
+      ON CONFLICT ("id") DO UPDATE SET
+        "conversationId" = EXCLUDED."conversationId",
+        "storageKey" = EXCLUDED."storageKey",
+        "attachmentData" = EXCLUDED."attachmentData",
+        "updatedAt" = NOW()
+    `;
+    this.assertDatabaseAvailable();
+    if (this.externalPostgresConnected && this.prismaInstance) {
+      await this.prismaInstance.$executeRawUnsafe(
+        sql,
+        attachment.id,
+        conversationId,
+        attachment.storageKey,
+        JSON.stringify(attachment)
+      );
+      return;
+    }
+
+    const pg = await this.getOrInitPostgres16Engine();
+    await pg.query(sql, [
+      attachment.id,
+      conversationId,
+      attachment.storageKey,
+      JSON.stringify(attachment),
+    ]);
+  }
+
+  public static async loadMessagingAttachment(
+    attachmentId: string
+  ): Promise<{ conversationId: string; attachment: MessageAttachment } | null> {
+    const sql = `
+      SELECT "conversationId", "attachmentData"
+      FROM "MessageAttachmentObject"
+      WHERE "id" = $1
+      LIMIT 1
+    `;
+    this.assertDatabaseAvailable();
+    let rows: Array<{ conversationId: string; attachmentData: unknown }>;
+    if (this.externalPostgresConnected && this.prismaInstance) {
+      rows = await this.prismaInstance.$queryRawUnsafe(sql, attachmentId);
+    } else {
+      const pg = await this.getOrInitPostgres16Engine();
+      const result = await pg.query<{ conversationId: string; attachmentData: unknown }>(
+        sql,
+        [attachmentId]
+      );
+      rows = result.rows;
+    }
+    if (rows.length === 0) return null;
+    return {
+      conversationId: rows[0].conversationId,
+      attachment: decodeMessagingJson<MessageAttachment>(rows[0].attachmentData),
+    };
+  }
+
+  public static async transactAuthStateSnapshot<T>(
+    work: (current: EncryptedAuthState | null) => Promise<{ next: EncryptedAuthState; result: T }>
+  ): Promise<T> {
+    let release!: () => void;
+    const previous = this.authStateQueue;
+    this.authStateQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+
+    try {
+      if (this.externalPostgresConnected && this.prismaInstance) {
+        return await this.prismaInstance.$transaction(async (transaction) => {
+          await transaction.$executeRawUnsafe(
+            `INSERT INTO "AuthStateSnapshot" ("id", "encryptedPayload", "nonce", "authTag", "updatedAt")
+             VALUES ('global', '', '', '', NOW())
+             ON CONFLICT ("id") DO NOTHING`
+          );
+          const rows = await transaction.$queryRawUnsafe<
+            Array<{ ciphertext: string; nonce: string; authTag: string }>
+          >(
+            `SELECT "encryptedPayload" AS "ciphertext", "nonce", "authTag"
+             FROM "AuthStateSnapshot" WHERE "id" = 'global' FOR UPDATE`
+          );
+          const current = rows[0]?.ciphertext
+            ? { ciphertext: rows[0].ciphertext, nonce: rows[0].nonce, authTag: rows[0].authTag }
+            : null;
+          const { next, result } = await work(current);
+          await transaction.$executeRawUnsafe(
+            `UPDATE "AuthStateSnapshot"
+             SET "encryptedPayload" = $1, "nonce" = $2, "authTag" = $3, "updatedAt" = NOW()
+             WHERE "id" = 'global'`,
+            next.ciphertext,
+            next.nonce,
+            next.authTag
+          );
+          return result;
+        });
+      }
+
+      return await this.executeSqlTransaction(async (pg) => {
+        await pg.query(
+          `INSERT INTO "AuthStateSnapshot" ("id", "encryptedPayload", "nonce", "authTag", "updatedAt")
+           VALUES ('global', '', '', '', NOW())
+           ON CONFLICT ("id") DO NOTHING`
+        );
+        const rows = await pg.query<{ ciphertext: string; nonce: string; authTag: string }>(
+          `SELECT "encryptedPayload" AS "ciphertext", "nonce", "authTag"
+           FROM "AuthStateSnapshot" WHERE "id" = 'global' FOR UPDATE`
+        );
+        const current = rows.rows[0]?.ciphertext
+          ? {
+              ciphertext: rows.rows[0].ciphertext,
+              nonce: rows.rows[0].nonce,
+              authTag: rows.rows[0].authTag,
+            }
+          : null;
+        const { next, result } = await work(current);
+        await pg.query(
+          `UPDATE "AuthStateSnapshot"
+           SET "encryptedPayload" = $1, "nonce" = $2, "authTag" = $3, "updatedAt" = NOW()
+           WHERE "id" = 'global'`,
+          [next.ciphertext, next.nonce, next.authTag]
+        );
+        return result;
+      });
+    } finally {
+      release();
+    }
+  }
+
   /**
    * Synchronise un snapshot métier complet dans les tables relationnelles PostgreSQL 16
    * (User, Role, Client, Supplier, Carrier, KYC, Product, StockMovement, Order, Quote,
@@ -353,9 +627,9 @@ export class TradeLinkPostgresManager {
           [userId, kycOrgId, `${userId}@tradelink.ma`, kyc.companyName, kyc.companyName]
         );
         await pg.query(
-          `INSERT INTO "KYC" ("id", "organizationId", "userId", "actorType", "jurisdiction", "status", "deadlineAt", "rejectionReason", "updatedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP + INTERVAL '7 days', $7, CURRENT_TIMESTAMP)
-           ON CONFLICT ("id") DO UPDATE SET "organizationId" = EXCLUDED."organizationId", "status" = EXCLUDED."status", "rejectionReason" = EXCLUDED."rejectionReason", "updatedAt" = CURRENT_TIMESTAMP;`,
+          `INSERT INTO "KYC" ("id", "organizationId", "userId", "actorType", "jurisdiction", "status", "deadlineAt", "rejectionReason", "assignedToUserId", "updatedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP + INTERVAL '7 days', $7, $8, CURRENT_TIMESTAMP)
+           ON CONFLICT ("id") DO UPDATE SET "organizationId" = EXCLUDED."organizationId", "status" = EXCLUDED."status", "rejectionReason" = EXCLUDED."rejectionReason", "assignedToUserId" = EXCLUDED."assignedToUserId", "updatedAt" = CURRENT_TIMESTAMP;`,
           [
             kyc.id,
             kycOrgId,
@@ -364,6 +638,7 @@ export class TradeLinkPostgresManager {
             kyc.jurisdiction || 'MA',
             kyc.status,
             kyc.rejectionReason ?? null,
+            kyc.assignedToUserId ?? null,
           ]
         );
         totalRows += 1;
@@ -456,24 +731,34 @@ export class TradeLinkPostgresManager {
       }
 
       // 6. Journaux d'Audit (AuditLog)
-      for (const aud of snapshot.auditLogs.slice(0, 100)) {
+      for (const aud of snapshot.auditLogs) {
         const audWithOrg = aud as typeof aud & { organizationId?: string };
         const audOrgId = await ensureOrgExists(audWithOrg.organizationId ?? null);
         await pg.query(
-          `INSERT INTO "AuditLog" ("id", "organizationId", "actorRole", "action", "targetType", "targetId", "result", "correlationId", "ipAddress", "metadataJson")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          `INSERT INTO "AuditLog" ("id", "organizationId", "actorId", "actorRole", "action", "targetType", "targetId", "result", "correlationId", "ipAddress", "metadataJson")
+           VALUES ($1, $2, (SELECT "id" FROM "User" WHERE "id" = $3), $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT ("id") DO NOTHING;`,
           [
             aud.id,
             audOrgId,
+            aud.actorId ?? null,
             aud.actorRole || 'SYSTEM',
             aud.action,
             aud.targetType || 'System',
             aud.targetId || 'N/A',
             aud.result || 'SUCCESS',
             aud.correlationId || 'corr-pg-sync',
-            aud.ipAddress || '127.0.0.1',
-            JSON.stringify({ actorName: aud.actorName, details: aud.details }),
+            aud.ipAddress || 'NOT_COLLECTED',
+            JSON.stringify({
+              actorName: aud.actorName,
+              actorType: aud.actorType,
+              category: aud.category,
+              severity: aud.severity,
+              details: aud.details,
+              userAgent: aud.userAgent,
+              beforeState: aud.beforeState,
+              afterState: aud.afterState,
+            }),
           ]
         );
         totalRows += 1;

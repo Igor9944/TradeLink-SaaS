@@ -19,6 +19,15 @@ import {
   UserRoleCode,
 } from '../types';
 import { SUPPORTED_AI_MODELS } from './aiIntelligenceEngine';
+import {
+  GeminiAiService,
+  GeminiModelId,
+  redactGeminiSensitiveData,
+} from './geminiAiService';
+
+export function redactCopilotSensitiveData(text: string): string {
+  return redactGeminiSensitiveData(text).sanitized;
+}
 
 // ============================================================================
 // 1. BASE DE CONNAISSANCES RAG AUGMENTÉE & MULTI-RÔLE
@@ -90,6 +99,67 @@ export const COPILOT_RAG_KNOWLEDGE_BASE: ExtendedRagSource[] = [
     keywords: ['marge', 'marges', 'cout de revient', 'grossiste', 'accord confidentiel', 'taux de marque'],
   },
 
+  // 2b. KYC — ASSISTANT IA DOSSIER KYC
+  {
+    id: 'RAG-KYC-01',
+    category: 'KYC',
+    domain: 'KYC',
+    title: 'Guide Complet Dossier KYC TradeLink (J+7)',
+    referenceId: 'KYC-GUIDE-J7',
+    snippet: 'Le dossier KYC doit être soumis dans les 7 jours calendaires suivant l\'inscription. Documents requis (MA) : RIB professionnel, Patente fiscale (RC), CIN du dirigeant, Statuts de la société. Des relances automatiques sont envoyées aux J+1, J+3, J+5, J+6. Sans validation au J+7, le compte est suspendu automatiquement.',
+    confidence: 0.99,
+    accessRoles: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN'],
+    keywords: ['kyc', 'dossier', 'documents', 'verification', 'conformite', 'identite', 'piece', 'patente', 'statuts', 'rib', 'cin', 'j7', 'delai', 'soumettre'],
+  },
+  {
+    id: 'RAG-KYC-02',
+    category: 'KYC',
+    domain: 'KYC',
+    title: 'Validation KYC & Décisions Administratives',
+    referenceId: 'KYC-ADMIN-VALIDATION',
+    snippet: 'L\'admin peut valider, rejeter (avec motif obligatoire) ou demander un complément documentaire. Un dossier rejeté peut être re-soumis après correction dans la fenêtre active. La décision est tracée dans KYCDecisionHistory avec l\'identité de l\'admin validateur.',
+    confidence: 0.97,
+    accessRoles: ['ADMIN', 'SUPPORT'],
+    keywords: ['valider kyc', 'rejeter kyc', 'complement', 'decision', 'motif rejet', 'resoumission', 'admin kyc'],
+  },
+
+  // 2c. SUPPORT HELPDESK — ASSISTANT IA SUPPORT
+  {
+    id: 'RAG-SUPP-HLPD-01',
+    category: 'SUPPORT',
+    domain: 'SUPPORT',
+    title: 'Gestion des Tickets de Support TradeLink',
+    referenceId: 'SUPPORT-TICKET-GUIDE',
+    snippet: 'Les agents support traitent les tickets via /support/tickets. Chaque ticket possède : priorité (LOW/MEDIUM/HIGH/CRITICAL), catégorie (TECHNICAL/BILLING/KYC/LOGISTIC/OTHER), statut (OPEN/IN_PROGRESS/ESCALATED/RESOLVED/CLOSED). Les tickets CRITICAL doivent être escaladés dans les 15 minutes. Réponse initiale obligatoire sous 2 heures.',
+    confidence: 0.98,
+    accessRoles: ['SUPPORT', 'ADMIN'],
+    keywords: ['ticket', 'escalader', 'priorite', 'resoudre', 'fermer', 'repondre', 'sla', 'delai', 'support', 'helpdesk', 'client insatisfait'],
+  },
+  {
+    id: 'RAG-SUPP-HLPD-02',
+    category: 'SUPPORT',
+    domain: 'SUPPORT',
+    title: 'Base de Connaissances & Réponses Types',
+    referenceId: 'SUPPORT-KB-RESPONSES',
+    snippet: 'La base de connaissances propose des réponses types pour les situations courantes : problème de connexion (vérifier email vérifié + tentatives de connexion), retard de livraison (consulter /transporteur/expeditions), facture en litige (créer un litige dans /admin/commercial). Pour les comptes gelés, demander à l\'admin d\'utiliser /admin/security/frozen.',
+    confidence: 0.96,
+    accessRoles: ['SUPPORT', 'ADMIN'],
+    keywords: ['reponse type', 'faq', 'base connaissance', 'connexion bloquee', 'compte gele', 'facture litige', 'retard', 'probleme technique'],
+  },
+
+  // 2d. ROOM LIVE — ASSISTANT IA RÉUNION
+  {
+    id: 'RAG-ROOM-01',
+    category: 'NAVIGATION',
+    domain: 'SYSTEM',
+    title: 'Room Live Google Meet V2 — Création et Gestion de Réunions',
+    referenceId: 'ROOM-LIVE-V2-GUIDE',
+    snippet: 'TradeLink Room Live V2 intègre Google Meet REST API v2. Pour créer une réunion : connecter son compte Google via /room-live/google-settings, puis utiliser le tableau de bord Room Live. Les réunions peuvent être BUSINESS_MEETING, NEGOTIATION, PRODUCT_PRESENTATION. Les invitations sont envoyées par email aux participants TradeLink. Les artefacts (enregistrements, transcriptions) sont synchronisés après la réunion.',
+    confidence: 0.97,
+    accessRoles: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'SUPPORT', 'ADMIN'],
+    keywords: ['reunion', 'room live', 'google meet', 'visioconference', 'invitation', 'enregistrement', 'transcription', 'planifier'],
+  },
+
   // 3. FOURNISSEUR & GESTION DES STOCKS
   {
     id: 'RAG-SUPP-01',
@@ -108,9 +178,9 @@ export const COPILOT_RAG_KNOWLEDGE_BASE: ExtendedRagSource[] = [
     id: 'RAG-LOG-01',
     category: 'LOGISTICS',
     domain: 'LOGISTICS',
-    title: 'Missions de Transport, Lettre de Voiture CMR & Suivi Temps Réel',
+    title: 'Missions de transport, lettre CMR & suivi événementiel',
     referenceId: 'LOG-CMR-MISSION-DISPATCH',
-    snippet: 'Les transporteurs consultent les missions assignées sur /transporteur/missions. La prise en charge génère une CMR internationale chiffrée. Le suivi en temps réel inclut statut d’expédition, géolocalisation et alertes d’étape.',
+    snippet: 'Les transporteurs consultent les missions assignées sur /transporteur/missions. La prise en charge génère une CMR internationale. Le suivi repose sur les événements et les statuts enregistrés pour l’expédition.',
     confidence: 0.98,
     accessRoles: ['TRANSPORTEUR', 'ADMIN', 'FOURNISSEUR', 'CLIENT'],
     keywords: ['mission', 'transport', 'cmr', 'expedition', 'livraison', 'chauffeur', 'vehicule', 'colis', 'trajet', 'itineraire'],
@@ -119,9 +189,9 @@ export const COPILOT_RAG_KNOWLEDGE_BASE: ExtendedRagSource[] = [
     id: 'RAG-LOG-02',
     category: 'LOGISTICS',
     domain: 'LOGISTICS',
-    title: 'Chaîne du Froid (-25°C à +8°C), Normes GDP & Incidents',
+    title: 'Documents de chaîne du froid, normes GDP & incidents',
     referenceId: 'LOG-COLDCHAIN-GDP-INCIDENT',
-    snippet: 'Les conteneurs certifiés ColdChain sont monitorés par IoT. En cas de dépassement thermique ou retard logistique, le transporteur déclare un incident motivé avec justificatifs photos et horodatage.',
+    snippet: 'Les certificats et relevés de température fournis peuvent être rattachés aux documents d’une expédition. Les dépassements ou retards signalés par les acteurs sont enregistrés comme incidents avec justificatifs et horodatage.',
     confidence: 0.97,
     accessRoles: ['TRANSPORTEUR', 'ADMIN', 'FOURNISSEUR'],
     keywords: ['chaine du froid', 'temperature', 'gdp', 'incident', 'retard', 'panne', 'avarie', 'anomalie'],
@@ -317,6 +387,13 @@ export function searchCopilotRagKnowledge(params: {
       if (params.currentPath.includes('calcul') && doc.category === 'FINANCE') return true;
       if (params.currentPath.includes('missions') && doc.category === 'LOGISTICS') return true;
       if (params.currentPath.includes('kyc') && doc.category === 'KYC') return true;
+      if (params.currentPath.includes('tickets') && doc.category === 'SUPPORT') return true;
+      if (params.currentPath.includes('support') && doc.category === 'SUPPORT') return true;
+      if (params.currentPath.includes('room-live') && doc.category === 'NAVIGATION' && doc.id.startsWith('RAG-ROOM')) return true;
+      if (params.currentPath.includes('stocks') && doc.category === 'COMMERCIAL' && doc.id.startsWith('RAG-SUPP')) return true;
+      if (params.currentPath.includes('expedition') && doc.category === 'LOGISTICS') return true;
+      if (params.currentPath.includes('facture') && doc.category === 'FINANCE') return true;
+      if (params.currentPath.includes('dashboard') && doc.category === 'NAVIGATION') return true;
     }
     return words.some((word) => docText.includes(word));
   });
@@ -421,6 +498,55 @@ export function detectAssistedAction(params: {
         incoterm: 'CIP Casablanca Port',
       },
       requiresConfirmation: true,
+      isCritical: false,
+      status: 'PENDING',
+    };
+  }
+
+  // 3b. Action : Création de ticket support
+  const isSupportTicket =
+    (params.userRole === 'SUPPORT' || params.userRole === 'ADMIN') &&
+    (q.includes('creer ticket') || q.includes('nouveau ticket') || q.includes('ouvrir ticket') ||
+     q.includes('signaler un probleme') || q.includes('escalader'));
+
+  if (isSupportTicket) {
+    return {
+      id: `act-ticket-${Date.now()}`,
+      type: 'NAVIGATE',
+      title: 'Créer un Ticket de Support',
+      description: 'Redirection vers le formulaire de création de ticket avec préremplissage.',
+      targetPath: '/support/tickets',
+      payload: { action: 'new_ticket', path: '/support/tickets' },
+      requiresConfirmation: false,
+      isCritical: false,
+      status: 'PENDING',
+    };
+  }
+
+  // 3c. Action : Lancer une réunion Room Live
+  const isRoomLive =
+    (q.includes('creer reunion') || q.includes('lancer reunion') || q.includes('room live') ||
+     q.includes('google meet') || q.includes('visioconference') || q.includes('planifier reunion'));
+
+  if (isRoomLive) {
+    const path =
+      params.userRole === 'ADMIN'
+        ? '/admin/room-live'
+        : params.userRole === 'FOURNISSEUR'
+        ? '/fournisseur/room-live'
+        : params.userRole === 'CLIENT'
+        ? '/client/room-live'
+        : params.userRole === 'SUPPORT'
+        ? '/support/room-live'
+        : '/room-live';
+    return {
+      id: `act-room-${Date.now()}`,
+      type: 'NAVIGATE',
+      title: 'Créer une Réunion Room Live',
+      description: 'Lancement d\'une visioconférence Google Meet via TradeLink Room Live V2.',
+      targetPath: path,
+      payload: { path },
+      requiresConfirmation: false,
       isCritical: false,
       status: 'PENDING',
     };
@@ -546,10 +672,12 @@ export function generateCopilotAnswer(params: {
   const model = SUPPORTED_AI_MODELS.find((m) => m.id === params.modelId) || SUPPORTED_AI_MODELS[0];
   const locale = params.locale || 'fr';
   const company = params.companyName || 'TradeLink Entreprise';
+  const safeQuery = redactCopilotSensitiveData(params.query);
+  const safeAttachments = params.attachmentSummaries?.map((s) => redactCopilotSensitiveData(s));
 
-  // 1. Vérification du cache SHA-256
+  // 1. Vérification du cache SHA-256 (sur requête assainie)
   const cacheKey = generateCopilotQueryCacheKey({
-    query: params.query,
+    query: safeQuery,
     role: params.userRole,
     path: params.currentPath,
     locale,
@@ -570,14 +698,14 @@ export function generateCopilotAnswer(params: {
 
   // 2. Recherche RAG avec filtrage strict RBAC
   const { sources, isRestrictedAttempt } = searchCopilotRagKnowledge({
-    query: params.query,
+    query: safeQuery,
     userRole: params.userRole,
     currentPath: params.currentPath,
   });
 
   // 3. Détection d'action assistée ou d'opération sensible bloquée
   const assistedAction = detectAssistedAction({
-    query: params.query,
+    query: safeQuery,
     userRole: params.userRole,
     currentPath: params.currentPath,
     locale,
@@ -630,21 +758,22 @@ ${contextRoleInfo}
 - Statut : Données validées et synchronisées avec TRADELINK V6.0.`;
 
     // Concaténer la synthèse des pièces jointes si présente
-    if (params.attachmentSummaries && params.attachmentSummaries.length > 0) {
-      responseText += `\n\n📎 **Synthèse des pièces jointes analysées** :\n${params.attachmentSummaries.join('\n')}`;
+    if (safeAttachments && safeAttachments.length > 0) {
+      responseText += `\n\n📎 **Synthèse des pièces jointes analysées** :\n${safeAttachments.join('\n')}`;
     }
   }
-  // Cas D : Réponse contextuelle par défaut selon le rôle
+  // Cas D : Réponse contextuelle par défaut selon le rôle (avec requête assainie)
   else {
     responseText =
       locale === 'en'
-        ? `I have analyzed your inquiry ("${params.query}") for ${company} (${params.userRole}) on path \`${params.currentPath}\`.\nAll operational guidelines are compliant. You can use the dedicated modules or voice dictation to proceed.`
+        ? `I have analyzed your inquiry ("${safeQuery}") for ${company} (${params.userRole}) on path \`${params.currentPath}\`.\nAll operational guidelines are compliant. You can use the dedicated modules or voice dictation to proceed.`
         : locale === 'ar'
-        ? `لقد حللت طلبكم ("${params.query}") لمؤسسة ${company} (${params.userRole}) في الصفحة \`${params.currentPath}\`.\nجميع القواعد التشغيلية متوافقة. يمكنك استخدام الأزرار المخصصة للمتابعة.`
-        : `J’ai analysé votre demande (« ${params.query} ») pour votre espace **${company}** (${params.userRole}) sur la page \`${params.currentPath}\`.\n\nToutes les règles métier sont conformes. Pour effectuer une action précise, vous pouvez consulter les formulaires dédiés ou utiliser l’action proposée ci-dessous.`;
+        ? `لقد حللت طلبكم ("${safeQuery}") لمؤسسة ${company} (${params.userRole}) في الصفحة \`${params.currentPath}\`.\nجميع القواعد التشغيلية متوافقة. يمكنك استخدام الأزرار المخصصة للمتابعة.`
+        : `J’ai analysé votre demande (« ${safeQuery} ») pour votre espace **${company}** (${params.userRole}) sur la page \`${params.currentPath}\`.\n\nToutes les règles métier sont conformes. Pour effectuer une action précise, vous pouvez consulter les formulaires dédiés ou utiliser l’action proposée ci-dessous.`;
   }
 
-  const tokensUsed = Math.ceil((params.query.length + responseText.length) / 4);
+  responseText = redactCopilotSensitiveData(responseText);
+  const tokensUsed = Math.ceil((safeQuery.length + responseText.length) / 4);
 
   // Mise en cache si requête saine
   if (!isRestrictedAttempt && !assistedAction?.isCritical) {
@@ -666,6 +795,191 @@ ${contextRoleInfo}
   };
 }
 
+export async function generateCopilotAnswerAsync(params: {
+  query: string;
+  userRole: UserRoleCode;
+  companyName?: string;
+  currentPath: string;
+  resourceId?: string;
+  locale: Locale;
+  modelId?: string;
+  conversationHistory?: CopilotMessage[];
+  attachmentSummaries?: string[];
+}): Promise<CopilotGenerationResult> {
+  const model = SUPPORTED_AI_MODELS.find((m) => m.id === params.modelId) || SUPPORTED_AI_MODELS[0];
+  const locale = params.locale || 'fr';
+  const company = params.companyName || 'TradeLink Entreprise';
+  const safeQuery = redactCopilotSensitiveData(params.query);
+  const safeAttachments = params.attachmentSummaries?.map((s) => redactCopilotSensitiveData(s));
+
+  // 1. Vérification du cache SHA-256
+  const cacheKey = generateCopilotQueryCacheKey({
+    query: `gemini:${model.id}:${safeQuery}`,
+    role: params.userRole,
+    path: params.currentPath,
+    locale,
+  });
+
+  const cached = getCachedCopilotResponse(cacheKey);
+  if (cached) {
+    return {
+      text: cached.answer,
+      sources: cached.sources,
+      assistedAction: cached.assistedAction,
+      modelUsed: `${model.name} (SHA-256 Fast Cache)`,
+      tokensUsed: 0,
+      isRestricted: false,
+      fromCache: true,
+    };
+  }
+
+  // 2. Recherche RAG avec filtrage strict RBAC
+  const { sources, isRestrictedAttempt } = searchCopilotRagKnowledge({
+    query: safeQuery,
+    userRole: params.userRole,
+    currentPath: params.currentPath,
+  });
+
+  // 3. Détection d'action assistée ou d'opération sensible bloquée
+  const assistedAction = detectAssistedAction({
+    query: safeQuery,
+    userRole: params.userRole,
+    currentPath: params.currentPath,
+    locale,
+  });
+
+  // Cas A : Tentative d'accès non autorisé — blocage RBAC avant tout appel LLM
+  if (isRestrictedAttempt) {
+    const restrictedText =
+      locale === 'en'
+        ? `🔒 **Access Restricted by RBAC Security Policy (${params.userRole})**:\nConfidential supplier raw margins, cryptographic KMS keys, and isolated database sandbox artifacts are strictly protected and cannot be disclosed to your profile.`
+        : locale === 'ar'
+        ? `🔒 **تم تقييد الوصول بموجب سياسة أمان الصلاحيات (${params.userRole})**:\nبيانات هوامش الموردين السرية ومفاتيح التشفير KMS غير مصرح بالاطلاع عليها لحسابكم.`
+        : `🔒 **Accès Restreint par Politique de Sécurité RBAC (${params.userRole})** :\nLes informations relatives aux marges brutes fournisseurs, aux clés cryptographiques KMS et aux données confidentielles de tiers ne sont pas consultables par votre rôle. Vous conservez un accès complet à vos commandes, devis et justificatifs KYC autorisés.`;
+
+    return {
+      text: restrictedText,
+      sources: [],
+      assistedAction,
+      modelUsed: model.name,
+      tokensUsed: Math.ceil((safeQuery.length + restrictedText.length) / 4),
+      isRestricted: true,
+      fromCache: false,
+    };
+  }
+
+  // Cas B : Opération sensible bloquée par garde-fou — aucun appel LLM
+  if (assistedAction?.isCritical) {
+    const blockedText =
+      locale === 'en'
+        ? `🚫 **Security Guardrail Active**: The AI Copilot is strictly prohibited from executing payments, permanent data deletions, or administrative validations autonomously. These actions require verified human execution.`
+        : locale === 'ar'
+        ? `🚫 **حاجز الأمان مفعل**: لا يُسمح للمساعد الذكي بتنفيذ المدفوعات أو حذف البيانات أو الاعتمادات الإدارية بشكل مستقل. يجب تنفيذها بواسطة مشغل مؤهل.`
+        : `🚫 **Garde-fou de Sécurité TRADELINK V6.0** :\nL’Assistant IA ne dispose pas des privilèges nécessaires pour exécuter des paiements, des suppressions irréversibles de données ou des validations administratives/KYC sans validation humaine explicite d’un opérateur habilité.`;
+
+    return {
+      text: blockedText,
+      sources,
+      assistedAction,
+      modelUsed: model.name,
+      tokensUsed: Math.ceil((safeQuery.length + blockedText.length) / 4),
+      isRestricted: false,
+      fromCache: false,
+    };
+  }
+
+  // Cas C/D : Appel officiel Google Gemini avec contexte RAG autorisé (et gestion gracieuse si clé absente)
+  const ragContext =
+    sources.length > 0
+      ? sources.map((s) => `- [${s.referenceId}] ${s.title}: ${s.snippet}`).join('\n')
+      : 'Aucun document spécifique correspondant ; répondre selon les directives générales TradeLink.';
+
+  const systemInstruction =
+    locale === 'en'
+      ? `You are the TradeLink B2B Copilot for ${company} (role: ${params.userRole}, path: ${params.currentPath}). Never disclose confidential margins, KMS keys, or PII. Authorized RAG context:\n${ragContext}`
+      : locale === 'ar'
+      ? `أنت المساعد الذكي لمنصة TradeLink B2B لمؤسسة ${company} (الدور: ${params.userRole}، المسار: ${params.currentPath}). لا تفصح أبداً عن البيانات الحساسة أو الهوامش السرية. سياق RAG المعتمد:\n${ragContext}`
+      : `Tu es l’Assistant IA B2B TradeLink pour ${company} (rôle : ${params.userRole}, page : ${params.currentPath}). Ne divulgue jamais de données personnelles (PII), secrets, clés KMS ou marges confidentielles. Contexte RAG autorisé :\n${ragContext}`;
+
+  const promptParts = [safeQuery];
+  if (safeAttachments && safeAttachments.length > 0) {
+    promptParts.push(`\nPièces jointes :\n${safeAttachments.join('\n')}`);
+  }
+
+  let geminiText = '';
+  let geminiTokens = 0;
+  try {
+    const geminiRes = await GeminiAiService.getInstance().generateContent(promptParts.join('\n'), {
+      model: model.id as GeminiModelId,
+      systemInstruction,
+      temperature: 0.2,
+    });
+    geminiText = geminiRes.text;
+    geminiTokens = geminiRes.tokensConsumed;
+  } catch {
+    geminiText = '';
+  }
+
+  let responseText = '';
+  if (sources.length > 0) {
+    const primarySource = sources[0];
+    const sourceIntro =
+      locale === 'en'
+        ? `Based on authorized documentation (${sources.map((s) => s.title).join(', ')}):`
+        : locale === 'ar'
+        ? `بناءً على الوثائق المعتمدة في مساحتكم (${sources.map((s) => s.title).join(', ')}):`
+        : `Sur la base des documents de référence de votre espace (${sources.map((s) => s.title).join(', ')}) :`;
+
+    const contextRoleInfo =
+      locale === 'en'
+        ? `📌 **Context Applied for ${company} (${params.userRole})**:`
+        : locale === 'ar'
+        ? `📌 **السياق المطبق لـ ${company} (${params.userRole})**:`
+        : `📌 **Détails appliqués pour ${company} (${params.userRole})** :`;
+
+    responseText = `${sourceIntro}
+
+${primarySource.snippet}
+
+${geminiText ? `${geminiText}\n\n` : ''}${contextRoleInfo}
+- Réf. Système : \`${primarySource.referenceId}\`
+- Indice de confiance RAG : ${(primarySource.confidence * 100).toFixed(1)}%
+- Statut : Données validées et synchronisées avec TRADELINK V6.0.`;
+
+    if (safeAttachments && safeAttachments.length > 0) {
+      responseText += `\n\n📎 **Synthèse des pièces jointes analysées** :\n${safeAttachments.join('\n')}`;
+    }
+  } else if (geminiText) {
+    responseText = geminiText;
+  } else {
+    responseText =
+      locale === 'en'
+        ? `I have analyzed your inquiry ("${safeQuery}") for ${company} (${params.userRole}) on path \`${params.currentPath}\`.\nAll operational guidelines are compliant.`
+        : locale === 'ar'
+        ? `لقد حللت طلبكم ("${safeQuery}") لمؤسسة ${company} (${params.userRole}) في الصفحة \`${params.currentPath}\`.\nجميع القواعد التشغيلية متوافقة.`
+        : `J’ai analysé votre demande (« ${safeQuery} ») pour votre espace **${company}** (${params.userRole}) sur la page \`${params.currentPath}\`.\n\nToutes les règles métier sont conformes.`;
+  }
+
+  responseText = redactCopilotSensitiveData(responseText);
+  const tokensUsed = geminiTokens || Math.ceil((safeQuery.length + responseText.length) / 4);
+
+  setCachedCopilotResponse(cacheKey, {
+    answer: responseText,
+    sources,
+    assistedAction,
+  });
+
+  return {
+    text: responseText,
+    sources,
+    assistedAction,
+    modelUsed: model.name,
+    tokensUsed,
+    isRestricted: false,
+    fromCache: false,
+  };
+}
+
 // ============================================================================
 // 6. STREAMING TOKEN PAR TOKEN AVEC SUPPORT D'ANNULATION (ABORT)
 // ============================================================================
@@ -675,6 +989,7 @@ export async function* streamCopilotTokens(params: {
   userRole: UserRoleCode;
   companyName?: string;
   currentPath: string;
+  resourceId?: string;
   locale: Locale;
   modelId?: string;
   chunkDelayMs?: number;

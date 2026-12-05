@@ -1,4 +1,4 @@
-// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — ESPACE SUPPORT & CENTRE D'ASSISTANCE CLIENTÈLE (PAGES 69 À 73)
 // 8 PILIERS COMPLETS DU CAHIER DES CHARGES :
@@ -74,6 +74,9 @@ export const SupportWorkspacePage: React.FC<{
     | 'base-connaissances'
     | 'assistant-ia'
     | 'room-live'
+    | 'messagerie'
+    | 'entreprise'
+    | 'notifications'
     | 'parametres';
 }> = ({ section }) => {
   const {
@@ -151,7 +154,7 @@ export const SupportWorkspacePage: React.FC<{
   // Recherche utilisateurs
   const [userSearchQuery, setUserSearchQuery] = useState('');
   const [selectedUserForDetail, setSelectedUserForDetail] = useState<string | null>(
-    !import.meta.env.PROD ? 'usr-client-01' : null
+    !import.meta.env.PROD ? '' : null
   );
 
   // Base de connaissances recherche
@@ -228,11 +231,11 @@ export const SupportWorkspacePage: React.FC<{
       category: newCategory || aiAnalysis.suggestedCategory,
       priority: newPriority || aiAnalysis.suggestedPriority,
       status: 'OPEN',
-      requesterId: currentUser.id || (!import.meta.env.PROD ? 'usr-client-01' : 'usr-requester'),
+      requesterId: currentUser.id || (!import.meta.env.PROD ? '' : 'usr-requester'),
       requesterName:
         newRequesterCompany ||
         currentUser.companyName ||
-        (!import.meta.env.PROD ? 'Youssef Berrada' : 'Demandeur'),
+        (!import.meta.env.PROD ? 'Demandeur TradeLink' : 'Demandeur'),
       requesterCompany: newRequesterCompany,
       requesterEmail: newRequesterEmail,
       requesterRole: 'CLIENT',
@@ -246,7 +249,7 @@ export const SupportWorkspacePage: React.FC<{
         {
           id: `msg-${Date.now()}`,
           ticketId: `TCK-2026-new`,
-          authorId: currentUser.id || (!import.meta.env.PROD ? 'usr-client-01' : 'usr-requester'),
+          authorId: currentUser.id || (!import.meta.env.PROD ? '' : 'usr-requester'),
           authorName: `${newRequesterCompany} (${newRequesterEmail})`,
           authorRole: 'CLIENT',
           content: newDescription,
@@ -275,7 +278,7 @@ export const SupportWorkspacePage: React.FC<{
     const newMsg: SupportMessageRecord = {
       id: `msg-${Date.now()}`,
       ticketId: selectedTicket.id,
-      authorId: currentUser.id || (!import.meta.env.PROD ? 'usr-supp-agent-01' : 'usr-support'),
+      authorId: currentUser.id || (!import.meta.env.PROD ? 'usr-support-agent-01' : 'usr-support'),
       authorName: `${currentUser.firstName} ${currentUser.lastName} (Support)`,
       authorRole: 'SUPPORT',
       content: replyContent,
@@ -436,6 +439,9 @@ export const SupportWorkspacePage: React.FC<{
             { to: '/support/base-connaissances', label: '5. Base Savoir' },
             { to: '/support/ia', label: '6. Assistant IA' },
             { to: '/support/room-live', label: '7. Room Live' },
+            { to: '/support/messagerie', label: '💬 Messagerie' },
+            { to: '/support/entreprise', label: '👤 Mon Profil' },
+            { to: '/support/notifications', label: '🔔 Notifications' },
             { to: '/support/parametres', label: '8. Paramètres' },
           ].map((item) => (
             <Link
@@ -1131,24 +1137,24 @@ export const SupportWorkspacePage: React.FC<{
                   const directoryUsers = !import.meta.env.PROD
                     ? [
                         {
-                          id: 'usr-client-01',
-                          name: 'Youssef Berrada',
+                          id: '',
+                          name: 'Demandeur TradeLink',
                           company: 'Atlas Import & Distribution S.A.',
                           role: 'CLIENT',
                           kycStatus: 'SUBMITTED_IN_TIME_PENDING_REVIEW',
                           ticketsCount: 2,
                         },
                         {
-                          id: 'usr-supp-01',
-                          name: 'Marc Vandenberg',
+                          id: '',
+                          name: 'Fournisseur TradeLink',
                           company: 'EuroTech Industrial GmbH',
                           role: 'FOURNISSEUR',
                           kycStatus: 'VALIDATED',
                           ticketsCount: 2,
                         },
                         {
-                          id: 'usr-trans-01',
-                          name: 'Nadia El Amrani',
+                          id: '',
+                          name: 'Transporteur TradeLink',
                           company: 'MedFreight Multimodal Carriers',
                           role: 'TRANSPORTEUR',
                           kycStatus: 'VALIDATED',
@@ -1206,9 +1212,9 @@ export const SupportWorkspacePage: React.FC<{
                     <div>
                       <h4 className="text-base font-extrabold text-slate-900 dark:text-white">
                         {!import.meta.env.PROD
-                          ? selectedUserForDetail === 'usr-client-01'
+                          ? selectedUserForDetail === ''
                             ? 'Atlas Import & Distribution S.A.'
-                            : selectedUserForDetail === 'usr-supp-01'
+                            : selectedUserForDetail === ''
                             ? 'EuroTech Industrial GmbH'
                             : 'MedFreight Multimodal Carriers'
                           : 'Organisation'}
@@ -1227,9 +1233,9 @@ export const SupportWorkspacePage: React.FC<{
                         <span className="text-[11px] text-slate-400 block">Email Professionnel :</span>
                         <strong className="text-slate-800 dark:text-slate-200">
                           {!import.meta.env.PROD
-                            ? selectedUserForDetail === 'usr-client-01'
+                            ? selectedUserForDetail === ''
                               ? 'achats@atlas-import-retail.ma'
-                              : selectedUserForDetail === 'usr-supp-01'
+                              : selectedUserForDetail === ''
                               ? 'export@eurotech-industrial.de'
                               : 'dispatch@medfreight-logistics.com'
                             : 'client@company.com'}
@@ -1365,17 +1371,17 @@ export const SupportWorkspacePage: React.FC<{
                       const shiftHandoffs = !import.meta.env.PROD
                         ? [
                             {
-                              author: 'Karim Tazi (N3)',
+                              author: 'Agent Support N3 (N3)',
                               time: '09:15',
                               text: 'Rappel pour tous : les expéditions de denrées sous agrément ATP vers Tanger Med font l’objet d’un contrôle thermique renforcé aujourd’hui.',
                             },
                             {
-                              author: 'Sarah Mansour (N2)',
+                              author: 'Agent Support N2 (N2)',
                               time: '10:02',
                               text: 'Ticket TCK-2026-418 résolu : explication commission Stripe validée avec le client.',
                             },
                             {
-                              author: 'Amine Khelifi (N2)',
+                              author: 'Agent Support TradeLink (N2)',
                               time: '10:45',
                               text: 'Je prends en charge le ticket critique d’alerte remorque FR-772-AA avec le chauffeur.',
                             },
@@ -1985,6 +1991,71 @@ export const SupportWorkspacePage: React.FC<{
               </Button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* MESSAGERIE SUPPORT — LOT 10                                       */}
+      {/* =============================================================== */}
+      {section === 'messagerie' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Messagerie Support</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Communication avec les utilisateurs sur vos tickets assignés.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 text-center space-y-3">
+            <div className="text-4xl">💬</div>
+            <p className="text-slate-600 dark:text-slate-300 text-sm">
+              Échangez avec les utilisateurs dans le cadre de leurs tickets. Service : <code>/api/v1/messaging/conversations</code>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* ENTREPRISE SUPPORT — LOT 7                                        */}
+      {/* =============================================================== */}
+      {section === 'entreprise' && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Mon Profil Support</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Informations de votre compte agent support.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2E32] p-6 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 rounded-xl bg-teal-100 dark:bg-teal-900/50 flex items-center justify-center text-2xl">🎫</div>
+              <div>
+                <p className="font-bold text-slate-900 dark:text-white">{currentUser.companyName || 'TradeLink Support'}</p>
+                <p className="text-xs text-slate-400">Agent Support TradeLink</p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-sm">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0A2225]">
+                <p className="text-xs text-slate-400 mb-1">Rôle</p>
+                <p className="font-semibold text-slate-900 dark:text-white">{currentUser.role}</p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0A2225]">
+                <p className="text-xs text-slate-400 mb-1">Email</p>
+                <p className="font-semibold text-slate-900 dark:text-white text-xs">{currentUser.email}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =============================================================== */}
+      {/* NOTIFICATIONS SUPPORT — LOT 10                                    */}
+      {/* =============================================================== */}
+      {section === 'notifications' && (
+        <div className="space-y-4">
+          <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Notifications</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Alertes tickets, escalades et affectations — vue complète via l'icône 🔔.
+          </p>
         </div>
       )}
     </div>

@@ -4,15 +4,17 @@ import Decimal from 'decimal.js';
 import type {
   ProductItem,
   ProductCategoryRecord,
+  ProductCategoryAttribute,
   ProductVariant,
   ProductSpecification,
   ProductPriceTier,
   ProductTechnicalDocument,
   ProductStatus,
+  CatalogProductType,
+  CatalogVisibility,
   Locale,
   Icon3DName,
 } from '../types';
-import { CentralTranslationService } from './translationEngine';
 import { getSecureRandomAlphanumeric } from './securityCrypto';
 
 Decimal.set({ precision: 34, rounding: Decimal.ROUND_HALF_UP });
@@ -33,11 +35,13 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
       fr: 'Chaîne du Froid & Agroalimentaire',
       en: 'Cold Chain & Agro-industry',
       ar: 'سلسلة التبريد والصناعات الغذائية',
+      es: '',
     },
     description: {
       fr: 'Produits thermosensibles, denrées périssables et équipements frigorifiques certifiés ATP',
       en: 'Temperature-controlled products, perishables and ATP-certified cooling equipment',
       ar: 'المنتجات الحساسة للحرارة والسلع القابلة للتلف ومعدات التبريد المعتمدة',
+      es: '',
     },
     subcategories: [
       {
@@ -51,11 +55,13 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
           fr: 'Fruits & Légumes Frais Export',
           en: 'Fresh Export Fruits & Vegetables',
           ar: 'فواكه وخضروات طازجة للتصدير',
+          es: '',
         },
         description: {
           fr: 'Agrumes, primeurs, tomates cerises et dattes Medjool calibrées',
           en: 'Citrus, early produce, cherry tomatoes and graded Medjool dates',
           ar: 'حمضيات وخضروات موسمية وطماطم كرزية وتمور المجهول المصنفة',
+          es: '',
         },
       },
       {
@@ -69,11 +75,13 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
           fr: 'Produits de la Mer & Surgelés',
           en: 'Seafood & Frozen Fish',
           ar: 'المنتجات البحرية والأسماك المجمدة',
+          es: '',
         },
         description: {
           fr: 'Poulpe, calamar, filets surgelés IQF sous -18°C',
           en: 'Octopus, squid, IQF frozen fillets at -18°C',
           ar: 'أخطبوط وحبار وشرائح أسماك مجمدة بتقنية IQF عند -18 درجة مئوية',
+          es: '',
         },
       },
     ],
@@ -89,11 +97,13 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
       fr: 'Équipements Industriels & Machines',
       en: 'Industrial Equipment & Machinery',
       ar: 'المعدات الصناعية والآلات',
+      es: '',
     },
     description: {
       fr: 'Machines-outils, automates programmables et composants électromécaniques lourds',
       en: 'Machine tools, programmable automations and heavy electromechanical parts',
       ar: 'الآلات والأجهزة القابلة للبرمجة والمكونات الكهروميكانيكية الثقيلة',
+      es: '',
     },
     subcategories: [
       {
@@ -107,11 +117,13 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
           fr: 'Pompes & Moteurs Triphasés',
           en: 'Pumps & Three-phase Motors',
           ar: 'المضخات والمحركات ثلاثية الطور',
+          es: '',
         },
         description: {
           fr: 'Groupes motopompes, variateurs de vitesse et générateurs de secours',
           en: 'Motor pump units, speed variators and backup generators',
           ar: 'مجموعات المضخات ومحولات السرعة ومولدات الطوارئ',
+          es: '',
         },
       },
     ],
@@ -127,11 +139,13 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
       fr: 'Pharmaceutique & Dispositifs Médicaux',
       en: 'Pharmaceuticals & Medical Devices',
       ar: 'المستحضرات الصيدلانية والأجهزة الطبية',
+      es: '',
     },
     description: {
       fr: 'Produits de santé sous traçabilité thermique stricte certifiés ISO 13485 / GDP',
       en: 'Healthcare products under strict temperature logging ISO 13485 / GDP certified',
       ar: 'منتجات الرعاية الصحية الخاضعة للتتبع الحراري الصارم والمعتمدة',
+      es: '',
     },
     subcategories: [
       {
@@ -145,11 +159,13 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
           fr: 'Consommables Médicaux Stériles',
           en: 'Sterile Medical Consumables',
           ar: 'مستلزمات طبية معقمة',
+          es: '',
         },
         description: {
           fr: 'Gants nitrile, seringues, kits de perfusion et pansements chirurgicaux',
           en: 'Nitrile gloves, syringes, infusion kits and surgical dressings',
           ar: 'قفازات نيتريل ومحاقن ومجموعات حقن وضمادات جراحية',
+          es: '',
         },
       },
     ],
@@ -165,11 +181,13 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
       fr: 'Textile, Cuir & Matières Premières',
       en: 'Textiles, Leather & Raw Materials',
       ar: 'المنسوجات والجلود والمواد الخام',
+      es: '',
     },
     description: {
       fr: 'Fils de coton peigné, rouleaux denim, cuir tanné végétal et fibres synthétiques',
       en: 'Combed cotton yarn, denim rolls, vegetable tanned leather and synthetic fibers',
       ar: 'خيوط قطنية ممشطة ولفائف الدنيم والجلود المدبوغة والألياف الاصطناعية',
+      es: '',
     },
   },
 ];
@@ -182,15 +200,22 @@ export interface CatalogFilterCriteria {
   search?: string;
   categoryId?: string;
   subcategoryId?: string;
+  productType?: CatalogProductType;
+  visibility?: CatalogVisibility;
   originCountry?: string;
+  supplierId?: string;
   minPrice?: string;
   maxPrice?: string;
   currency?: string;
   inStockOnly?: boolean;
   maxMoq?: number;
   incoterm?: string;
-  supplierId?: string;
   status?: ProductStatus;
+  createdFrom?: string;
+  createdTo?: string;
+  updatedFrom?: string;
+  updatedTo?: string;
+  attributes?: Record<string, string>;
   sortBy?: 'PRICE_ASC' | 'PRICE_DESC' | 'NEWEST' | 'NAME_ASC' | 'AVAILABILITY_DESC';
   page?: number;
   limit?: number;
@@ -362,30 +387,63 @@ export class CentralCatalogEngine {
 
   public createCategory(params: {
     code: string;
+    slug?: string;
     name: Record<Locale, string>;
     description: Record<Locale, string>;
     parentCategoryId?: string;
     icon3d?: Icon3DName;
     imageUrl?: string;
     displayOrder?: number;
+    isActive?: boolean;
+    allowedProductTypes?: CatalogProductType[];
+    attributes?: ProductCategoryAttribute[];
+    seoMetadata?: Record<string, string>;
   }): ProductCategoryRecord {
+    const code = params.code.trim().toUpperCase();
+    if (!code) {
+      const err = new Error('CATEGORY_CODE_REQUIRED');
+      (err as any).statusCode = 400;
+      throw err;
+    }
+    if (Array.from(this.categories.values()).some((category) => category.code.toUpperCase() === code)) {
+      const err = new Error('CATEGORY_CODE_ALREADY_EXISTS');
+      (err as any).statusCode = 409;
+      throw err;
+    }
     if (params.parentCategoryId && !this.categories.has(params.parentCategoryId)) {
       const err = new Error('PARENT_CATEGORY_NOT_FOUND');
       (err as any).statusCode = 404;
       throw err;
     }
 
-    const id = `cat-${params.code.toLowerCase().replace(/[^a-z0-9]/g, '-')}-${Date.now().toString().slice(-4)}`;
+    const generatedSlug = (params.slug || params.name.fr)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    const slug = generatedSlug || code.toLowerCase();
+    if (Array.from(this.categories.values()).some((category) => category.slug === slug)) {
+      const err = new Error('CATEGORY_SLUG_ALREADY_EXISTS');
+      (err as any).statusCode = 409;
+      throw err;
+    }
+
+    const id = `cat-${code.toLowerCase().replace(/[^a-z0-9]/g, '-')}-${getSecureRandomAlphanumeric(6).toLowerCase()}`;
     const record: ProductCategoryRecord = {
       id,
-      code: params.code.toUpperCase(),
+      code,
+      slug,
       name: params.name,
       description: params.description,
       parentCategoryId: params.parentCategoryId,
       icon3d: params.icon3d || 'pallet-load',
       imageUrl: params.imageUrl,
-      displayOrder: params.displayOrder || this.categories.size + 1,
-      isActive: true,
+      displayOrder: params.displayOrder ?? this.categories.size + 1,
+      isActive: params.isActive ?? true,
+      allowedProductTypes: params.allowedProductTypes,
+      attributes: params.attributes ? structuredClone(params.attributes) : [],
+      seoMetadata: params.seoMetadata ? structuredClone(params.seoMetadata) : undefined,
     };
 
     this.categories.set(id, record);
@@ -401,6 +459,37 @@ export class CentralCatalogEngine {
       const err = new Error('CATEGORY_NOT_FOUND');
       (err as any).statusCode = 404;
       throw err;
+    }
+
+    if (updates.code && Array.from(this.categories.values()).some(
+      (category) => category.id !== id && category.code.toUpperCase() === updates.code!.toUpperCase()
+    )) {
+      const err = new Error('CATEGORY_CODE_ALREADY_EXISTS');
+      (err as any).statusCode = 409;
+      throw err;
+    }
+    if (updates.slug && Array.from(this.categories.values()).some(
+      (category) => category.id !== id && category.slug === updates.slug
+    )) {
+      const err = new Error('CATEGORY_SLUG_ALREADY_EXISTS');
+      (err as any).statusCode = 409;
+      throw err;
+    }
+    if (updates.parentCategoryId) {
+      if (!this.categories.has(updates.parentCategoryId)) {
+        const err = new Error('PARENT_CATEGORY_NOT_FOUND');
+        (err as any).statusCode = 404;
+        throw err;
+      }
+      let parentId: string | undefined = updates.parentCategoryId;
+      while (parentId) {
+        if (parentId === id) {
+          const err = new Error('CATEGORY_HIERARCHY_CYCLE');
+          (err as any).statusCode = 400;
+          throw err;
+        }
+        parentId = this.categories.get(parentId)?.parentCategoryId;
+      }
     }
 
     const updated: ProductCategoryRecord = {
@@ -445,6 +534,30 @@ export class CentralCatalogEngine {
     return { success: true, message: `Catégorie ${id} supprimée avec succès.` };
   }
 
+  public archiveCategory(id: string): ProductCategoryRecord {
+    const existing = this.categories.get(id);
+    if (!existing) {
+      const err = new Error('CATEGORY_NOT_FOUND');
+      (err as any).statusCode = 404;
+      throw err;
+    }
+    const archived = { ...existing, isActive: false };
+    this.categories.set(id, archived);
+    return structuredClone(archived);
+  }
+
+  public restoreCategory(id: string): ProductCategoryRecord {
+    const existing = this.categories.get(id);
+    if (!existing) {
+      const err = new Error('CATEGORY_NOT_FOUND');
+      (err as any).statusCode = 404;
+      throw err;
+    }
+    const restored = { ...existing, isActive: true };
+    this.categories.set(id, restored);
+    return structuredClone(restored);
+  }
+
   // ==========================================================================
   // 2. GESTION DES PRODUITS (CRUD, MODÉRATION, SÉCURITÉ)
   // ==========================================================================
@@ -477,6 +590,14 @@ export class CentralCatalogEngine {
     originCountry: string;
     incoterm: string;
     leadTimeDays: number;
+    productType?: ProductItem['productType'];
+    shortDescription?: ProductItem['shortDescription'];
+    brand?: string;
+    manufacturer?: string;
+    tags?: string[];
+    attributes?: ProductItem['attributes'];
+    visibility?: ProductItem['visibility'];
+    expiresAt?: string;
     requireAdminReview?: boolean;
     originalLanguage?: Locale;
   }): ProductItem {
@@ -505,38 +626,15 @@ export class CentralCatalogEngine {
     const id = `prod-${Date.now()}-${getSecureRandomAlphanumeric(5)}`;
     const now = new Date().toISOString();
 
-    // 3. Traduction automatique si nécessaire (nom et description)
+    // Keep supplier-provided translations intact; translated text must be explicitly reviewed.
     const originalLang = params.originalLanguage || 'fr';
     const translatedName = { ...params.name };
     const translatedDesc = { ...params.description };
 
-    const targetLangs: Locale[] = (['fr', 'en', 'ar'] as Locale[]).filter((l) => l !== originalLang);
-    for (const tgt of targetLangs) {
-      if (!translatedName[tgt] && translatedName[originalLang]) {
-        const trans = CentralTranslationService.translateTextSync({
-          text: translatedName[originalLang],
-          sourceLang: originalLang,
-          targetLang: tgt,
-          domain: 'COMMERCIAL',
-        });
-        translatedName[tgt] = trans.translatedText;
-      }
-      if (!translatedDesc[tgt] && translatedDesc[originalLang]) {
-        const trans = CentralTranslationService.translateTextSync({
-          text: translatedDesc[originalLang],
-          sourceLang: originalLang,
-          targetLang: tgt,
-          domain: 'COMMERCIAL',
-        });
-        translatedDesc[tgt] = trans.translatedText;
-      }
-    }
-
-    const status: ProductStatus = params.requireAdminReview ? 'PENDING_REVIEW' : 'PUBLISHED';
-
     const productRecord: ProductItem = {
       id,
       sku: params.sku.toUpperCase(),
+      productType: params.productType || 'PRODUCT',
       supplierId: params.supplierId,
       supplierName: params.supplierName,
       supplierCountry: params.supplierCountry || params.originCountry,
@@ -545,7 +643,13 @@ export class CentralCatalogEngine {
       subcategory: params.subcategory,
       subcategoryId: params.subcategoryId,
       name: translatedName,
+      shortDescription: params.shortDescription,
       description: translatedDesc,
+      brand: params.brand,
+      manufacturer: params.manufacturer,
+      tags: params.tags || [],
+      attributes: params.attributes || {},
+      visibility: params.visibility || 'PUBLIC',
       unitPrice: new Decimal(params.unitPrice).toFixed(2),
       currency: params.currency || 'EUR',
       taxRate: params.taxRate || '0.20',
@@ -564,12 +668,13 @@ export class CentralCatalogEngine {
       originCountry: params.originCountry,
       incoterm: params.incoterm || 'FOB',
       leadTimeDays: params.leadTimeDays || 3,
-      isPublished: status === 'PUBLISHED',
-      status,
+      isPublished: false,
+      status: 'DRAFT',
       originalLanguage: originalLang,
-      isAutoTranslated: true,
+      isAutoTranslated: false,
       createdAt: now,
       updatedAt: now,
+      expiresAt: params.expiresAt,
     };
 
     this.products.set(id, productRecord);
@@ -596,10 +701,26 @@ export class CentralCatalogEngine {
       throw err;
     }
 
+    if (actorRole !== 'ADMIN' && ['ARCHIVED', 'SUSPENDED', 'EXPIRED'].includes(existing.status || '')) {
+      const err = new Error('PRODUCT_STATUS_REQUIRES_ADMIN_ACTION');
+      (err as any).statusCode = 409;
+      throw err;
+    }
+
+    const safeUpdates = { ...updates };
+    delete safeUpdates.id;
+    delete safeUpdates.supplierId;
+    delete safeUpdates.supplierName;
+    delete safeUpdates.organizationId;
+    delete safeUpdates.status;
+    delete safeUpdates.isPublished;
+    delete safeUpdates.createdAt;
+    delete safeUpdates.publishedAt;
+
     // Si le SKU est mis à jour, vérifier l'unicité
-    if (updates.sku && updates.sku.toUpperCase() !== existing.sku) {
+    if (safeUpdates.sku && safeUpdates.sku.toUpperCase() !== existing.sku) {
       const dup = Array.from(this.products.values()).find(
-        (p) => p.sku.toUpperCase() === updates.sku!.toUpperCase() && p.id !== id
+        (p) => p.sku.toUpperCase() === safeUpdates.sku!.toUpperCase() && p.id !== id
       );
       if (dup) {
         const err = new Error('SKU_ALREADY_EXISTS');
@@ -608,20 +729,128 @@ export class CentralCatalogEngine {
       }
     }
 
+    const sensitiveKeys: Array<keyof ProductItem> = [
+      'sku', 'productType', 'category', 'categoryId', 'subcategory', 'subcategoryId',
+      'name', 'shortDescription', 'description', 'brand', 'manufacturer', 'originCountry',
+      'specifications', 'attributes', 'photos', 'gallery', 'technicalDocuments', 'tags',
+    ];
+    const hasProductChanges = Object.keys(safeUpdates).length > 0;
+    const hasSensitiveChanges = sensitiveKeys.some((key) => key in safeUpdates);
+    const currentStatus = existing.status || (existing.isPublished ? 'PUBLISHED' : 'DRAFT');
+    let nextStatus = currentStatus;
+    if (actorRole === 'FOURNISSEUR' && currentStatus === 'PUBLISHED' && hasSensitiveChanges) {
+      nextStatus = 'DRAFT';
+    } else if (actorRole === 'FOURNISSEUR' && currentStatus === 'PENDING_REVIEW' && hasProductChanges) {
+      nextStatus = 'DRAFT';
+    } else if (actorRole === 'FOURNISSEUR' && ['REJECTED', 'INCOMPLETE'].includes(currentStatus)) {
+      nextStatus = 'DRAFT';
+    }
+
     const updated: ProductItem = {
       ...existing,
-      ...updates,
+      ...safeUpdates,
       id: existing.id,
       supplierId: existing.supplierId, // Immuable
+      supplierName: existing.supplierName,
+      organizationId: existing.organizationId,
+      status: nextStatus,
+      isPublished: nextStatus === 'PUBLISHED',
       updatedAt: new Date().toISOString(),
     };
 
-    if (updates.status) {
-      updated.isPublished = updates.status === 'PUBLISHED';
-    }
-
     this.products.set(id, updated);
     return structuredClone(updated);
+  }
+
+  public getProductSubmissionIssues(product: ProductItem): string[] {
+    const issues: string[] = [];
+    if (!product.sku.trim()) issues.push('sku');
+    if (!product.categoryId || !this.categories.has(product.categoryId)) issues.push('categoryId');
+    if (!product.name.fr?.trim()) issues.push('name.fr');
+    if (!product.name.en?.trim()) issues.push('name.en');
+    if (!product.name.ar?.trim()) issues.push('name.ar');
+    if (!product.description.fr?.trim()) issues.push('description.fr');
+    if (!product.description.en?.trim()) issues.push('description.en');
+    if (!product.description.ar?.trim()) issues.push('description.ar');
+    if (!product.unit?.trim()) issues.push('unit');
+    if (!product.currency?.trim()) issues.push('currency');
+    if (!product.originCountry?.trim()) issues.push('originCountry');
+    if (!product.incoterm?.trim()) issues.push('incoterm');
+    if (!Number.isFinite(product.leadTimeDays) || product.leadTimeDays < 0) issues.push('leadTimeDays');
+    if (!Number.isFinite(Number(product.unitPrice)) || Number(product.unitPrice) < 0) issues.push('unitPrice');
+
+    const category = product.categoryId ? this.categories.get(product.categoryId) : undefined;
+    if (category && !category.isActive) issues.push('categoryId.inactive');
+    if (category?.allowedProductTypes?.length && !category.allowedProductTypes.includes(product.productType || 'PRODUCT')) {
+      issues.push('productType.notAllowed');
+    }
+    if (category?.attributes) {
+      for (const definition of category.attributes) {
+        const dependencyValue = definition.dependsOn
+          ? product.attributes?.[definition.dependsOn.attributeId]
+          : undefined;
+        if (definition.dependsOn && String(dependencyValue) !== definition.dependsOn.value) continue;
+        if (!definition.required) continue;
+        const value = product.attributes?.[definition.key];
+        if (value === undefined || value === null || value === '') {
+          issues.push(`attributes.${definition.key}`);
+          continue;
+        }
+        if (definition.type === 'NUMBER' && !Number.isFinite(Number(value))) {
+          issues.push(`attributes.${definition.key}`);
+        } else if (definition.type === 'SELECT' && (!definition.options || !definition.options.includes(String(value)))) {
+          issues.push(`attributes.${definition.key}`);
+        } else if (
+          definition.type === 'MULTI_SELECT' &&
+          (!Array.isArray(value) || value.some((option) => !definition.options?.includes(option)))
+        ) {
+          issues.push(`attributes.${definition.key}`);
+        } else if (definition.type === 'BOOLEAN' && typeof value !== 'boolean') {
+          issues.push(`attributes.${definition.key}`);
+        } else if (definition.type === 'TEXT' && (typeof value !== 'string' || !value.trim())) {
+          issues.push(`attributes.${definition.key}`);
+        } else if (definition.type === 'MEASUREMENT' && !Number.isFinite(Number(value))) {
+          issues.push(`attributes.${definition.key}`);
+        } else if (
+          definition.type === 'RANGE' &&
+          (typeof value !== 'string' || !/^\s*-?\d+(?:\.\d+)?\s*(?:-|–|to)\s*-?\d+(?:\.\d+)?\s*$/i.test(value))
+        ) {
+          issues.push(`attributes.${definition.key}`);
+        } else if (definition.type === 'DATE' && Number.isNaN(Date.parse(String(value)))) {
+          issues.push(`attributes.${definition.key}`);
+        }
+      }
+    }
+    return [...new Set(issues)];
+  }
+
+  public submitProduct(id: string, actorId: string, actorRole: string): {
+    product: ProductItem;
+    missingFields: string[];
+  } {
+    const existing = this.products.get(id);
+    if (!existing) {
+      const err = new Error('PRODUCT_NOT_FOUND');
+      (err as any).statusCode = 404;
+      throw err;
+    }
+    if (actorRole !== 'ADMIN' && existing.supplierId !== actorId) {
+      const err = new Error('FORBIDDEN_IDOR_PRODUCT_OWNERSHIP');
+      (err as any).statusCode = 403;
+      throw err;
+    }
+    if (!['DRAFT', 'INCOMPLETE', 'REJECTED'].includes(existing.status || '')) {
+      const err = new Error('INVALID_PRODUCT_SUBMISSION_TRANSITION');
+      (err as any).statusCode = 409;
+      throw err;
+    }
+    const missingFields = this.getProductSubmissionIssues(existing);
+    existing.status = missingFields.length ? 'INCOMPLETE' : 'PENDING_REVIEW';
+    existing.isPublished = false;
+    if (!missingFields.length) existing.adminRejectionReason = undefined;
+    existing.updatedAt = new Date().toISOString();
+    this.products.set(id, existing);
+    return { product: structuredClone(existing), missingFields };
   }
 
   public updateStockAndPriceQuick(
@@ -711,10 +940,22 @@ export class CentralCatalogEngine {
   }
 
   public archiveProduct(id: string, actorId: string, actorRole: string): ProductItem {
-    return this.updateProduct(id, actorId, actorRole, {
-      status: 'ARCHIVED',
-      isPublished: false,
-    });
+    const existing = this.products.get(id);
+    if (!existing) {
+      const err = new Error('PRODUCT_NOT_FOUND');
+      (err as any).statusCode = 404;
+      throw err;
+    }
+    if (actorRole !== 'ADMIN' && existing.supplierId !== actorId) {
+      const err = new Error('FORBIDDEN_IDOR_PRODUCT_OWNERSHIP');
+      (err as any).statusCode = 403;
+      throw err;
+    }
+    existing.status = 'ARCHIVED';
+    existing.isPublished = false;
+    existing.updatedAt = new Date().toISOString();
+    this.products.set(id, existing);
+    return structuredClone(existing);
   }
 
   public deleteProduct(id: string, actorId: string, actorRole: string): { success: boolean; message: string } {
@@ -741,7 +982,7 @@ export class CentralCatalogEngine {
 
   public moderateProductPublication(
     id: string,
-    action: 'APPROVE' | 'REJECT',
+    action: 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES',
     reason?: string
   ): ProductItem {
     const existing = this.products.get(id);
@@ -752,16 +993,27 @@ export class CentralCatalogEngine {
     }
 
     if (action === 'APPROVE') {
+      if (existing.status !== 'PENDING_REVIEW') {
+        const err = new Error('INVALID_PRODUCT_APPROVAL_TRANSITION');
+        (err as any).statusCode = 409;
+        throw err;
+      }
       existing.status = 'PUBLISHED';
       existing.isPublished = true;
       existing.adminRejectionReason = undefined;
+      existing.publishedAt = new Date().toISOString();
     } else {
       if (!reason?.trim()) {
         const err = new Error('REJECTION_REASON_MANDATORY');
         (err as any).statusCode = 400;
         throw err;
       }
-      existing.status = 'DRAFT';
+      if (existing.status !== 'PENDING_REVIEW') {
+        const err = new Error('INVALID_PRODUCT_REJECTION_TRANSITION');
+        (err as any).statusCode = 409;
+        throw err;
+      }
+      existing.status = 'REJECTED';
       existing.isPublished = false;
       existing.adminRejectionReason = reason;
     }
@@ -794,9 +1046,58 @@ export class CentralCatalogEngine {
       throw err;
     }
 
+    if (existing.status !== 'PUBLISHED') {
+      const err = new Error('INVALID_PRODUCT_SUSPENSION_TRANSITION');
+      (err as any).statusCode = 409;
+      throw err;
+    }
     existing.status = 'SUSPENDED';
     existing.isPublished = false;
     existing.adminRejectionReason = reason;
+    existing.updatedAt = new Date().toISOString();
+    this.products.set(id, existing);
+    return structuredClone(existing);
+  }
+
+  public restoreArchivedProduct(id: string, actorId: string, actorRole: string): ProductItem {
+    const existing = this.products.get(id);
+    if (!existing) {
+      const err = new Error('PRODUCT_NOT_FOUND');
+      (err as any).statusCode = 404;
+      throw err;
+    }
+    if (actorRole !== 'ADMIN' && existing.supplierId !== actorId) {
+      const err = new Error('FORBIDDEN_IDOR_PRODUCT_OWNERSHIP');
+      (err as any).statusCode = 403;
+      throw err;
+    }
+    if (existing.status !== 'ARCHIVED') {
+      const err = new Error('INVALID_PRODUCT_RESTORE_TRANSITION');
+      (err as any).statusCode = 409;
+      throw err;
+    }
+    existing.status = 'DRAFT';
+    existing.isPublished = false;
+    existing.updatedAt = new Date().toISOString();
+    this.products.set(id, existing);
+    return structuredClone(existing);
+  }
+
+  public reactivateSuspendedProduct(id: string): ProductItem {
+    const existing = this.products.get(id);
+    if (!existing) {
+      const err = new Error('PRODUCT_NOT_FOUND');
+      (err as any).statusCode = 404;
+      throw err;
+    }
+    if (existing.status !== 'SUSPENDED') {
+      const err = new Error('INVALID_PRODUCT_REACTIVATION_TRANSITION');
+      (err as any).statusCode = 409;
+      throw err;
+    }
+    existing.status = 'PUBLISHED';
+    existing.isPublished = true;
+    existing.publishedAt = new Date().toISOString();
     existing.updatedAt = new Date().toISOString();
     this.products.set(id, existing);
     return structuredClone(existing);
@@ -812,15 +1113,32 @@ export class CentralCatalogEngine {
     userId?: string
   ): CatalogSearchResult {
     let list = Array.from(this.products.values());
+    const now = Date.now();
+    const statusOf = (product: ProductItem): ProductStatus =>
+      product.status || (product.isPublished ? 'PUBLISHED' : 'DRAFT');
+    const isPubliclyVisible = (product: ProductItem) =>
+      statusOf(product) === 'PUBLISHED' &&
+      product.isPublished !== false &&
+      product.visibility !== 'PRIVATE' &&
+      (!product.expiresAt || Date.parse(product.expiresAt) > now) &&
+      (!product.categoryId || this.categories.get(product.categoryId)?.isActive === true) &&
+      (!product.subcategoryId || this.categories.get(product.subcategoryId)?.isActive === true);
 
-    // 1. Cloisonnement par rôle :
-    // - Client public ne voit QUE les produits PUBLISHED
-    // - Fournisseur voit ses propres produits (tous statuts) + les produits PUBLISHED des autres
-    // - Admin voit tout
-    if (userRole === 'CLIENT' || userRole === 'VISITEUR') {
-      list = list.filter((p) => p.status === 'PUBLISHED' || p.isPublished);
+    if (userRole === 'ADMIN') {
+      list = list.slice();
     } else if (userRole === 'FOURNISSEUR' && userId) {
-      list = list.filter((p) => p.supplierId === userId || p.status === 'PUBLISHED');
+      list = list.filter((product) =>
+        product.supplierId === userId || isPubliclyVisible(product)
+      );
+    } else {
+      list = list.filter(isPubliclyVisible);
+    }
+
+    if (criteria.productType) {
+      list = list.filter((product) => (product.productType || 'PRODUCT') === criteria.productType);
+    }
+    if (criteria.visibility) {
+      list = list.filter((product) => (product.visibility || 'PUBLIC') === criteria.visibility);
     }
 
     // 2. Recherche Textuelle
@@ -836,16 +1154,28 @@ export class CentralCatalogEngine {
         const descAr = p.description.ar?.toLowerCase().includes(q) ?? false;
         const suppMatch = p.supplierName.toLowerCase().includes(q);
         const specMatch = p.specifications?.some((s) => s.value.toLowerCase().includes(q)) ?? false;
-        return skuMatch || nameFr || nameEn || nameAr || descFr || descEn || descAr || suppMatch || specMatch;
+        const attributeMatch = Object.values(p.attributes || {}).some((value) =>
+          Array.isArray(value)
+            ? value.some((entry) => entry.toLowerCase().includes(q))
+            : String(value).toLowerCase().includes(q)
+        );
+        const tagMatch = p.tags?.some((tag) => tag.toLowerCase().includes(q)) ?? false;
+        return skuMatch || nameFr || nameEn || nameAr || descFr || descEn || descAr || suppMatch || specMatch || attributeMatch || tagMatch;
       });
     }
 
     // 3. Filtre Catégorie & Sous-Catégorie
     if (criteria.categoryId) {
-      list = list.filter((p) => p.categoryId === criteria.categoryId || p.category === criteria.categoryId);
+      const category = this.categories.get(criteria.categoryId);
+      list = list.filter((p) =>
+        p.categoryId === criteria.categoryId || Boolean(category && p.category === category.code)
+      );
     }
     if (criteria.subcategoryId) {
-      list = list.filter((p) => p.subcategoryId === criteria.subcategoryId || p.subcategory === criteria.subcategoryId);
+      const subcategory = this.categories.get(criteria.subcategoryId);
+      list = list.filter((p) =>
+        p.subcategoryId === criteria.subcategoryId || Boolean(subcategory && p.subcategory === subcategory.code)
+      );
     }
 
     // 4. Filtre Origine
@@ -882,10 +1212,39 @@ export class CentralCatalogEngine {
     if (criteria.supplierId) {
       list = list.filter((p) => p.supplierId === criteria.supplierId);
     }
+    if (criteria.productType) {
+      list = list.filter((p) => (p.productType || 'PRODUCT') === criteria.productType);
+    }
 
     // 10. Filtre Statut spécifique
     if (criteria.status) {
-      list = list.filter((p) => p.status === criteria.status);
+      list = list.filter((p) => statusOf(p) === criteria.status);
+    }
+    if (criteria.createdFrom) {
+      const from = Date.parse(criteria.createdFrom);
+      if (Number.isFinite(from)) list = list.filter((p) => Date.parse(p.createdAt || '') >= from);
+    }
+    if (criteria.createdTo) {
+      const to = Date.parse(criteria.createdTo);
+      if (Number.isFinite(to)) list = list.filter((p) => Date.parse(p.createdAt || '') <= to);
+    }
+    if (criteria.updatedFrom) {
+      const from = Date.parse(criteria.updatedFrom);
+      if (Number.isFinite(from)) list = list.filter((p) => Date.parse(p.updatedAt || p.createdAt || '') >= from);
+    }
+    if (criteria.updatedTo) {
+      const to = Date.parse(criteria.updatedTo);
+      if (Number.isFinite(to)) list = list.filter((p) => Date.parse(p.updatedAt || p.createdAt || '') <= to);
+    }
+    if (criteria.attributes && Object.keys(criteria.attributes).length > 0) {
+      list = list.filter((product) =>
+        Object.entries(criteria.attributes || {}).every(([key, expected]) => {
+          const value = product.attributes?.[key];
+          return Array.isArray(value)
+            ? value.some((entry) => entry.toLowerCase() === expected.toLowerCase())
+            : String(value ?? '').toLowerCase() === expected.toLowerCase();
+        })
+      );
     }
 
     // Calcul des Facettes sur les résultats filtrés
@@ -1042,24 +1401,70 @@ export class CentralCatalogEngine {
           continue;
         }
 
-        const nameFr = typeof item.name === 'string' ? item.name : item.name?.fr || item.sku;
-        const descFr = typeof item.description === 'string' ? item.description : item.description?.fr || '';
+        if (
+          !item.category ||
+          !item.categoryId ||
+          !this.categories.has(item.categoryId) ||
+          !item.name?.fr?.trim() ||
+          !item.name?.en?.trim() ||
+          !item.name?.ar?.trim() ||
+          !item.description?.fr?.trim() ||
+          !item.description?.en?.trim() ||
+          !item.description?.ar?.trim() ||
+          item.unitPrice === undefined ||
+          !item.currency ||
+          !item.unit ||
+          !item.originCountry ||
+          !item.incoterm ||
+          item.leadTimeDays === undefined ||
+          item.stockAvailable === undefined
+        ) {
+          errors.push({ row: rowIdx, sku: item.sku, error: 'CHAMPS_CATALOGUE_OBLIGATOIRES_MANQUANTS' });
+          continue;
+        }
+        const category = this.categories.get(item.categoryId);
+        const subcategory = item.subcategoryId ? this.categories.get(item.subcategoryId) : undefined;
+        if (
+          !category?.isActive ||
+          category.parentCategoryId ||
+          item.category.toUpperCase() !== category.code.toUpperCase() ||
+          (item.subcategoryId && (!subcategory?.isActive || subcategory.parentCategoryId !== category.id))
+        ) {
+          errors.push({ row: rowIdx, sku: item.sku, error: 'REFERENCE_CATEGORIE_INVALIDE' });
+          continue;
+        }
 
         const created = this.createProduct({
           sku: item.sku,
-          supplierId,
-          supplierName,
-          category: item.category || 'COLD_CHAIN',
-          name: { fr: nameFr, en: item.name?.en || '', ar: item.name?.ar || '' },
-          description: { fr: descFr, en: item.description?.en || '', ar: item.description?.ar || '' },
-          unitPrice: String(item.unitPrice || '10.00'),
-          currency: item.currency || 'EUR',
-          unit: item.unit || 'Palette',
-          stockAvailable: Number(item.stockAvailable || 0),
-          minOrderQuantity: Number(item.minOrderQuantity || 1),
-          originCountry: item.originCountry || 'MA',
-          incoterm: item.incoterm || 'FOB',
-          leadTimeDays: Number(item.leadTimeDays || 3),
+          supplierId: item.supplierId || supplierId,
+          supplierName: item.supplierName || supplierName,
+          category: item.category,
+          categoryId: item.categoryId,
+          subcategory: item.subcategory,
+          subcategoryId: item.subcategoryId,
+          name: item.name,
+          description: item.description,
+          unitPrice: String(item.unitPrice),
+          currency: item.currency,
+          unit: item.unit,
+          stockAvailable: Number(item.stockAvailable ?? 0),
+          minOrderQuantity: item.minOrderQuantity,
+          originCountry: item.originCountry,
+          incoterm: item.incoterm,
+          leadTimeDays: item.leadTimeDays,
+          productType: item.productType,
+          shortDescription: item.shortDescription,
+          brand: item.brand,
+          manufacturer: item.manufacturer,
+          tags: item.tags,
+          attributes: item.attributes,
+          specifications: item.specifications,
+          variants: item.variants,
+          priceTiers: item.priceTiers,
+          technicalDocuments: item.technicalDocuments,
+          visibility: item.visibility,
+          expiresAt: item.expiresAt,
+          originalLanguage: item.originalLanguage,
         });
 
         importedProducts.push(created);

@@ -42,6 +42,10 @@ export const AiCopilotWidget: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
 
+  // Extract resource ID from URL params (e.g. /client/commandes/cmd-123 → "cmd-123")
+  const resourceIdMatch = location.pathname.match(/\/([a-zA-Z0-9_\-]+)\/([a-zA-Z0-9_\-]+)\/([a-zA-Z0-9_\-]+)$/);
+  const currentResourceId = resourceIdMatch ? resourceIdMatch[3] : undefined;
+
   // États du widget
   const [isOpen, setIsOpen] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
@@ -49,33 +53,39 @@ export const AiCopilotWidget: React.FC = () => {
 
   // Modèle et conversations
   const [selectedModelId, setSelectedModelId] = useState('gemini-1.5-pro');
-  const [activeThreadId, setActiveThreadId] = useState<string>('thread-default-01');
-  const [threads, setThreads] = useState<CopilotConversationThread[]>(() => [
-    {
-      id: 'thread-default-01',
-      title: 'Accueil & Assistance Métier',
-      userId: currentUser.id,
-      userRole: currentUser.role,
-      currentPath: location.pathname,
-      modelId: 'gemini-1.5-pro',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      totalTokensConsumed: 120,
-      messages: [
-        {
-          id: 'msg-init-welcome',
-          threadId: 'thread-default-01',
-          sender: 'ASSISTANT',
-          text: `👋 Bonjour ! Je suis votre **Assistant IA TRADELINK Copilot**.
+  const [activeThreadId, setActiveThreadId] = useState<string>(() =>
+    import.meta.env.PROD ? '' : 'thread-default-01'
+  );
+  const [threads, setThreads] = useState<CopilotConversationThread[]>(() =>
+    import.meta.env.PROD
+      ? []
+      : [
+          {
+            id: 'thread-default-01',
+            title: 'Accueil & Assistance Métier',
+            userId: currentUser.id,
+            userRole: currentUser.role,
+            currentPath: location.pathname,
+            modelId: 'gemini-1.5-pro',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            totalTokensConsumed: 120,
+            messages: [
+              {
+                id: 'msg-init-welcome',
+                threadId: 'thread-default-01',
+                sender: 'ASSISTANT',
+                text: `👋 Bonjour ! Je suis votre **Assistant IA TRADELINK Copilot**.
 Je suis contextualisé pour votre rôle **${currentUser.role}** (${currentUser.companyName || 'Compte Entreprise'}).
 
 Comment puis-je vous assister aujourd'hui sur la page actuelle (\`${location.pathname}\`) ?`,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          modelUsed: 'Google Gemini 1.5 Pro',
-        },
-      ],
-    },
-  ]);
+                timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                modelUsed: 'Google Gemini 1.5 Pro',
+              },
+            ],
+          },
+        ]
+  );
 
   // Saisie et streaming
   const [inputValue, setInputValue] = useState('');
@@ -139,16 +149,18 @@ Comment puis-je vous assister aujourd'hui sur la page actuelle (\`${location.pat
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       totalTokensConsumed: 0,
-      messages: [
-        {
-          id: `msg-welcome-${Date.now()}`,
-          threadId: newThreadId,
-          sender: 'ASSISTANT',
-          text: `Nouvelle session avec **${selectedModelId}** pour **${currentUser.companyName || 'TradeLink'}** (${currentUser.role}). Posez vos questions sur vos commandes, produits, calculs financiers ou démarches KYC.`,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          modelUsed: selectedModelId,
-        },
-      ],
+      messages: import.meta.env.PROD
+        ? []
+        : [
+            {
+              id: `msg-welcome-${Date.now()}`,
+              threadId: newThreadId,
+              sender: 'ASSISTANT',
+              text: `Nouvelle session avec **${selectedModelId}** pour **${currentUser.companyName || 'TradeLink'}** (${currentUser.role}). Posez vos questions sur vos commandes, produits, calculs financiers ou démarches KYC.`,
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              modelUsed: selectedModelId,
+            },
+          ],
     };
     setThreads((prev) => [newThread, ...prev]);
     setActiveThreadId(newThreadId);
@@ -254,6 +266,7 @@ Comment puis-je vous assister aujourd'hui sur la page actuelle (\`${location.pat
         userRole: currentUser.role,
         companyName: currentUser.companyName,
         currentPath: location.pathname,
+        resourceId: currentResourceId,
         locale,
         modelId: selectedModelId,
         chunkDelayMs: 12,
@@ -394,15 +407,11 @@ Comment puis-je vous assister aujourd'hui sur la page actuelle (\`${location.pat
                   <h3 className="text-xs font-bold font-mono tracking-tight text-white">
                     TradeLink Copilot
                   </h3>
-                  <span
-                    className={`inline-flex items-center px-1.5 py-0.2 rounded-full text-[9px] font-bold ${
-                      isStreaming
-                        ? 'bg-amber-500/20 text-amber-300 animate-pulse'
-                        : 'bg-emerald-500/20 text-emerald-300'
-                    }`}
-                  >
-                    {isStreaming ? 'STREAMING...' : 'ONLINE'}
-                  </span>
+                  {isStreaming && (
+                    <span className="inline-flex items-center px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-amber-500/20 text-amber-300 animate-pulse">
+                      STREAMING...
+                    </span>
+                  )}
                 </div>
                 <p className="text-[10px] text-teal-200/80 flex items-center gap-1">
                   <span>Rôle {currentUser.role}</span>
@@ -471,10 +480,6 @@ Comment puis-je vous assister aujourd'hui sur la page actuelle (\`${location.pat
                   </option>
                 ))}
               </select>
-            </div>
-            <div className="flex items-center gap-1 text-[10px] text-slate-500 dark:text-teal-400">
-              <Sparkles className="w-3 h-3 text-[#E85D22]" />
-              <span>RAG RBAC Actif</span>
             </div>
           </div>
 
@@ -663,18 +668,20 @@ Comment puis-je vous assister aujourd'hui sur la page actuelle (\`${location.pat
           </div>
 
           {/* E. Suggestions de Prompts Rapides Contextuels */}
-          <div className="px-3 py-1.5 bg-slate-50 dark:bg-[#062023] border-t border-slate-200 dark:border-teal-900/60 flex gap-1.5 overflow-x-auto text-[10px]">
-            {getContextualPromptPills().map((pill, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => handleSendMessage(pill)}
-                className="whitespace-nowrap px-2 py-1 rounded-full bg-white dark:bg-[#0C3439] border border-slate-200 dark:border-teal-800 text-slate-700 dark:text-teal-100 hover:border-[#E85D22] hover:text-[#E85D22] transition-colors"
-              >
-                {pill}
-              </button>
-            ))}
-          </div>
+          {!import.meta.env.PROD && (
+            <div className="px-3 py-1.5 bg-slate-50 dark:bg-[#062023] border-t border-slate-200 dark:border-teal-900/60 flex gap-1.5 overflow-x-auto text-[10px]">
+              {getContextualPromptPills().map((pill, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => handleSendMessage(pill)}
+                  className="whitespace-nowrap px-2 py-1 rounded-full bg-white dark:bg-[#0C3439] border border-slate-200 dark:border-teal-800 text-slate-700 dark:text-teal-100 hover:border-[#E85D22] hover:text-[#E85D22] transition-colors"
+                >
+                  {pill}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* F. Puces des Pièces Jointes en attente d'envoi */}
           {attachments.length > 0 && (

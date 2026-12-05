@@ -22,7 +22,17 @@ import {
 } from '../types';
 import { TradeGlossaryManager } from './tradeGlossary';
 import { generateSha256Hash, getSecureRandomAlphanumeric } from './securityCrypto';
+// geminiAiService conservé pour compatibilité avec le code existant
 import { geminiAiService } from './geminiAiService';
+
+// Référence optionnelle vers le service de métriques hybrides (V6.2)
+// Initialisée par setHybridMetricsProvider() pour éviter les imports circulaires
+let _hybridMetricsProvider: (() => Record<string, unknown>) | null = null;
+
+/** Appelé par hybridEngine.ts lors de son initialisation pour injecter les métriques */
+export function setHybridMetricsProvider(fn: () => Record<string, unknown>): void {
+  _hybridMetricsProvider = fn;
+}
 
 export type ExtendedTranslationLocale = SupportedLocale | 'es';
 
@@ -50,7 +60,7 @@ export interface TranslationResponseResult {
   glossaryApplied: boolean;
   isInformativeOnly: boolean;
   isCertified?: boolean;
-  provenance?: 'TRADELINK_NEURAL_GLOSSARY' | 'GOOGLE_GEMINI_NEURAL' | 'STATIC_BUNDLE';
+  provenance?: 'TRADELINK_NEURAL_GLOSSARY' | 'GOOGLE_GEMINI_NEURAL' | 'STATIC_BUNDLE' | 'GOOGLE_CLOUD_TRANSLATE';
   translatedAt?: string;
   legalDisclaimer?: string;
   redactedTermsCount: number;
@@ -319,7 +329,9 @@ export class CentralTranslationService {
   }
 
   /**
-   * Version asynchrone compatible Promise avec moteur neuronal Google Gemini
+   * Version asynchrone compatible Promise — délègue au moteur hybride
+   * (Google Cloud Translation + Gemini + fallback regex).
+   * translateTextSync() reste intact et est utilisé comme dernier recours.
    */
   public static async translateText(
     options: TranslationRequestOptions
@@ -328,79 +340,15 @@ export class CentralTranslationService {
     if (!textToTranslate || (options.sourceLang && options.sourceLang === options.targetLang)) {
       return this.translateTextSync(options);
     }
-
-    const detected = this.detectLanguage(textToTranslate).detectedLang;
-    const sourceLang: ExtendedTranslationLocale =
-      options.sourceLang ?? (detected === 'unknown' ? 'fr' : (detected as ExtendedTranslationLocale));
-    const targetLang: ExtendedTranslationLocale = options.targetLang;
-
-    if (sourceLang === targetLang) {
+    // Delegate to the hybrid engine: Google Cloud Translation + Gemini + regex fallback
+    try {
+      // Dynamic import avoids circular dependency during module initialization
+      const { hybridTranslationEngine } = await import('./translation/hybridEngine');
+      return await hybridTranslationEngine.translate(options);
+    } catch {
+      // If hybrid engine import or execution fails, fall back to sync regex engine
       return this.translateTextSync(options);
     }
-
-    // Protection et désensibilisation
-    const { sanitizedText, redactionMap } = this.redactSensitiveData(textToTranslate);
-    const { protectedText, placeholdersMap } = this.preserveTechnicalTokens(
-      sanitizedText,
-      options.preserveTerms
-    );
-
-    // Tentative via Google Gemini si configuré dans l'environnement
-    if (geminiAiService.isConfigured()) {
-      try {
-        const prompt = `Traduis fidèlement ce texte B2B du ${sourceLang.toUpperCase()} vers le ${targetLang.toUpperCase()}.
-Conserve strictement tous les identifiants techniques au format __TL_TOKEN_x__ et __TL_REDACTED_x__.
-Texte à traduire :
-${protectedText}`;
-
-        const geminiRes = await geminiAiService.generateContent(prompt, {
-          model: 'gemini-1.5-flash',
-          temperature: 0.1,
-          systemInstruction: 'Tu es le traducteur assermenté multilingue B2B officiel de TradeLink.',
-        });
-
-        if (geminiRes.text && geminiRes.text.trim()) {
-          const { transformedText: withGlossary, termsAppliedCount } =
-            TradeGlossaryManager.applyGlossaryToText(geminiRes.text.trim(), sourceLang, targetLang);
-
-          let finalTranslated = withGlossary;
-          for (const [placeholder, token] of placeholdersMap.entries()) {
-            finalTranslated = finalTranslated.split(placeholder).join(token);
-          }
-          for (const [placeholder, secret] of redactionMap.entries()) {
-            finalTranslated = finalTranslated.split(placeholder).join(secret);
-          }
-
-          const cacheKey = generateSha256Hash(`${sourceLang}:${targetLang}:${textToTranslate}`);
-          this.inMemoryCache.set(cacheKey, {
-            translatedText: finalTranslated,
-            confidence: 0.99,
-            glossaryApplied: termsAppliedCount > 0,
-            hitCount: 1,
-            cachedAt: Date.now(),
-          });
-
-          return {
-            originalText: textToTranslate,
-            sourceLang,
-            translatedText: finalTranslated,
-            targetLang,
-            confidenceScore: 0.99,
-            engineVersion: 'tradelink-gemini-neural-v6.1',
-            cached: false,
-            durationMs: 35,
-            glossaryApplied: termsAppliedCount > 0,
-            isInformativeOnly: options.entityType === 'DOCUMENT',
-            redactedTermsCount: redactionMap.size,
-            translationHash: cacheKey,
-          };
-        }
-      } catch (err) {
-        console.warn('[CentralTranslationService] Gemini translation fallback to sync engine:', err);
-      }
-    }
-
-    return this.translateTextSync(options);
   }
 
   /**
@@ -726,8 +674,9 @@ ${protectedText}`;
 
   /**
    * 8. Préservation inviolable des identifiants techniques et acronymes
+   * Public depuis V6.2 : réutilisé par HybridTranslationEngine.
    */
-  private static preserveTechnicalTokens(
+  public static preserveTechnicalTokens(
     text: string,
     extraTerms: string[] = []
   ): {
@@ -1123,18 +1072,44 @@ ${protectedText}`;
   }
 
   /**
-   * 10. Statistiques du moteur de traduction
+   * 10. Statistiques du moteur de traduction hybride V6.2
    */
   public static getEngineMetrics() {
-    return {
-      version: this.ENGINE_VERSION,
+    // Merge hybrid engine stats with legacy in-memory counters
+    let hybridStats = {
       totalRequests: this.totalRequestsCount,
+      googleCloudRequests: 0,
+      geminiRequests: 0,
+      fallbackRequests: 0,
       cacheHits: this.cacheHitsCount,
+      cacheMisses: 0,
       cacheHitRatePct: this.totalRequestsCount > 0 ? (this.cacheHitsCount / this.totalRequestsCount) * 100 : 0,
+      googleCloudCharacters: 0,
+      geminiCharacters: 0,
+      totalCharacters: this.charactersTranslatedToday,
+      avgLatencyMs: 0,
+      errorsByProvider: {} as Record<string, number>,
+      estimatedCostUsd: 0,
+      supportedLanguages: ['fr', 'en', 'ar'],
+      engineVersion: 'tradelink-hybrid-v6.2',
+      quotaRemainingCharacters: Math.max(0, this.DAILY_QUOTA_CHARACTERS - this.charactersTranslatedToday),
+    };
+
+    try {
+      // translationMetricsService is imported statically above
+      if (_hybridMetricsProvider) {
+        hybridStats = { ...hybridStats, ..._hybridMetricsProvider() };
+      }
+    } catch {
+      // Hybrid metrics provider not yet registered — use legacy counters
+    }
+
+    return {
+      ...hybridStats,
+      // Legacy fields kept for backward compatibility
+      version: this.ENGINE_VERSION,
       cachedEntriesCount: this.inMemoryCache.size,
       charactersTranslatedToday: this.charactersTranslatedToday,
-      quotaRemainingCharacters: Math.max(0, this.DAILY_QUOTA_CHARACTERS - this.charactersTranslatedToday),
-      supportedLanguages: ['fr', 'en', 'ar', 'es'],
     };
   }
 

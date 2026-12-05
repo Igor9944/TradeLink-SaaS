@@ -87,6 +87,8 @@ services:
       - RATE_LIMIT_EXPORT_MAX=${RATE_LIMIT_EXPORT_MAX:-30}
       - RATE_LIMIT_TRANSLATION_MAX=${RATE_LIMIT_TRANSLATION_MAX:-100}
       - S3_ENDPOINT=http://minio:9000
+      - S3_REGION=${S3_REGION:-eu-west-1}
+      - S3_FORCE_PATH_STYLE=${S3_FORCE_PATH_STYLE:-true}
       - S3_BUCKET_DOCS=${S3_BUCKET_DOCS:-tradelink-encrypted-documents}
       - S3_BUCKET_BACKUPS=${S3_BUCKET_BACKUPS:-tradelink-encrypted-backups}
       - S3_ACCESS_KEY=${S3_ACCESS_KEY:?S3_ACCESS_KEY_REQUIRED}
@@ -94,6 +96,7 @@ services:
       - KMS_PROVIDER=${KMS_PROVIDER:-HASHICORP_VAULT_KMS}
       - KMS_VAULT_ADDR=http://vault:8200
       - KMS_VAULT_TOKEN=${KMS_VAULT_TOKEN:?KMS_VAULT_TOKEN_REQUIRED}
+      - KMS_VAULT_TRANSIT_KEY=${KMS_VAULT_TRANSIT_KEY:-tradelink-kyc-dek}
       - KMS_MASTER_KEY_ALIAS=${KMS_MASTER_KEY_ALIAS:-alias/tradelink-prod-kek-v6}
       - KMS_ALGORITHM=${KMS_ALGORITHM:-AES-256-GCM}
       - CLAMAV_HOST=clamav

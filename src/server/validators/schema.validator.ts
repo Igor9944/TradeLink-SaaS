@@ -85,6 +85,22 @@ export const KycDecisionZodSchema = z.object({
   adminNotes: z.string().trim().optional(),
 }).passthrough();
 
+export const KycCompanyProfileZodSchema = z.object({
+  companyLegalType: z.string().trim().max(100).optional(),
+  registrationNumber: z.string().trim().max(150).optional(),
+  representativeName: z.string().trim().max(200).optional(),
+  representativeIdNumber: z.string().trim().max(150).optional(),
+  representativeNationality: z.string().trim().max(100).optional(),
+  businessAddress: z.string().trim().max(500).optional(),
+  city: z.string().trim().max(150).optional(),
+  postalCode: z.string().trim().max(40).optional(),
+  phoneNumber: z.string().trim().max(40).optional(),
+  legalCapital: z.number().finite().nonnegative().optional(),
+  incorporationDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+}).strict().refine((profile) => Object.keys(profile).length > 0, {
+  message: 'Au moins un champ du profil KYC doit être fourni.',
+});
+
 export const DayCountBasisZodSchema = z.enum(['ACT/365', 'ACT/360', 'ACT/ACT']);
 
 export const PaginationQueryZodSchema = z.object({
@@ -96,11 +112,177 @@ export const PaginationQueryZodSchema = z.object({
   sortOrder: z.enum(['asc', 'desc']).optional(),
 }).passthrough();
 
+const CatalogLocalizedTextZodSchema = z.object({
+  fr: z.string().trim(),
+  en: z.string().trim(),
+  ar: z.string().trim(),
+});
+
+const CatalogCategoryTextZodSchema = z.object({
+  fr: z.string().trim().min(1),
+  en: z.string().trim().min(1),
+  ar: z.string().trim().min(1),
+  es: z.string().trim().optional().default(''),
+});
+
+const CatalogIcon3DZodSchema = z.enum([
+  'delivery-van', 'scooter', 'air-freight', 'sea-freight', 'drone', 'container',
+  'rail-freight', 'parcel-stack', 'pallet-load', 'fragile', 'cold-chain', 'returns',
+  'warehouse', 'forklift', 'hand-truck', 'conveyor', 'mailbox', 'location-pin',
+  'live-tracking', 'global-reach', 'route-map', 'scanner', 'checklist', 'weight-check',
+  'courier-helmet', 'handover', 'courier-bag', 'fast-delivery', 'insured', 'support',
+  'semi-truck', 'cargo-bike', 'shelving-rack', 'warehouse-robot', 'gantry-crane',
+  'parcel-locker', 'secure-parcel', 'eco-delivery', 'hazardous-goods', 'temperature',
+  'invoice', 'customs-stamp', 'proof-of-delivery', 'shipping-label', 'analytics',
+  'scheduled-drop', 'payment', 'fuel', 'fleet-keys', 'doorstep-drop',
+]);
+
+const ProductCategoryAttributeZodSchema = z.object({
+  id: z.string().trim().min(1),
+  key: z.string().trim().min(1).max(80),
+  label: CatalogLocalizedTextZodSchema,
+  type: z.enum(['TEXT', 'NUMBER', 'SELECT', 'MULTI_SELECT', 'BOOLEAN', 'MEASUREMENT', 'RANGE', 'DATE']),
+  required: z.boolean().optional(),
+  options: z.array(z.string().trim().min(1)).optional(),
+  unit: z.string().trim().max(24).optional(),
+  dependsOn: z.object({
+    attributeId: z.string().trim().min(1),
+    value: z.string().trim(),
+  }).optional(),
+});
+
+const ProductSpecificationZodSchema = z.object({
+  key: z.string().trim().min(1).max(100),
+  value: z.string().trim().max(1000),
+  category: z.string().trim().max(100).optional(),
+});
+
+const ProductVariantZodSchema = z.object({
+  id: z.string().trim().min(1),
+  sku: z.string().trim().min(1).max(100),
+  name: z.string().trim().min(1).max(160),
+  attributes: z.record(z.string(), z.string()),
+  priceDelta: z.string().trim().regex(/^[+-]?\d{1,12}(?:\.\d{1,4})?$/),
+  stockAvailable: z.number().int().min(0),
+  isDefault: z.boolean().optional(),
+});
+
+const ProductPriceTierZodSchema = z.object({
+  minQuantity: z.number().int().min(1),
+  maxQuantity: z.number().int().min(1).optional(),
+  unitPrice: z.string().trim().regex(/^\d{1,12}(?:\.\d{1,4})?$/),
+  discountPct: z.string().trim().regex(/^\d{1,3}(?:\.\d{1,4})?$/).optional(),
+});
+
+const ProductTechnicalDocumentZodSchema = z.object({
+  id: z.string().trim().min(1),
+  title: z.string().trim().min(1).max(160),
+  fileName: z.string().trim().min(1).max(255),
+  url: z.string().trim().min(1).max(2048),
+  mimeType: z.string().trim().max(120).optional(),
+  sha256: z.string().trim().regex(/^[a-fA-F0-9]{64}$/).optional(),
+});
+
+export const CatalogCategoryCreateZodSchema = z.object({
+  code: z.string().trim().min(2).max(64),
+  slug: z.string().trim().min(2).max(100).optional(),
+  name: CatalogCategoryTextZodSchema,
+  description: CatalogCategoryTextZodSchema,
+  parentCategoryId: z.string().trim().min(1).optional(),
+  icon3d: CatalogIcon3DZodSchema.optional(),
+  imageUrl: z.string().trim().optional(),
+  displayOrder: z.number().int().min(0).optional(),
+  isActive: z.boolean().optional(),
+  allowedProductTypes: z.array(z.enum(['PRODUCT', 'SERVICE'])).optional(),
+  attributes: z.array(ProductCategoryAttributeZodSchema).optional(),
+  seoMetadata: z.record(z.string(), z.string()).optional(),
+}).strict();
+
+export const CatalogCategoryUpdateZodSchema = CatalogCategoryCreateZodSchema.partial().extend({
+  parentCategoryId: z.string().trim().min(1).nullable().optional(),
+}).strict();
+
+export const CatalogProductCreateZodSchema = z.object({
+  sku: z.string().trim().min(1).max(100),
+  productType: z.enum(['PRODUCT', 'SERVICE']).optional(),
+  supplierId: z.string().trim().optional(),
+  supplierName: z.string().trim().optional(),
+  supplierCountry: z.string().trim().optional(),
+  category: z.string().trim().min(1),
+  categoryId: z.string().trim().optional(),
+  subcategory: z.string().trim().optional(),
+  subcategoryId: z.string().trim().optional(),
+  name: CatalogLocalizedTextZodSchema,
+  shortDescription: CatalogLocalizedTextZodSchema.optional(),
+  description: CatalogLocalizedTextZodSchema,
+  brand: z.string().trim().max(120).optional(),
+  manufacturer: z.string().trim().max(160).optional(),
+  tags: z.array(z.string().trim().min(1).max(40)).max(30).optional(),
+  specifications: z.array(ProductSpecificationZodSchema).max(100).optional(),
+  variants: z.array(ProductVariantZodSchema).max(100).optional(),
+  priceTiers: z.array(ProductPriceTierZodSchema).max(50).optional(),
+  technicalDocuments: z.array(ProductTechnicalDocumentZodSchema).max(50).optional(),
+  attributes: z.record(z.string(), z.union([
+    z.string().max(1000),
+    z.number().finite(),
+    z.boolean(),
+    z.array(z.string().max(120)).max(100),
+  ])).optional(),
+  visibility: z.enum(['PUBLIC', 'PRIVATE']).optional(),
+  unitPrice: z.string().trim().regex(/^\d{1,12}(?:\.\d{1,4})?$/),
+  currency: z.string().trim().length(3),
+  taxRate: z.string().trim().regex(/^\d{1,3}(?:\.\d{1,4})?$/).optional(),
+  unit: z.string().trim().min(1).max(40),
+  stockAvailable: z.number().int().min(0),
+  minStockAlert: z.number().int().min(0).optional(),
+  minOrderQuantity: z.number().int().min(1).optional(),
+  icon3d: CatalogIcon3DZodSchema.optional(),
+  photos: z.array(z.string().trim().min(1)).max(20).optional(),
+  gallery: z.array(z.string().trim().min(1)).max(20).optional(),
+  originCountry: z.string().trim().min(1).max(80),
+  incoterm: z.string().trim().min(1).max(30),
+  leadTimeDays: z.number().int().min(0),
+  originalLanguage: z.enum(['fr', 'en', 'ar', 'es']).optional(),
+  expiresAt: z.string().datetime().optional(),
+}).strict();
+
+export const CatalogProductUpdateZodSchema = CatalogProductCreateZodSchema.partial().strict();
+
+export const CatalogModerationZodSchema = z.object({
+  action: z.enum(['APPROVE', 'REJECT', 'REQUEST_CHANGES']),
+  reason: z.string().trim().max(2000).optional(),
+}).strict();
+
+export const CatalogProductSearchQueryZodSchema = z.object({
+  search: z.string().trim().max(200).optional(),
+  categoryId: z.string().trim().max(128).optional(),
+  category: z.string().trim().max(128).optional(),
+  subcategoryId: z.string().trim().max(128).optional(),
+  subcategory: z.string().trim().max(128).optional(),
+  originCountry: z.string().trim().max(80).optional(),
+  country: z.string().trim().max(80).optional(),
+  minPrice: z.string().trim().regex(/^\d{1,12}(?:\.\d{1,4})?$/).optional(),
+  maxPrice: z.string().trim().regex(/^\d{1,12}(?:\.\d{1,4})?$/).optional(),
+  currency: z.string().trim().length(3).optional(),
+  inStockOnly: z.enum(['true', 'false']).optional(),
+  maxMoq: z.string().regex(/^\d+$/).optional(),
+  incoterm: z.string().trim().max(30).optional(),
+  supplierId: z.string().trim().max(128).optional(),
+  productType: z.enum(['PRODUCT', 'SERVICE']).optional(),
+  visibility: z.enum(['PUBLIC', 'PRIVATE']).optional(),
+  status: z.enum(['DRAFT', 'INCOMPLETE', 'PENDING_REVIEW', 'PUBLISHED', 'REJECTED', 'ARCHIVED', 'SUSPENDED', 'EXPIRED']).optional(),
+  sortBy: z.enum(['PRICE_ASC', 'PRICE_DESC', 'NEWEST', 'NAME_ASC', 'AVAILABILITY_DESC']).optional(),
+  createdFrom: z.string().datetime({ offset: true }).optional(),
+  createdTo: z.string().datetime({ offset: true }).optional(),
+  updatedFrom: z.string().datetime({ offset: true }).optional(),
+  updatedTo: z.string().datetime({ offset: true }).optional(),
+}).passthrough();
+
 // Auth & Identity Zod Schemas
 export const AuthRegisterZodSchema = z.object({
   email: z.string().trim().email(),
   password: z.string().min(1),
-  companyName: z.string().trim().min(1),
+  companyName: z.string().trim().optional(),
   fullName: z.string().trim().optional(),
   firstName: z.string().trim().optional(),
   lastName: z.string().trim().optional(),
@@ -110,6 +292,9 @@ export const AuthRegisterZodSchema = z.object({
   businessAddress: z.string().trim().optional(),
   city: z.string().trim().optional(),
   postalCode: z.string().trim().optional(),
+  sector: z.string().trim().optional(),
+  website: z.string().trim().optional(),
+  commercialDescription: z.string().trim().optional(),
   requestedRole: z.string().trim().optional(),
   termsAccepted: z.boolean().optional(),
   privacyAccepted: z.boolean().optional(),
@@ -127,7 +312,6 @@ export const AuthLoginZodSchema = z.object({
 export const AuthVerifyOtpZodSchema = z.object({
   email: z.string().trim().email(),
   code: z.string().trim().min(1),
-  approveClientOnboarding: z.boolean().optional(),
 }).passthrough();
 
 export const AuthVerifyPhoneZodSchema = z.object({
@@ -150,6 +334,20 @@ export const AuthForgotPasswordZodSchema = z.object({
 export const AuthResetPasswordZodSchema = z.object({
   token: z.string().trim().min(1),
   newPassword: z.string().min(1),
+}).passthrough();
+
+export const AuthChangePasswordZodSchema = z.object({
+  currentPassword: z.string().min(1),
+  newPassword: z.string().min(12),
+}).passthrough();
+
+export const AuthRequestEmailChangeZodSchema = z.object({
+  currentPassword: z.string().min(1),
+  newEmail: z.string().trim().email(),
+}).passthrough();
+
+export const AuthVerifyEmailChangeZodSchema = z.object({
+  code: z.string().trim().regex(/^\d{6}$/),
 }).passthrough();
 
 export const AdminSuspendUserZodSchema = z.object({
@@ -227,21 +425,34 @@ export const KycUploadDocumentZodSchema = z.object({
 }).passthrough();
 
 // Logistics Zod Schemas
-export const ShipmentGpsZodSchema = z.object({
-  latitude: z.number().min(-90).max(90),
-  longitude: z.number().min(-180).max(180),
-  city: z.string().trim().optional(),
-  country: z.string().trim().optional(),
-  speedKmh: z.number().nonnegative().optional(),
-  temperatureC: z.number().optional(),
-}).passthrough();
-
 export const LogisticsIncidentCreateZodSchema = z.object({
   shipmentId: z.string().trim().min(1),
   title: z.string().trim().min(1),
   description: z.string().trim().min(1),
   severity: z.string().trim().min(1),
-}).passthrough();
+  category: z.enum([
+    'COLD_CHAIN_BREACH',
+    'VEHICLE_BREAKDOWN',
+    'ACCIDENT',
+    'CUSTOMS_DELAY',
+    'DAMAGED_CARGO',
+    'CLIENT_ABSENT',
+    'ACCESS_RESTRICTED',
+    'WEATHER_HAZARD',
+    'OTHER',
+  ]).optional(),
+  evidencePhotos: z.array(z.string()).optional(),
+});
+
+export const ProofOfDeliveryCreateZodSchema = z.object({
+  recipientFullName: z.string().trim().min(3),
+  recipientIdNumber: z.string().trim().optional(),
+  recipientRoleOrTitle: z.string().trim().optional(),
+  signedAt: z.string().trim().optional(),
+  digitalSignatureSvg: z.string().min(10),
+  proofPhotoUri: z.string().optional(),
+  deliveryNotes: z.string().optional(),
+});
 
 // Stocks Zod Schemas
 export const StockMovementLegacyZodSchema = z.object({
@@ -264,13 +475,50 @@ export const StockMovementLegacyZodSchema = z.object({
   referenceDocument: z.string().optional(),
 }).passthrough();
 
+const StockMovementTypeZodSchema = z.enum([
+  'INBOUND_RECEIPT',
+  'OUTBOUND_SHIPMENT',
+  'ORDER_RESERVATION',
+  'RESERVATION_RELEASE',
+  'INVENTORY_ADJUSTMENT',
+  'SCRAP_OR_LOSS',
+  'CUSTOMER_RETURN',
+]);
+
+export const StockInboundZodSchema = z.object({
+  productId: z.string().trim().min(1).max(128),
+  quantity: z.number().int().positive(),
+  reason: z.string().trim().min(1).max(2000),
+  referenceDocument: z.string().trim().max(256).optional(),
+  batchNumber: z.string().trim().max(256).optional(),
+}).strict();
+
+export const StockAdjustmentZodSchema = z.object({
+  productId: z.string().trim().min(1).max(128),
+  newStockAvailable: z.number().int().min(0).optional(),
+  deltaAvailable: z.number().int().refine((value) => value !== 0, 'Adjustment must not be zero').optional(),
+  reason: z.string().trim().min(1).max(2000),
+  movementType: StockMovementTypeZodSchema.optional(),
+  referenceDocument: z.string().trim().max(256).optional(),
+  batchNumber: z.string().trim().max(256).optional(),
+}).strict().refine(
+  (payload) => (payload.newStockAvailable === undefined) !== (payload.deltaAvailable === undefined),
+  'Exactly one stock adjustment value is required'
+);
+
 // Translation, Support, Accounting, AI Zod Schemas
 export const TranslationDetectZodSchema = z.object({
-  text: z.string(),
+  text: z
+    .string()
+    .min(1, 'Le texte ne peut pas être vide.')
+    .max(10000, 'Le texte pour la détection ne peut pas dépasser 10 000 caractères.'),
 }).passthrough();
 
 export const TranslationTextZodSchema = z.object({
-  text: z.string().min(1),
+  text: z
+    .string()
+    .min(1, 'Le texte ne peut pas être vide.')
+    .max(50000, 'Le texte ne peut pas dépasser 50 000 caractères.'),
   sourceLang: z.enum(['fr', 'en', 'ar', 'es']).optional(),
   targetLang: z.enum(['fr', 'en', 'ar', 'es']),
   domain: z.string().optional(),
@@ -472,3 +720,5 @@ export function validateCalculationPayload(body: Record<string, any>): {
     basis,
   };
 }
+
+// (TranslationTextZodSchema et TranslationDetectZodSchema sont déclarés plus haut — V6.2 : validations renforcées sur les schemas existants)

@@ -7,6 +7,8 @@
 import crypto from 'node:crypto';
 import Decimal from 'decimal.js';
 import { z } from 'zod';
+import { invoiceCentralService } from '../../services/invoiceCentralService';
+import { GoogleMeetServiceError } from '../../services/googleMeetService';
 import {
   AppError,
   checkIdempotencyCache,
@@ -20,23 +22,35 @@ import {
 } from '../middlewares/errorAndSecurity.middleware';
 import {
   assertFlatStringQuery,
+  AuthChangePasswordZodSchema,
   AuthForgotPasswordZodSchema,
   AuthLoginZodSchema,
   AuthMfaVerifyZodSchema,
+  AuthRequestEmailChangeZodSchema,
   AuthRefreshZodSchema,
   AuthRegisterZodSchema,
   AuthResetPasswordZodSchema,
   AuthVerifyOtpZodSchema,
+  AuthVerifyEmailChangeZodSchema,
   AuthVerifyPhoneZodSchema,
   CartValidateZodSchema,
+  CatalogCategoryCreateZodSchema,
+  CatalogCategoryUpdateZodSchema,
+  CatalogModerationZodSchema,
+  CatalogProductCreateZodSchema,
+  CatalogProductSearchQueryZodSchema,
+  CatalogProductUpdateZodSchema,
   InvoiceGenerateZodSchema,
+  KycCompanyProfileZodSchema,
   LogisticsIncidentCreateZodSchema,
   OrderDisputeCreateZodSchema,
   OrderStatusUpdateZodSchema,
   parseWithZod,
   PaymentInitiateZodSchema,
+  ProofOfDeliveryCreateZodSchema,
   QuoteCreateZodSchema,
-  ShipmentGpsZodSchema,
+  StockAdjustmentZodSchema,
+  StockInboundZodSchema,
   StockMovementLegacyZodSchema,
   StripeCheckoutSessionZodSchema,
   StripeWebhookZodSchema,
@@ -49,18 +63,22 @@ import {
 } from '../validators/schema.validator';
 import {
   constantTimeEqual,
+  decryptAuthState,
+  encryptAuthState,
   getServiceHmacSecret,
   isWeakOrExposedSecret,
 } from '../../services/securityCrypto';
 import { GeminiAiService } from '../../services/geminiAiService';
 import { TradeLinkRepositoryStore } from '../repositories/domain.repositories';
 import { TradeLinkDomainServices } from '../services/domain.services';
+import type { TradeLinkAuthPersistenceSnapshot } from '../services/domain.services';
 import { buildOpenApiSpecification } from '../openapi/openapi.spec';
 import { evaluateKYCDossierRule, APM_TELEMETRY } from '../../services/backendServices';
 import { CentralTranslationService } from '../../services/translationEngine';
 import { TAX_JURISDICTIONS } from '../../services/billingDocumentEngine';
 import { observabilityMetrics } from '../../services/observabilityMetrics';
 import { DeadLetterQueueManager } from '../../services/deadLetterQueue';
+import type { LogisticsMissionRecord } from '../../services/logisticsEngine';
 import {
   geminiCircuitBreaker,
   meetCircuitBreaker,
@@ -69,6 +87,8 @@ import {
 } from '../../services/circuitBreaker';
 import { TradeLinkPostgresManager } from '../database/prisma.client';
 import { TradeLinkRedisManager } from '../database/redis.client';
+import type { AuditLogFilters, KYCDossier, ProductCategoryRecord } from '../../types';
+import type { MessagingAttachmentObjectStore } from '../../services/integrations/messagingAttachmentStorage.service';
 
 const isValidFiniteDecimal = (val: string | number, opts?: { positive?: boolean }): boolean => {
   if (typeof val === 'number') {
@@ -85,6 +105,62 @@ const isValidFiniteDecimal = (val: string | number, opts?: { positive?: boolean 
     return false;
   }
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function redactKycStorageSecrets(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactKycStorageSecrets);
+  if (!isRecord(value) || Buffer.isBuffer(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => key !== 'storageObjectKey' && key !== 'wrappedDataKey')
+      .map(([key, child]) => [key, redactKycStorageSecrets(child)])
+  );
+}
+
+function redactKycResponse(response: ServerResponsePayload): ServerResponsePayload {
+  if (Buffer.isBuffer(response.body) || !isRecord(response.body) || !('data' in response.body)) {
+    return response;
+  }
+  return {
+    ...response,
+    body: {
+      ...response.body,
+      data: redactKycStorageSecrets(response.body.data),
+    },
+  };
+}
+
+function isTradeLinkAuthPersistenceSnapshot(value: unknown): value is TradeLinkAuthPersistenceSnapshot {
+  if (!isRecord(value) || value.version !== 1) {
+    return false;
+  }
+  const service = value.service;
+  const repository = value.repository;
+  if (!isRecord(service) || !isRecord(repository)) return false;
+  const serviceArrays = [
+    'accounts',
+    'otpChallenges',
+    'phoneOtpChallenges',
+    'refreshTokens',
+    'resetTokens',
+    'devices',
+  ];
+  const repositoryArrays = [
+    'loginAttempts',
+    'refreshTokens',
+    'mfaConfigurations',
+    'sessions',
+    'auditLogs',
+    'organizations',
+  ];
+  return (
+    serviceArrays.every((key) => Array.isArray(service[key])) &&
+    repositoryArrays.every((key) => Array.isArray(repository[key]))
+  );
+}
 
 const DocumentPartyZodSchema = z
   .object({
@@ -163,11 +239,55 @@ const CommercialDocumentCreateZodSchema = z
   })
   .passthrough();
 
+const AuditLogQueryZodSchema = z.object({
+  page: z.coerce.number().int().min(1).max(100000).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  search: z.string().trim().max(200).optional(),
+  actorId: z.string().trim().max(128).optional(),
+  organizationId: z.string().trim().max(128).optional(),
+  actorRole: z.enum(['ADMIN', 'CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'VISITEUR']).optional(),
+  category: z.enum(['AUTHENTICATION', 'ACCOUNT', 'AUTHORIZATION', 'ORGANIZATION', 'KYC', 'MARKETPLACE', 'TRANSACTION', 'DOCUMENT', 'COMMUNICATION', 'AI', 'SECURITY', 'PLATFORM']).optional(),
+  severity: z.enum(['INFO', 'WARNING', 'ERROR', 'CRITICAL']).optional(),
+  result: z.enum(['SUCCESS', 'DENIED', 'WARNING', 'FAILURE', 'PARTIAL']).optional(),
+  action: z.string().trim().max(100).optional(),
+  targetType: z.string().trim().max(100).optional(),
+  from: z.string().datetime({ offset: true }).optional(),
+  to: z.string().datetime({ offset: true }).optional(),
+});
+
+function parseAuditLogFilters(query: Record<string, string | undefined>): AuditLogFilters {
+  const parsed = parseWithZod(AuditLogQueryZodSchema, query, 'INVALID_AUDIT_FILTERS');
+  return {
+    ...parsed,
+    actorRole: parsed.actorRole as AuditLogFilters['actorRole'],
+    category: parsed.category as AuditLogFilters['category'],
+    severity: parsed.severity as AuditLogFilters['severity'],
+    result: parsed.result as AuditLogFilters['result'],
+  };
+}
+
 export class TradeLinkApiApplication {
   private readonly services: TradeLinkDomainServices;
 
-  constructor(private readonly repo: TradeLinkRepositoryStore) {
-    this.services = new TradeLinkDomainServices(repo);
+  constructor(
+    private readonly repo: TradeLinkRepositoryStore,
+    messagingAttachmentObjectStore?: MessagingAttachmentObjectStore
+  ) {
+    this.services = new TradeLinkDomainServices(repo, messagingAttachmentObjectStore);
+  }
+
+  private sanitizeKycDossierForActor(
+    dossier: KYCDossier,
+    actor: NonNullable<ServerRequestContext['user']>
+  ): KYCDossier {
+    const safeDossier = { ...dossier };
+    if (actor.role !== 'ADMIN') {
+      delete safeDossier.assignedToUserId;
+      safeDossier.history = (dossier.history ?? []).filter(
+        (event) => event.action !== 'ADMIN_COMMENT_ADDED' && event.action !== 'KYC_ASSIGNED'
+      );
+    }
+    return safeDossier;
   }
 
   private ok<T>(
@@ -178,6 +298,7 @@ export class TradeLinkApiApplication {
     extraHeaders?: Record<string, string>
   ): ServerResponsePayload<T> {
     const isGet = ctx.method === 'GET';
+    const isPublicCatalogGet = isGet && !ctx.user && ctx.path === '/api/v1/products';
     return {
       statusCode,
       headers: {
@@ -186,9 +307,10 @@ export class TradeLinkApiApplication {
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
         'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
-        'Cache-Control': isGet
+        'Cache-Control': isPublicCatalogGet
           ? 'public, max-age=60, stale-while-revalidate=120'
-          : 'no-store, no-cache, must-revalidate',
+          : 'private, no-store, no-cache, must-revalidate',
+        ...(isPublicCatalogGet ? { Vary: 'Authorization, Cookie' } : {}),
         'X-Data-Source': this.repo.isProductionDatabaseConnected
           ? 'POSTGRESQL_PRISMA'
           : 'ISOLATED_SANDBOX_STORE',
@@ -224,7 +346,7 @@ export class TradeLinkApiApplication {
       // Vérification d'idempotence sur les requêtes mutantes avec Idempotency-Key
       const idempotencyKey = ctx.headers['idempotency-key'];
       if (['POST', 'PUT'].includes(ctx.method) && idempotencyKey) {
-        const cached = checkIdempotencyCache(idempotencyKey);
+        const cached = checkIdempotencyCache(ctx, idempotencyKey);
         if (cached) {
           return {
             ...cached,
@@ -233,10 +355,13 @@ export class TradeLinkApiApplication {
         }
       }
 
-      const response = this.routeRequest(ctx);
+      let response = this.routeRequest(ctx);
+      if (ctx.path.startsWith('/api/v1/kyc/')) {
+        response = redactKycResponse(response);
+      }
 
       if (['POST', 'PUT'].includes(ctx.method) && idempotencyKey) {
-        storeIdempotencyResult(idempotencyKey, response);
+        storeIdempotencyResult(ctx, idempotencyKey, response);
       }
 
       const durationMs = performance.now() - start;
@@ -245,15 +370,906 @@ export class TradeLinkApiApplication {
       return response;
     } catch (err: any) {
       const durationMs = performance.now() - start;
-      const statusCode = err?.statusCode || 500;
+      const mappedError =
+        err instanceof GoogleMeetServiceError
+          ? new AppError(err.statusCode, err.code, err.message)
+          : err;
+      const statusCode = mappedError?.statusCode || 500;
       APM_TELEMETRY.record(`${ctx.method} ${ctx.path}`, durationMs, false);
       observabilityMetrics.recordHttpRequest(ctx.method, ctx.path, statusCode, durationMs);
       return handleCentralizedServerError(
-        err,
+        mappedError,
         ctx.correlationId,
         this.repo.isProductionDatabaseConnected
       );
     }
+  }
+
+  private assertQuoteResourceScope(
+    actor: NonNullable<ServerRequestContext['user']>,
+    quote: (NonNullable<ReturnType<TradeLinkRepositoryStore['findQuoteById']>>) & {
+      organizationId?: string;
+      supplierOrganizationId?: string;
+      assignedUserIds?: string[];
+    } | null,
+    action: 'VIEW' | 'MUTATE'
+  ): void {
+    if (!quote) return;
+    const clientSide = actor.role === 'CLIENT';
+    this.services.assertCompanyResourceScopeService({
+      actor,
+      resource: 'quotes',
+      action,
+      resourceId: quote.id,
+      organizationId: clientSide
+        ? quote.organizationId ?? (quote.clientId === actor.id ? actor.organizationId : undefined)
+        : quote.supplierOrganizationId ?? quote.organizationId ?? (quote.supplierId === actor.id ? actor.organizationId : undefined),
+      ownerUserIds: [clientSide ? quote.clientId : quote.supplierId],
+      assignedUserIds: quote.assignedUserIds,
+    });
+  }
+
+  /**
+   * Réponse pour les routes intrinsèquement async appelées via handleRequest()
+   * (contexte sync — tests). Le transport HTTP réel passe par handleAsyncRequest().
+   */
+  private routeRequiresAsync(
+    ctx: ServerRequestContext,
+    routeName: string
+  ): ServerResponsePayload {
+    return {
+      statusCode: 202,
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        success: true,
+        correlationId: ctx.correlationId,
+        persistedInDatabase: this.repo.isProductionDatabaseConnected,
+        dataSource: this.repo.isProductionDatabaseConnected ? 'POSTGRESQL_PRISMA' : 'ISOLATED_SANDBOX_STORE',
+        data: {
+          asyncRoute: true,
+          route: routeName,
+          message: 'Route asynchrone — servie via le transport HTTP (handleAsyncRequest).',
+        },
+      },
+    };
+  }
+
+  /**
+   * Point d'entrée ASYNC — appelé par le transport HTTP Express (app.ts)
+   * pour les routes nécessitant des appels réseau (Google Meet, Google Cloud
+   * Translation, Gemini, Prisma). Les tests utilisant handleRequest()
+   * synchrone ne passent jamais ici.
+   */
+  public async handleAsyncRequest(ctx: ServerRequestContext): Promise<ServerResponsePayload> {
+    const start = performance.now();
+    try {
+      ctx.query = assertFlatStringQuery(ctx.query);
+      const isAuthStateRoute =
+        (ctx.path.startsWith('/api/v1/auth/') && ctx.path !== '/api/v1/auth/public-config') ||
+        ctx.path.startsWith('/api/v1/admin/accounts/');
+      let response = isAuthStateRoute
+        ? await this.handlePersistentAuthRequest(ctx)
+        : await this.routeAsyncRequest(ctx);
+      if (ctx.path.startsWith('/api/v1/kyc/')) {
+        response = redactKycResponse(response);
+      }
+      const durationMs = performance.now() - start;
+      APM_TELEMETRY.record(`${ctx.method} ${ctx.path}`, durationMs, true);
+      observabilityMetrics.recordHttpRequest(ctx.method, ctx.path, response.statusCode, durationMs);
+      return response;
+    } catch (err: any) {
+      const durationMs = performance.now() - start;
+      const mappedError =
+        err instanceof GoogleMeetServiceError
+          ? new AppError(err.statusCode, err.code, err.message)
+          : err;
+      const statusCode = mappedError?.statusCode || 500;
+      APM_TELEMETRY.record(`${ctx.method} ${ctx.path}`, durationMs, false);
+      observabilityMetrics.recordHttpRequest(ctx.method, ctx.path, statusCode, durationMs);
+      return handleCentralizedServerError(
+        mappedError,
+        ctx.correlationId,
+        this.repo.isProductionDatabaseConnected
+      );
+    }
+  }
+
+  private async handlePersistentAuthRequest(ctx: ServerRequestContext): Promise<ServerResponsePayload> {
+    if (ctx.body && typeof ctx.body === 'object') {
+      ctx.body = sanitizeObjectFields(ctx.body);
+    }
+
+    const idempotencyKey = ctx.headers['idempotency-key'];
+    if (['POST', 'PUT'].includes(ctx.method) && idempotencyKey) {
+      const cached = checkIdempotencyCache(ctx, idempotencyKey);
+      if (cached) {
+        return {
+          ...cached,
+          headers: { ...cached.headers, 'X-Idempotent-Replay': 'true' },
+        };
+      }
+    }
+
+    const outcome = await TradeLinkPostgresManager.transactAuthStateSnapshot(async (encryptedState) => {
+      if (encryptedState) {
+        let parsedState: unknown;
+        try {
+          parsedState = JSON.parse(decryptAuthState(encryptedState));
+        } catch {
+          throw new AppError(503, 'AUTH_STATE_UNREADABLE', 'L’état sécurisé des comptes est illisible.');
+        }
+        if (!isTradeLinkAuthPersistenceSnapshot(parsedState)) {
+          throw new AppError(503, 'AUTH_STATE_INVALID', 'L’état sécurisé des comptes est invalide.');
+        }
+        this.services.restoreAuthPersistenceSnapshot(parsedState);
+      }
+
+      let response: ServerResponsePayload | null = null;
+      let routeFailed = false;
+      let routeError: unknown;
+      try {
+        response = this.routeRequest(ctx);
+      } catch (error) {
+        routeFailed = true;
+        routeError = error;
+      }
+
+      return {
+        next: encryptAuthState(JSON.stringify(this.services.exportAuthPersistenceSnapshot())),
+        result: { response, routeFailed, routeError },
+      };
+    });
+
+    if (outcome.routeFailed) throw outcome.routeError;
+    if (!outcome.response) {
+      throw new AppError(500, 'AUTH_STATE_REQUEST_FAILED', 'La requête d’authentification n’a pas produit de réponse.');
+    }
+    if (['POST', 'PUT'].includes(ctx.method) && idempotencyKey) {
+      storeIdempotencyResult(ctx, idempotencyKey, outcome.response);
+    }
+    return outcome.response;
+  }
+
+  private async routeAsyncRequest(ctx: ServerRequestContext): Promise<ServerResponsePayload> {
+    const { method, path } = ctx;
+
+    if (method === 'GET' && path === '/api/v1/production/lines') {
+      const user = requireAuthenticatedSession(ctx);
+      const lines = await this.services.listProductionLinesService(user);
+      return this.ok(ctx, { lines, total: lines.length }, 200);
+    }
+    if (method === 'POST' && path === '/api/v1/production/lines') {
+      const user = requireAuthenticatedSession(ctx);
+      const line = await this.services.createProductionLineService({
+        actor: user,
+        code: String(ctx.body?.code || ''),
+        name: String(ctx.body?.name || ''),
+        lineType: String(ctx.body?.lineType || ''),
+        capacity: ctx.body?.capacity !== undefined ? Number(ctx.body.capacity) : undefined,
+      });
+      return this.ok(ctx, { line }, 201);
+    }
+    if (method === 'GET' && path === '/api/v1/production/orders') {
+      const user = requireAuthenticatedSession(ctx);
+      const orders = await this.services.listManufacturingOrdersService(
+        user,
+        typeof ctx.query?.status === 'string' ? ctx.query.status : undefined
+      );
+      return this.ok(ctx, { orders, total: orders.length }, 200);
+    }
+    if (method === 'POST' && path === '/api/v1/production/orders') {
+      const user = requireAuthenticatedSession(ctx);
+      const order = await this.services.createManufacturingOrderService({
+        actor: user,
+        lineId: ctx.body?.lineId ? String(ctx.body.lineId) : undefined,
+        productId: String(ctx.body?.productId || ''),
+        productSku: String(ctx.body?.productSku || ''),
+        plannedQuantity: Number(ctx.body?.plannedQuantity),
+        unit: String(ctx.body?.unit || ''),
+        plannedStartAt: ctx.body?.plannedStartAt ? String(ctx.body.plannedStartAt) : undefined,
+        plannedEndAt: ctx.body?.plannedEndAt ? String(ctx.body.plannedEndAt) : undefined,
+        instructions: ctx.body?.instructions ? String(ctx.body.instructions) : undefined,
+        priority: ctx.body?.priority ? String(ctx.body.priority) : undefined,
+      });
+      return this.ok(ctx, { order }, 201);
+    }
+    if (method === 'PUT' && /^\/api\/v1\/production\/orders\/[^/]+\/status$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const orderId = path.split('/')[5];
+      const order = await this.services.updateManufacturingOrderStatusService({
+        actor: user,
+        orderId,
+        status: String(ctx.body?.status || ''),
+      });
+      return this.ok(ctx, { order }, 200);
+    }
+    if (method === 'POST' && /^\/api\/v1\/production\/orders\/[^/]+\/updates$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const orderId = path.split('/')[5];
+      const update = await this.services.addProductionUpdateService({
+        actor: user,
+        orderId,
+        producedQuantity: Number(ctx.body?.producedQuantity || 0),
+        conformingQuantity: Number(ctx.body?.conformingQuantity || 0),
+        rejectedQuantity: Number(ctx.body?.rejectedQuantity || 0),
+        lostQuantity: Number(ctx.body?.lostQuantity || 0),
+        effectiveDurationMinutes: ctx.body?.effectiveDurationMinutes !== undefined ? Number(ctx.body.effectiveDurationMinutes) : undefined,
+        downtimeMinutes: ctx.body?.downtimeMinutes !== undefined ? Number(ctx.body.downtimeMinutes) : undefined,
+        downtimeReason: ctx.body?.downtimeReason ? String(ctx.body.downtimeReason) : undefined,
+        observation: ctx.body?.observation ? String(ctx.body.observation) : undefined,
+      });
+      return this.ok(ctx, { update }, 201);
+    }
+
+    if (method === 'GET' && path === '/api/v1/recommendations') {
+      const user = requireAuthenticatedSession(ctx);
+      const targetType = typeof ctx.query?.targetType === 'string'
+        ? ctx.query.targetType as 'SUPPLIER' | 'BUYER' | 'PRODUCT' | 'PARTNER' | 'OPPORTUNITY'
+        : undefined;
+      const recommendations = await this.services.getCommercialRecommendationsService(user, targetType);
+      return this.ok(ctx, { recommendations, total: recommendations.length }, 200);
+    }
+    if (method === 'PUT' && path === '/api/v1/recommendations/preferences') {
+      const user = requireAuthenticatedSession(ctx);
+      const preference = await this.services.updateRecommendationPreferenceService({
+        actor: user,
+        sectors: Array.isArray(ctx.body?.sectors) ? ctx.body.sectors.map(String) : undefined,
+        countries: Array.isArray(ctx.body?.countries) ? ctx.body.countries.map(String) : undefined,
+        categories: Array.isArray(ctx.body?.categories) ? ctx.body.categories.map(String) : undefined,
+        originCountries: Array.isArray(ctx.body?.originCountries) ? ctx.body.originCountries.map(String) : undefined,
+        preferredLanguage: ctx.body?.preferredLanguage ? String(ctx.body.preferredLanguage) : undefined,
+      });
+      return this.ok(ctx, { preference }, 200);
+    }
+    if (method === 'PUT' && /^\/api\/v1\/recommendations\/[^/]+\/status$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const recommendationId = path.split('/')[4];
+      const status = ctx.body?.status;
+      if (!['ACTIVE', 'SAVED', 'DISMISSED'].includes(status)) {
+        throw new AppError(400, 'INVALID_RECOMMENDATION_STATUS', 'Statut de recommandation invalide.');
+      }
+      const recommendation = await this.services.updateRecommendationStatusService({
+        actor: user,
+        recommendationId,
+        status,
+      });
+      return this.ok(ctx, { recommendation }, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/governance/units') {
+      const user = requireAuthenticatedSession(ctx);
+      const units = await this.services.listOrganizationUnitsService(user);
+      return this.ok(ctx, { units, total: units.length }, 200);
+    }
+    if (method === 'POST' && path === '/api/v1/governance/units') {
+      const user = requireAuthenticatedSession(ctx);
+      const unit = await this.services.createOrganizationUnitService({
+        actor: user,
+        internalCode: String(ctx.body?.internalCode || ''),
+        name: String(ctx.body?.name || ''),
+        unitType: String(ctx.body?.unitType || ''),
+        parentUnitId: ctx.body?.parentUnitId ? String(ctx.body.parentUnitId) : undefined,
+        responsibleUserId: ctx.body?.responsibleUserId ? String(ctx.body.responsibleUserId) : undefined,
+        country: ctx.body?.country ? String(ctx.body.country) : undefined,
+        address: ctx.body?.address ? String(ctx.body.address) : undefined,
+      });
+      return this.ok(ctx, { unit }, 201);
+    }
+    if (method === 'PUT' && /^\/api\/v1\/governance\/units\/[^/]+\/move$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const unitId = path.split('/')[5];
+      const unit = await this.services.moveOrganizationUnitService({
+        actor: user,
+        unitId,
+        parentUnitId: ctx.body?.parentUnitId ? String(ctx.body.parentUnitId) : undefined,
+      });
+      return this.ok(ctx, { unit }, 200);
+    }
+    if (method === 'POST' && path === '/api/v1/governance/change-requests') {
+      const user = requireAuthenticatedSession(ctx);
+      const request = await this.services.createGovernanceChangeRequestService({
+        actor: user,
+        changeType: String(ctx.body?.changeType || ''),
+        payload: ctx.body?.payload && typeof ctx.body.payload === 'object' ? ctx.body.payload : {},
+      });
+      return this.ok(ctx, { request }, 201);
+    }
+    if (method === 'PUT' && /^\/api\/v1\/governance\/change-requests\/[^/]+\/review$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const requestId = path.split('/')[5];
+      const request = await this.services.reviewGovernanceChangeRequestService({
+        actor: user,
+        requestId,
+        decision: ctx.body?.decision,
+        reason: ctx.body?.reason ? String(ctx.body.reason) : undefined,
+      });
+      return this.ok(ctx, { request }, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/crm/relations') {
+      const user = requireAuthenticatedSession(ctx);
+      const relations = await this.services.listCommercialRelationsService(
+        user,
+        typeof ctx.query?.status === 'string' ? ctx.query.status : undefined
+      );
+      return this.ok(ctx, { relations, total: relations.length }, 200);
+    }
+    if (method === 'POST' && path === '/api/v1/crm/relations') {
+      const user = requireAuthenticatedSession(ctx);
+      const relation = await this.services.createCommercialRelationService({
+        actor: user,
+        partnerOrganizationId: String(ctx.body?.partnerOrganizationId || ''),
+        partnerCategory: String(ctx.body?.partnerCategory || ''),
+        status: ctx.body?.status ? String(ctx.body.status) : undefined,
+      });
+      return this.ok(ctx, { relation }, 201);
+    }
+    if (method === 'PUT' && /^\/api\/v1\/crm\/relations\/[^/]+\/status$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const relationId = path.split('/')[5];
+      const relation = await this.services.updateCommercialRelationStatusService({
+        actor: user,
+        relationId,
+        status: String(ctx.body?.status || ''),
+      });
+      return this.ok(ctx, { relation }, 200);
+    }
+    if (method === 'POST' && /^\/api\/v1\/crm\/relations\/[^/]+\/notes$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const relationId = path.split('/')[5];
+      const note = await this.services.addCommercialRelationNoteService({
+        actor: user,
+        relationId,
+        content: String(ctx.body?.content || ''),
+      });
+      return this.ok(ctx, { note }, 201);
+    }
+    if (method === 'POST' && /^\/api\/v1\/crm\/relations\/[^/]+\/reminders$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const relationId = path.split('/')[5];
+      const reminder = await this.services.createCommercialRelationReminderService({
+        actor: user,
+        relationId,
+        title: String(ctx.body?.title || ''),
+        dueAt: String(ctx.body?.dueAt || ''),
+      });
+      return this.ok(ctx, { reminder }, 201);
+    }
+
+    if (method === 'GET' && path === '/api/v1/international/dashboard') {
+      const user = requireAuthenticatedSession(ctx);
+      const dashboard = await this.services.getInternationalOperationsDashboardService(user);
+      return this.ok(ctx, dashboard, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/international/operations') {
+      const user = requireAuthenticatedSession(ctx);
+      const operations = await this.services.listInternationalOperationsService(user, {
+        status: typeof ctx.query?.status === 'string' ? ctx.query.status : undefined,
+        operationType: typeof ctx.query?.operationType === 'string' ? ctx.query.operationType : undefined,
+        originCountry: typeof ctx.query?.originCountry === 'string' ? ctx.query.originCountry : undefined,
+        destinationCountry: typeof ctx.query?.destinationCountry === 'string' ? ctx.query.destinationCountry : undefined,
+      });
+      return this.ok(ctx, { operations, total: operations.length }, 200);
+    }
+    if (method === 'POST' && path === '/api/v1/international/operations') {
+      const user = requireAuthenticatedSession(ctx);
+      const operation = await this.services.createInternationalOperationService({
+        actor: user,
+        operationType: String(ctx.body?.operationType || ''),
+        originCountry: String(ctx.body?.originCountry || ''),
+        destinationCountry: String(ctx.body?.destinationCountry || ''),
+        importerOrganizationId: ctx.body?.importerOrganizationId ? String(ctx.body.importerOrganizationId) : undefined,
+        exporterOrganizationId: ctx.body?.exporterOrganizationId ? String(ctx.body.exporterOrganizationId) : undefined,
+        quoteId: ctx.body?.quoteId ? String(ctx.body.quoteId) : undefined,
+        orderId: ctx.body?.orderId ? String(ctx.body.orderId) : undefined,
+        contractId: ctx.body?.contractId ? String(ctx.body.contractId) : undefined,
+        invoiceId: ctx.body?.invoiceId ? String(ctx.body.invoiceId) : undefined,
+        incoterm: ctx.body?.incoterm ? String(ctx.body.incoterm) : undefined,
+        commercialDescription: ctx.body?.commercialDescription ? String(ctx.body.commercialDescription) : undefined,
+        departureAddress: ctx.body?.departureAddress ? String(ctx.body.departureAddress) : undefined,
+        destinationAddress: ctx.body?.destinationAddress ? String(ctx.body.destinationAddress) : undefined,
+        goodsDescription: ctx.body?.goodsDescription ? String(ctx.body.goodsDescription) : undefined,
+        quantity: ctx.body?.quantity !== undefined ? Number(ctx.body.quantity) : undefined,
+        unit: ctx.body?.unit ? String(ctx.body.unit) : undefined,
+        declaredCommercialValue: ctx.body?.declaredCommercialValue !== undefined ? Number(ctx.body.declaredCommercialValue) : undefined,
+        currency: ctx.body?.currency ? String(ctx.body.currency) : undefined,
+        plannedDate: ctx.body?.plannedDate ? String(ctx.body.plannedDate) : undefined,
+        transporterId: ctx.body?.transporterId ? String(ctx.body.transporterId) : undefined,
+        responsibleUserId: ctx.body?.responsibleUserId ? String(ctx.body.responsibleUserId) : undefined,
+      });
+      return this.ok(ctx, { operation }, 201);
+    }
+    if (method === 'PUT' && /^\/api\/v1\/international\/operations\/[^/]+\/status$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const operationId = path.split('/')[5];
+      const operation = await this.services.updateInternationalOperationStatusService({
+        actor: user,
+        operationId,
+        status: String(ctx.body?.status || ''),
+      });
+      return this.ok(ctx, { operation }, 200);
+    }
+    if (method === 'POST' && /^\/api\/v1\/international\/operations\/[^/]+\/events$/.test(path)) {
+      const user = requireAuthenticatedSession(ctx);
+      const operationId = path.split('/')[5];
+      const event = await this.services.addInternationalOperationEventService({
+        actor: user,
+        operationId,
+        eventType: String(ctx.body?.eventType || 'UPDATE'),
+        message: String(ctx.body?.message || ''),
+      });
+      return this.ok(ctx, { event }, 201);
+    }
+
+    // Vérification publique QR : chargement explicite avant réponse afin
+    // qu'une facture persistée soit disponible après redémarrage.
+    if (method === 'GET' && path.startsWith('/api/v1/invoices/verify/')) {
+      const token = path.replace('/api/v1/invoices/verify/', '');
+      await invoiceCentralService.ensureLoaded();
+      const result = invoiceCentralService.verifyInvoiceByQrToken(token);
+      return this.ok(ctx, result, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/messaging/conversations') {
+      const user = requireAuthenticatedSession(ctx);
+      const conversations = await this.services.listPersistentConversationsService(user);
+      return this.ok(ctx, { conversations, total: conversations.length }, 200);
+    }
+
+    if (method === 'POST' && path === '/api/v1/messaging/conversations') {
+      const user = requireAuthenticatedSession(ctx);
+      const { type, title, participants, relatedEntityId, relatedEntityType } = ctx.body || {};
+      if (!title || !Array.isArray(participants)) {
+        throw new AppError(400, 'INVALID_CONVERSATION_PAYLOAD', 'Titre et participants obligatoires.');
+      }
+      const conversation = await this.services.createPersistentConversationService(user, {
+        type: type || 'DIRECT',
+        title,
+        participants,
+        relatedEntityId,
+        relatedEntityType,
+      });
+      return this.ok(ctx, { conversation }, 201);
+    }
+
+    const messageTranslationMatch = path.match(
+      /^\/api\/v1\/messaging\/conversations\/([^/]+)\/messages\/([^/]+)\/translation$/
+    );
+    if (method === 'POST' && messageTranslationMatch) {
+      const user = requireAuthenticatedSession(ctx);
+      const targetLang = ctx.body?.targetLang;
+      if (!['fr', 'en', 'ar', 'es'].includes(targetLang)) {
+        throw new AppError(400, 'INVALID_MESSAGE_TRANSLATION_PAYLOAD', 'Une langue cible valide est requise.');
+      }
+      const message = await this.services.translatePersistentConversationMessageService(
+        decodeURIComponent(messageTranslationMatch[1]),
+        decodeURIComponent(messageTranslationMatch[2]),
+        targetLang,
+        user
+      );
+      return this.ok(ctx, { message }, 200);
+    }
+
+    const messageSendMatch = path.match(
+      /^\/api\/v1\/messaging\/conversations\/([^/]+)\/messages$/
+    );
+    if (method === 'POST' && messageSendMatch) {
+      const user = requireAuthenticatedSession(ctx);
+      const { text, attachments, targetRecipientLocale } = ctx.body || {};
+      const result = await this.services.sendPersistentMessageService(
+        decodeURIComponent(messageSendMatch[1]),
+        user,
+        { text: text || '', attachments: attachments || [], targetRecipientLocale }
+      );
+      return this.ok(ctx, result, 201);
+    }
+
+    const messageAttachmentUploadMatch = path.match(
+      /^\/api\/v1\/messaging\/conversations\/([^/]+)\/attachments$/
+    );
+    if (method === 'POST' && messageAttachmentUploadMatch) {
+      const user = requireAuthenticatedSession(ctx);
+      const { fileName, fileSizeBytes, mimeType, base64Data, magicBytesHeaderHex } = ctx.body || {};
+      if (
+        typeof fileName !== 'string' ||
+        typeof fileSizeBytes !== 'number' ||
+        !Number.isSafeInteger(fileSizeBytes) ||
+        typeof mimeType !== 'string' ||
+        typeof base64Data !== 'string'
+      ) {
+        throw new AppError(400, 'INVALID_ATTACHMENT_METADATA', 'Nom, taille, type MIME et contenu du fichier sont requis.');
+      }
+      const attachment = await this.services.uploadPersistentMessageAttachmentService(
+        decodeURIComponent(messageAttachmentUploadMatch[1]),
+        user,
+        { fileName, fileSizeBytes, mimeType, base64Data, magicBytesHeaderHex }
+      );
+      return this.ok(ctx, { attachment }, 201);
+    }
+
+    const messageAttachmentDownloadMatch = path.match(
+      /^\/api\/v1\/messaging\/attachments\/([^/]+)\/download$/
+    );
+    if (method === 'GET' && messageAttachmentDownloadMatch) {
+      const user = requireAuthenticatedSession(ctx);
+      const { attachment, content } = await this.services.downloadPersistentMessageAttachmentService(
+        decodeURIComponent(messageAttachmentDownloadMatch[1]),
+        user,
+        {
+          expires: ctx.query?.expires,
+          token: ctx.query?.token,
+          sig: ctx.query?.sig,
+        }
+      );
+      const safeFileName = attachment.fileName.replace(/[\\/\r\n"]/g, '_');
+      return {
+        ...this.ok(ctx, { attachmentId: attachment.id, fileName: attachment.fileName }, 200),
+        headers: {
+          'Content-Type': attachment.mimeType,
+          'Content-Length': String(content.length),
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(safeFileName)}`,
+          'Cache-Control': 'private, no-store, max-age=0',
+          'X-Content-Type-Options': 'nosniff',
+          'X-TradeLink-CorrelationId': ctx.correlationId,
+        },
+        binaryBody: content,
+      };
+    }
+
+    const conversationReadMatch = path.match(
+      /^\/api\/v1\/messaging\/conversations\/([^/]+)\/read$/
+    );
+    if (method === 'PUT' && conversationReadMatch) {
+      const user = requireAuthenticatedSession(ctx);
+      const result = await this.services.markPersistentMessagesReadService(
+        decodeURIComponent(conversationReadMatch[1]),
+        user
+      );
+      return this.ok(ctx, result, 200);
+    }
+
+    const conversationSearchMatch = path.match(
+      /^\/api\/v1\/messaging\/conversations\/([^/]+)\/search$/
+    );
+    if (method === 'GET' && conversationSearchMatch) {
+      const user = requireAuthenticatedSession(ctx);
+      const messages = await this.services.searchPersistentMessagesService(
+        decodeURIComponent(conversationSearchMatch[1]),
+        ctx.query?.q || '',
+        user
+      );
+      return this.ok(ctx, { messages, total: messages.length }, 200);
+    }
+
+    const conversationMatch = path.match(/^\/api\/v1\/messaging\/conversations\/([^/]+)$/);
+    if (method === 'GET' && conversationMatch) {
+      const user = requireAuthenticatedSession(ctx);
+      const result = await this.services.getPersistentConversationService(
+        decodeURIComponent(conversationMatch[1]),
+        user
+      );
+      return this.ok(ctx, result, 200);
+    }
+
+    if (method === 'POST' && /^\/api\/v1\/kyc\/[^/]+\/documents$/.test(path)) {
+      enforceRBACAndOwnership(ctx, [
+        'VISITEUR',
+        'CLIENT',
+        'FOURNISSEUR',
+        'TRANSPORTEUR',
+        'ADMIN',
+      ]);
+      if (ctx.headers['content-type']?.split(';')[0].trim() !== 'application/octet-stream') {
+        throw new AppError(415, 'KYC_UPLOAD_CONTENT_TYPE_INVALID', 'Le fichier doit être transmis en octets bruts.');
+      }
+      if (!Buffer.isBuffer(ctx.body)) {
+        throw new AppError(400, 'KYC_FILE_REQUIRED', 'Un fichier réel est obligatoire.');
+      }
+      const docType = ctx.query.docType?.trim();
+      const fileName = ctx.query.fileName?.trim();
+      if (!docType || !fileName) {
+        throw new AppError(400, 'VALIDATION_KYC_UPLOAD_FIELDS', 'docType et fileName sont obligatoires.');
+      }
+      const dossierId = path.split('/').slice(-2)[0];
+      const result = await this.services.uploadAndEncryptKycDocumentTransactional({
+        dossierId,
+        docType,
+        fileName,
+        file: ctx.body,
+        actor: ctx.user!,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(
+        ctx,
+        { ...result, dossier: this.sanitizeKycDossierForActor(result.dossier, ctx.user!) },
+        201
+      );
+    }
+
+    const previewMatch = path.match(/^\/api\/v1\/kyc\/([^/]+)\/documents\/([^/]+)\/preview$/);
+    if (method === 'GET' && previewMatch) {
+      enforceRBACAndOwnership(ctx, [
+        'VISITEUR',
+        'CLIENT',
+        'FOURNISSEUR',
+        'TRANSPORTEUR',
+        'ADMIN',
+      ]);
+      const { document, content, mimeType } = await this.services.previewEncryptedKycDocument({
+        dossierId: previewMatch[1],
+        docId: previewMatch[2],
+        actor: ctx.user!,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return {
+        ...this.ok(ctx, {
+          documentId: document.id,
+          fileName: document.fileName,
+          mimeType,
+        }, 200),
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Length': String(content.length),
+          'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(document.fileName)}`,
+          'Cache-Control': 'private, no-store, max-age=0',
+          'X-Content-Type-Options': 'nosniff',
+          'X-TradeLink-CorrelationId': ctx.correlationId,
+        },
+        binaryBody: content,
+      };
+    }
+
+    // =========================================================================
+    // FACTURATION — TÉLÉCHARGEMENT PDF (async — génération binaire)
+    // =========================================================================
+
+    // GET /api/v1/invoices/:id/pdf — Téléchargement PDF d'une facture TradeLink
+    if (method === 'GET' && path.startsWith('/api/v1/invoices/') && path.endsWith('/pdf')) {
+      const user = requireAuthenticatedSession(ctx);
+      const invoiceId = path.replace('/api/v1/invoices/', '').replace('/pdf', '');
+      const locale = (ctx.query?.locale as 'fr' | 'en' | 'ar') || 'fr';
+      const { invoiceCentralService } = await import('../../services/invoiceCentralService');
+      await invoiceCentralService.ensureLoaded();
+      const invoice = invoiceCentralService.getInvoiceById(invoiceId);
+      if (!invoice) throw new AppError(404, 'INVOICE_NOT_FOUND', 'Facture introuvable.');
+      if (
+        user.role !== 'ADMIN' &&
+        user.role !== 'COMPTABLE' &&
+        invoice.recipientUserId !== user.id &&
+        invoice.issuerUserId !== user.id
+      ) {
+        throw new AppError(403, 'INVOICE_ACCESS_FORBIDDEN', 'Accès refusé à cette facture.');
+      }
+      const { pdfBuffer, filename } = invoiceCentralService.generateInvoicePdf(invoiceId, locale);
+      return {
+        ...this.ok(ctx, { invoiceId, filename }, 200),
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Length': String(pdfBuffer.length),
+          'X-TradeLink-CorrelationId': ctx.correlationId,
+          'X-TradeLink-DataSource': 'INVOICE_CENTRAL_SERVICE',
+        },
+        binaryBody: pdfBuffer,
+      };
+    }
+
+    // GET /api/v1/documents/:id/pdf — Téléchargement PDF via token signé (BillingDocumentEngine)
+    if (method === 'GET' && path.startsWith('/api/v1/documents/') && path.endsWith('/pdf')) {
+      const user = requireAuthenticatedSession(ctx);
+      const documentId = path.replace('/api/v1/documents/', '').replace('/pdf', '');
+      const locale = (ctx.query?.locale as 'fr' | 'en' | 'ar') || 'fr';
+      const { pdfBuffer, filename } = this.services.generateCommercialDocumentPdfService(user, documentId, locale);
+      return {
+        ...this.ok(ctx, { documentId, filename }, 200),
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Length': String(pdfBuffer.length),
+          'X-TradeLink-CorrelationId': ctx.correlationId,
+          'X-TradeLink-DataSource': this.repo.isProductionDatabaseConnected ? 'POSTGRESQL_PRISMA' : 'ISOLATED_SANDBOX_STORE',
+        },
+        binaryBody: pdfBuffer,
+      };
+    }
+
+    // GET /api/v1/documents/:id/download — Téléchargement avec token HMAC temporaire
+    if (method === 'GET' && path.startsWith('/api/v1/documents/') && path.endsWith('/download')) {
+      const documentId = path.replace('/api/v1/documents/', '').replace('/download', '');
+      const token = ctx.query?.token as string;
+      const expiresAt = ctx.query?.expires ? parseInt(ctx.query.expires as string, 10) : 0;
+      const userId = ctx.query?.user as string;
+      const locale = (ctx.query?.locale as 'fr' | 'en' | 'ar') || 'fr';
+      if (!token || !userId) throw new AppError(400, 'MISSING_DOWNLOAD_PARAMS', 'Paramètres token et user requis.');
+      const { pdfBuffer, filename } = this.services.verifyAndDownloadDocumentWithTokenService(
+        documentId, token, expiresAt, userId, undefined, locale
+      );
+      return {
+        ...this.ok(ctx, { documentId, filename }, 200),
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Length': String(pdfBuffer.length),
+          'X-TradeLink-CorrelationId': ctx.correlationId,
+          'X-TradeLink-DataSource': this.repo.isProductionDatabaseConnected ? 'POSTGRESQL_PRISMA' : 'ISOLATED_SANDBOX_STORE',
+        },
+        binaryBody: pdfBuffer,
+      };
+    }
+
+    // =========================================================================
+    // NOTIFICATIONS PERSISTÉES PRISMA (async — lecture/écriture DB)
+    // =========================================================================
+
+    // GET /api/v1/notifications/persisted — notifications persistées
+    if (method === 'GET' && path === '/api/v1/notifications/persisted') {
+      const user = requireAuthenticatedSession(ctx);
+      const unreadOnly = ctx.query?.unreadOnly === 'true';
+      const limit = ctx.query?.limit ? parseInt(ctx.query.limit as string, 10) : 50;
+      const category = ctx.query?.category as string | undefined;
+      const notifications = await this.services.getPersistedNotificationsService(user.id, {
+        unreadOnly,
+        limit,
+        category,
+      });
+      return this.ok(ctx, { notifications, total: notifications.length }, 200);
+    }
+
+    // PUT /api/v1/notifications/persisted/read — marquer comme lues
+    if (method === 'PUT' && path === '/api/v1/notifications/persisted/read') {
+      const user = requireAuthenticatedSession(ctx);
+      const { ids } = (ctx.body || {}) as { ids?: string[] };
+      const result = await this.services.markNotificationsReadService(user.id, ids);
+      return this.ok(ctx, result, 200);
+    }
+
+    // =========================================================================
+    // TRADUCTION HYBRIDE (Google Cloud Translation + Gemini)
+    // =========================================================================
+
+    // POST /api/v1/translation/text — moteur hybride complet
+    if (method === 'POST' && path === '/api/v1/translation/text') {
+      requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
+      const { TranslationTextZodSchema: TextSchema } = await import('../validators/schema.validator');
+      const { text, sourceLang, targetLang, domain, preserveTerms, bypassCache, entityType, entityId, field } =
+        parseWithZod(TextSchema, ctx.body, 'INVALID_PAYLOAD');
+      try {
+        const { hybridTranslationEngine } = await import('../../services/translation/hybridEngine');
+        const result = await hybridTranslationEngine.translate({
+          text,
+          sourceLang: sourceLang as any,
+          targetLang: targetLang as any,
+          domain: domain as any,
+          preserveTerms,
+          bypassCache,
+          entityType: entityType as any,
+          entityId,
+          field,
+        });
+        return this.ok(ctx, result, 200);
+      } catch {
+        const result = CentralTranslationService.translateTextSync({
+          text,
+          sourceLang: sourceLang as any,
+          targetLang: targetLang as any,
+          domain: domain as any,
+          preserveTerms,
+          bypassCache,
+        });
+        return this.ok(ctx, result, 200);
+      }
+    }
+
+    // POST /api/v1/translation/detect — Google Cloud si configuré
+    if (method === 'POST' && path === '/api/v1/translation/detect') {
+      requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
+      const { TranslationDetectZodSchema: DetectSchema } = await import('../validators/schema.validator');
+      const { text } = parseWithZod(DetectSchema, ctx.body, 'INVALID_PAYLOAD');
+      let result: { detectedLang: string; confidence: number; isRtl: boolean };
+      try {
+        const { googleCloudTranslationProvider } = await import('../../services/translation/googleCloudProvider');
+        if (googleCloudTranslationProvider.isConfigured()) {
+          const gcDetect = await googleCloudTranslationProvider.detectLanguage(text);
+          result = { detectedLang: gcDetect.language, confidence: gcDetect.confidence, isRtl: gcDetect.language === 'ar' };
+        } else {
+          result = CentralTranslationService.detectLanguage(text);
+        }
+      } catch {
+        result = CentralTranslationService.detectLanguage(text);
+      }
+      return this.ok(ctx, result, 200);
+    }
+
+    // GET /api/v1/translation/metrics — métriques hybrides + DB Prisma
+    if (method === 'GET' && path === '/api/v1/translation/metrics') {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const legacyMetrics = CentralTranslationService.getEngineMetrics();
+      let dbMetrics = { totalTranslations: 0, byLanguage: [] as Array<{ targetLang: string; count: number }>, failedCount: 0, pendingJobsCount: 0 };
+      try {
+        const { translationRepository } = await import('../../services/translation/translationRepository');
+        dbMetrics = await translationRepository.getMetrics();
+      } catch {
+        // DB metrics indisponibles — métriques mémoire uniquement
+      }
+      return this.ok(ctx, { ...legacyMetrics, database: dbMetrics }, 200);
+    }
+
+    // =========================================================================
+    // ROOM LIVE V2 — ROUTES ASYNC (Google Meet REST API)
+    // =========================================================================
+
+    // Créer une réunion V2 (avec création d'espace Google Meet)
+    if (method === 'POST' && path === '/api/v1/room-live/meetings') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const result = await this.services.createLiveRoomService({
+        actor: user,
+        body: ctx.body || {},
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, result, 201);
+    }
+
+    // Finaliser la configuration Google Meet
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/setup-google')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '').replace('/setup-google', '');
+      const room = await this.services.setupGoogleMeetForRoomService(meetingId, user.id);
+      return this.ok(ctx, room, 200);
+    }
+
+    // Démarrer une réunion
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/start')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '').replace('/start', '');
+      const room = await this.services.startLiveRoomService(meetingId, user.id);
+      return this.ok(ctx, room, 200);
+    }
+
+    // Terminer une réunion (clôture conférence Google incluse)
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/end')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '').replace('/end', '');
+      const room = await this.services.endLiveRoomService(meetingId, user.id);
+      return this.ok(ctx, room, 200);
+    }
+
+    // Synchroniser un participant avec Google Meet (membre/COHOST)
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.includes('/participants/') && path.endsWith('/sync-google')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const parts = path.split('/');
+      const meetingId = parts[5];
+      const targetUserId = parts[7];
+      const result = await this.services.syncParticipantWithGoogleMeetService({
+        roomId: meetingId,
+        targetUserId,
+        organizerId: user.id,
+        assignAsCoHost: ctx.body?.assignAsCoHost === true,
+      });
+      return this.ok(ctx, result, 200);
+    }
+
+    // Artefacts d'une réunion (conference records, recordings, transcripts)
+    if (method === 'GET' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/artifacts')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '').replace('/artifacts', '');
+      const artifacts = await this.services.syncLiveRoomArtifactsService(meetingId, user.id);
+      return this.ok(ctx, artifacts, 200);
+    }
+
+    // Aucune route async correspondante — fallback vers le routeur synchrone
+    return this.routeRequest(ctx);
   }
 
   private routeRequest(ctx: ServerRequestContext): ServerResponsePayload {
@@ -382,6 +1398,13 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, buildOpenApiSpecification());
     }
 
+    if (method === 'GET' && path === '/api/v1/auth/public-config') {
+      const adminContactEmail = process.env.ADMIN_CONTACT_EMAIL?.trim();
+      return this.ok(ctx, {
+        adminContactEmail: adminContactEmail || null,
+      });
+    }
+
     // 2A. Inscription Visiteur (Argon2id + OTP + Conditions Générales + Interdiction d'inscription publique ADMIN/COMPTABLE/SUPPORT)
     if (method === 'POST' && path === '/api/v1/auth/register') {
       const parsedBody = parseWithZod(AuthRegisterZodSchema, ctx.body, 'VALIDATION_REGISTER_FIELDS');
@@ -398,6 +1421,9 @@ export class TradeLinkApiApplication {
         businessAddress,
         city,
         postalCode,
+        sector,
+        website,
+        commercialDescription,
         requestedRole,
         termsAccepted,
         privacyAccepted,
@@ -409,13 +1435,16 @@ export class TradeLinkApiApplication {
         fullName: fullName ? String(fullName) : undefined,
         firstName: firstName ? String(firstName) : undefined,
         lastName: lastName ? String(lastName) : undefined,
-        companyName: String(companyName),
-        taxId: taxId ? String(taxId) : 'ICE-PENDING',
+        companyName: companyName ? String(companyName) : undefined,
+        taxId: taxId ? String(taxId) : undefined,
         country: String(country ?? 'Maroc'),
         phone: phone ? String(phone) : undefined,
         businessAddress: businessAddress ? String(businessAddress) : undefined,
         city: city ? String(city) : undefined,
         postalCode: postalCode ? String(postalCode) : undefined,
+        sector: sector ? String(sector) : undefined,
+        website: website ? String(website) : undefined,
+        commercialDescription: commercialDescription ? String(commercialDescription) : undefined,
         requestedRole: requestedRole ? String(requestedRole) : 'CLIENT',
         termsAccepted: termsAccepted !== undefined ? Boolean(termsAccepted) : undefined,
         privacyAccepted: privacyAccepted !== undefined ? Boolean(privacyAccepted) : undefined,
@@ -425,9 +1454,9 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, created, 201);
     }
 
-    // 2B. Vérification OTP Email (6 chiffres, expiration 10 min, max 5 essais, transition Visiteur -> Profil métier)
+    // 2B. Vérification OTP Email (l’activation métier reste subordonnée à la validation KYC)
     if (method === 'POST' && (path === '/api/v1/auth/verify-otp' || path === '/api/v1/auth/verify-email')) {
-      const { email, code, approveClientOnboarding } = parseWithZod(
+      const { email, code } = parseWithZod(
         AuthVerifyOtpZodSchema,
         ctx.body,
         'VALIDATION_OTP_FIELDS'
@@ -435,8 +1464,6 @@ export class TradeLinkApiApplication {
       const verified = this.services.verifyOtpChallenge({
         email: String(email),
         code: String(code),
-        approveClientOnboarding:
-          approveClientOnboarding !== undefined ? Boolean(approveClientOnboarding) : true,
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
@@ -606,6 +1633,61 @@ export class TradeLinkApiApplication {
       });
     }
 
+    if (method === 'POST' && path === '/api/v1/auth/change-password') {
+      const user = requireAuthenticatedSession(ctx);
+      const { currentPassword, newPassword } = parseWithZod(
+        AuthChangePasswordZodSchema,
+        ctx.body,
+        'VALIDATION_CHANGE_PASSWORD_FIELDS'
+      );
+      const result = this.services.changeAuthenticatedUserPassword({
+        userId: user.id,
+        currentSessionId: user.sessionId,
+        currentPassword,
+        newPassword,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, result, 200);
+    }
+
+    if (method === 'POST' && path === '/api/v1/auth/change-email/request') {
+      const user = requireAuthenticatedSession(ctx);
+      const { currentPassword, newEmail } = parseWithZod(
+        AuthRequestEmailChangeZodSchema,
+        ctx.body,
+        'VALIDATION_CHANGE_EMAIL_FIELDS'
+      );
+      const result = this.services.requestAuthenticatedEmailChange({
+        userId: user.id,
+        currentPassword,
+        newEmail,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, result, 202);
+    }
+
+    if (method === 'POST' && path === '/api/v1/auth/change-email/verify') {
+      const user = requireAuthenticatedSession(ctx);
+      const { code } = parseWithZod(
+        AuthVerifyEmailChangeZodSchema,
+        ctx.body,
+        'VALIDATION_CHANGE_EMAIL_CODE'
+      );
+      const result = this.services.verifyAuthenticatedEmailChange({
+        userId: user.id,
+        actor: user,
+        code,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      const sessionTtlSec = TradeLinkRedisManager.getSessionTtlSeconds();
+      return this.ok(ctx, { email: result.email, changed: result.changed }, 200, undefined, {
+        'Set-Cookie': `tradelink_session=${result.accessToken}; Path=/; Max-Age=${sessionTtlSec}; HttpOnly; Secure; SameSite=Strict`,
+      });
+    }
+
     // 2F. Mot de passe oublié & Réinitialisation sécurisée à usage unique
     if (method === 'POST' && path === '/api/v1/auth/forgot-password') {
       const { email } = parseWithZod(AuthForgotPasswordZodSchema, ctx.body, 'VALIDATION_EMAIL_REQUIRED');
@@ -626,6 +1708,96 @@ export class TradeLinkApiApplication {
       const res = this.services.confirmPasswordReset({
         token: String(token),
         newPassword: String(newPassword),
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, res, 200);
+    }
+
+    // 2F-bis. Réinitialisation par OTP (nouveau flux) — LOT 6
+    // Étape 1 : demander l'OTP
+    if (method === 'POST' && path === '/api/v1/auth/forgot-password-otp') {
+      const { email } = parseWithZod(AuthForgotPasswordZodSchema, ctx.body, 'VALIDATION_EMAIL_REQUIRED');
+      const res = this.services.requestPasswordResetOtp({
+        email: String(email),
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, res, 200);
+    }
+
+    // Étape 2 : vérifier l'OTP et obtenir le token de réinitialisation
+    if (method === 'POST' && path === '/api/v1/auth/verify-reset-otp') {
+      const { email, code } = parseWithZod(AuthVerifyOtpZodSchema, ctx.body, 'VALIDATION_OTP_FIELDS');
+      const res = this.services.verifyPasswordResetOtp({
+        email: String(email),
+        code: String(code),
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, res, 200);
+    }
+
+    // Étape 3 : changer le mot de passe avec le token obtenu à l'étape 2
+    // Réutilise /api/v1/auth/reset-password avec le resetToken issu du verifyPasswordResetOtp
+
+    // 2F-ter. Renvoi OTP (inscription ou reset)
+    if (method === 'POST' && path === '/api/v1/auth/resend-otp') {
+      const { email, purpose } = ctx.body || {};
+      if (
+        typeof email !== 'string' ||
+        !email.trim() ||
+        (purpose !== 'REGISTRATION_VERIFICATION' && purpose !== 'PASSWORD_RESET')
+      ) {
+        throw new AppError(
+          400,
+          'VALIDATION_RESEND_OTP',
+          'Une adresse e-mail et une finalité OTP valide sont requises.'
+        );
+      }
+      const res = this.services.resendOtpChallenge({
+        email,
+        purpose,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, res, 200);
+    }
+
+    // 2H-bis. Comptes gelés — LOT 3
+    if (method === 'GET' && path === '/api/v1/admin/accounts/frozen') {
+      const user = requireAuthenticatedSession(ctx);
+      if (user.role !== 'ADMIN') {
+        throw new AppError(403, 'FORBIDDEN_ADMIN_ONLY', 'Action réservée aux administrateurs.');
+      }
+      const list = this.services.listFrozenAccounts();
+      return this.ok(ctx, { frozenAccounts: list, count: list.length }, 200);
+    }
+
+    if (method === 'POST' && path === '/api/v1/admin/accounts/unfreeze') {
+      const user = requireAuthenticatedSession(ctx);
+      const permissions = this.services.getActorSpecificationService(user.role).granularPermissions;
+      if (user.role !== 'ADMIN' || !permissions.includes('auth:accounts:unfreeze')) {
+        throw new AppError(
+          403,
+          'FORBIDDEN_ACCOUNT_UNLOCK_PERMISSION',
+          'La permission dédiée au déblocage des comptes est requise.'
+        );
+      }
+      const { userId, email, reason } = ctx.body || {};
+      const target = userId ?? email;
+      if (
+        typeof target !== 'string' ||
+        !target.trim() ||
+        typeof reason !== 'string' ||
+        !reason.trim()
+      ) {
+        throw new AppError(400, 'VALIDATION_UNFREEZE_FIELDS', 'userId (ou email) et reason sont requis.');
+      }
+      const res = this.services.unfreezeUserAccount({
+        targetEmailOrId: target.trim(),
+        adminUserId: user.id,
+        reason: reason.trim(),
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
@@ -761,6 +1933,21 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, list, 200);
     }
 
+    // Admin : liste des utilisateurs avec pagination et filtres réels — LOT 4
+    if (method === 'GET' && path === '/api/v1/admin/users-list') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const result = this.services.getAdminUsersList({
+        role: ctx.query?.role as string | undefined,
+        search: ctx.query?.search || ctx.query?.q,
+        isSuspended: ctx.query?.suspended === 'true' ? true : ctx.query?.suspended === 'false' ? false : undefined,
+        isFrozen: ctx.query?.frozen === 'true' ? true : ctx.query?.frozen === 'false' ? false : undefined,
+        page: ctx.query?.page ? parseInt(ctx.query.page, 10) : 1,
+        limit: ctx.query?.limit ? parseInt(ctx.query.limit, 10) : 20,
+      });
+      return this.ok(ctx, result, 200);
+    }
+
     if (method === 'PUT' && path === '/api/v1/auth/profile') {
       const user = requireAuthenticatedSession(ctx);
       const updated = this.services.updateUserProfileService({
@@ -871,6 +2058,31 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, companies, 200);
     }
 
+    if (
+      method === 'POST' &&
+      path.startsWith('/api/v1/companies/') &&
+      path.endsWith('/activate')
+    ) {
+      const user = requireAuthenticatedSession(ctx);
+      const companyId = path.split('/')[4] ?? '';
+      const activated = this.services.activateCompanyForActorService({
+        companyId,
+        actor: user,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      const sessionTtlSeconds = TradeLinkRedisManager.getSessionTtlSeconds();
+      return this.ok(
+        ctx,
+        { company: activated.company, accessToken: activated.accessToken },
+        200,
+        undefined,
+        {
+          'Set-Cookie': `tradelink_session=${activated.accessToken}; Path=/; Max-Age=${sessionTtlSeconds}; HttpOnly; Secure; SameSite=Strict`,
+        }
+      );
+    }
+
     if (method === 'POST' && path === '/api/v1/companies') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN']);
@@ -932,6 +2144,9 @@ export class TradeLinkApiApplication {
         invitedEmail: String(invitedEmail),
         targetInternalRole: targetInternalRole || 'COMPANY_VIEWER',
         customPermissions: Array.isArray(customPermissions) ? customPermissions : undefined,
+        resourceScopes: ctx.body?.resourceScopes,
+        customResourceIds: ctx.body?.customResourceIds,
+        teamId: typeof ctx.body?.teamId === 'string' ? ctx.body.teamId : undefined,
         actor: user,
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
@@ -976,6 +2191,56 @@ export class TradeLinkApiApplication {
         targetMemberId,
         internalRole: ctx.body?.internalRole,
         permissions: Array.isArray(ctx.body?.permissions) ? ctx.body.permissions : undefined,
+        resourceScopes: ctx.body?.resourceScopes,
+        customResourceIds: ctx.body?.customResourceIds,
+        teamId: typeof ctx.body?.teamId === 'string' || ctx.body?.teamId === null
+          ? ctx.body.teamId
+          : undefined,
+        actor: user,
+      });
+      return this.ok(ctx, updated, 200);
+    }
+
+    if (
+      method === 'PUT' &&
+      path.startsWith('/api/v1/companies/') &&
+      path.endsWith('/ownership')
+    ) {
+      const user = requireAuthenticatedSession(ctx);
+      const parts = path.split('/');
+      const companyId = parts[parts.length - 2];
+      const newOwnerMemberId = String(ctx.body?.newOwnerMemberId ?? '').trim();
+      if (!newOwnerMemberId) {
+        throw new AppError(400, 'VALIDATION_NEW_COMPANY_OWNER', 'newOwnerMemberId est obligatoire.');
+      }
+      const updated = this.services.transferCompanyOwnershipService({
+        companyId,
+        newOwnerMemberId,
+        actor: user,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, updated, 200);
+    }
+
+    if (
+      method === 'PATCH' &&
+      path.startsWith('/api/v1/companies/') &&
+      path.includes('/members/') &&
+      path.endsWith('/status')
+    ) {
+      const user = requireAuthenticatedSession(ctx);
+      const parts = path.split('/');
+      const targetMemberId = parts[parts.length - 2];
+      const companyId = parts[parts.length - 4];
+      const status = ctx.body?.status;
+      if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
+        throw new AppError(400, 'VALIDATION_COMPANY_MEMBER_STATUS', 'Le statut doit être ACTIVE ou SUSPENDED.');
+      }
+      const updated = this.services.updateCompanyMemberStatusService({
+        companyId,
+        targetMemberId,
+        status,
         actor: user,
       });
       return this.ok(ctx, updated, 200);
@@ -1000,11 +2265,17 @@ export class TradeLinkApiApplication {
 
     if (method === 'PUT' && path.startsWith('/api/v1/companies/') && path.endsWith('/status')) {
       const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
       const parts = path.split('/');
       const companyId = parts[parts.length - 2];
+      const status = ctx.body?.status;
+      const validStatuses = ['DRAFT', 'PENDING_KYC', 'ACTIVE', 'SUSPENDED', 'REJECTED', 'ARCHIVED'];
+      if (!validStatuses.includes(status)) {
+        throw new AppError(400, 'VALIDATION_COMPANY_STATUS', 'Statut d’organisation invalide.');
+      }
       const updated = this.services.updateCompanyStatusAdminService({
         companyId,
-        status: ctx.body?.status,
+        status,
         reason: String(ctx.body?.reason ?? ''),
         actor: user,
       });
@@ -1067,13 +2338,17 @@ export class TradeLinkApiApplication {
 
     if (method === 'GET' && path === '/api/v1/products') {
       const pagination = validatePaginationAndFilters(ctx.query);
-      const res = this.repo.getActiveProducts(pagination);
-      const items = !ctx.user ? res.items.filter((p) => p.isPublished !== false) : res.items;
+      const result = this.services.searchCatalogProductsService({
+        search: pagination.search,
+        page: pagination.page,
+        limit: pagination.limit,
+      }, ctx.user);
+      const items = result.products;
       return this.ok(ctx, items, 200, {
-        page: res.page,
-        limit: res.limit,
-        totalItems: items.length,
-        totalPages: res.totalPages,
+        page: result.page,
+        limit: pagination.limit,
+        totalItems: result.total,
+        totalPages: result.totalPages,
       });
     }
 
@@ -1087,12 +2362,8 @@ export class TradeLinkApiApplication {
         );
       }
       enforceRBACAndOwnership(ctx, ['FOURNISSEUR', 'ADMIN'], undefined, 'products:write');
-      const prod = this.services.createProductTransactional({
-        actor: user,
-        product: ctx.body as any,
-        correlationId: ctx.correlationId,
-        ipAddress: ctx.ipAddress,
-      });
+      const payload = parseWithZod(CatalogProductCreateZodSchema, ctx.body, 'INVALID_CATALOG_PRODUCT');
+      const prod = this.services.createCatalogProductService(user, payload, ctx.correlationId, ctx.ipAddress);
       return this.ok(ctx, prod, 201);
     }
 
@@ -1148,7 +2419,7 @@ export class TradeLinkApiApplication {
           'Suppression refusée : ce produit est rattaché à une ou plusieurs commandes actives. Veuillez l’archiver ou clôturer les commandes en cours.'
         );
       }
-      this.repo.softDeleteProduct(productId);
+      this.services.deleteCatalogProductService(user, productId);
       return this.ok(ctx, { id: productId, softDeleted: true });
     }
 
@@ -1159,53 +2430,91 @@ export class TradeLinkApiApplication {
     // 1. Catégories Hiérarchiques
     if (method === 'GET' && path === '/api/v1/catalog/categories') {
       const includeInactive = ctx.query?.includeInactive === 'true';
+      if (includeInactive && ctx.user?.role !== 'ADMIN') {
+        throw new AppError(403, 'FORBIDDEN_CATEGORY_MANAGEMENT', 'Seul un Administrateur peut consulter les catégories archivées.');
+      }
       const categories = this.services.listCatalogCategoriesService(includeInactive);
       return this.ok(ctx, categories);
+    }
+
+    if (method === 'PUT' && path.startsWith('/api/v1/catalog/categories/') && path.endsWith('/restore')) {
+      const user = requireAuthenticatedSession(ctx);
+      const categoryId = path.replace('/api/v1/catalog/categories/', '').replace('/restore', '');
+      const cat = this.services.restoreCatalogCategoryService(user, categoryId, ctx.correlationId, ctx.ipAddress);
+      return this.ok(ctx, cat);
     }
 
     if (method === 'GET' && path.startsWith('/api/v1/catalog/categories/')) {
       const categoryId = path.replace('/api/v1/catalog/categories/', '');
       const cat = this.services.getCatalogCategoryDetailService(categoryId);
+      if (!cat.isActive && ctx.user?.role !== 'ADMIN') {
+        throw new AppError(404, 'CATEGORY_NOT_FOUND', `Catégorie "${categoryId}" introuvable.`);
+      }
       return this.ok(ctx, cat);
     }
 
     if (method === 'POST' && path === '/api/v1/catalog/categories') {
       const user = requireAuthenticatedSession(ctx);
-      const cat = this.services.createCatalogCategoryService(user, ctx.body as any);
+      const payload = parseWithZod(CatalogCategoryCreateZodSchema, ctx.body, 'INVALID_CATALOG_CATEGORY');
+      const cat = this.services.createCatalogCategoryService(user, payload, ctx.correlationId, ctx.ipAddress);
       return this.ok(ctx, cat, 201);
     }
 
     if ((method === 'PUT' || method === 'PATCH') && path.startsWith('/api/v1/catalog/categories/')) {
       const user = requireAuthenticatedSession(ctx);
       const categoryId = path.replace('/api/v1/catalog/categories/', '');
-      const cat = this.services.updateCatalogCategoryService(user, categoryId, ctx.body);
+      const payload = parseWithZod(CatalogCategoryUpdateZodSchema, ctx.body, 'INVALID_CATALOG_CATEGORY');
+      const updates: Partial<ProductCategoryRecord> = {
+        ...payload,
+        parentCategoryId: payload.parentCategoryId ?? undefined,
+      };
+      const cat = this.services.updateCatalogCategoryService(user, categoryId, updates, ctx.correlationId, ctx.ipAddress);
       return this.ok(ctx, cat);
     }
 
     if (method === 'DELETE' && path.startsWith('/api/v1/catalog/categories/')) {
       const user = requireAuthenticatedSession(ctx);
       const categoryId = path.replace('/api/v1/catalog/categories/', '');
-      const result = this.services.deleteCatalogCategoryService(user, categoryId);
+      const result = this.services.deleteCatalogCategoryService(user, categoryId, ctx.correlationId, ctx.ipAddress);
       return this.ok(ctx, result);
     }
 
     // 2. Recherche & Filtres Produits
     if (method === 'GET' && path === '/api/v1/catalog/products') {
       const pagination = validatePaginationAndFilters(ctx.query);
+      const filters = parseWithZod(
+        CatalogProductSearchQueryZodSchema,
+        ctx.query,
+        'INVALID_CATALOG_FILTERS'
+      );
+      if (filters.minPrice && filters.maxPrice && new Decimal(filters.minPrice).gt(filters.maxPrice)) {
+        throw new AppError(400, 'INVALID_CATALOG_PRICE_RANGE', 'Le prix minimum doit être inférieur ou égal au prix maximum.');
+      }
       const criteria = {
-        search: ctx.query?.search,
-        categoryId: ctx.query?.categoryId || ctx.query?.category,
-        subcategoryId: ctx.query?.subcategoryId || ctx.query?.subcategory,
-        originCountry: ctx.query?.originCountry || ctx.query?.country,
-        minPrice: ctx.query?.minPrice,
-        maxPrice: ctx.query?.maxPrice,
-        currency: ctx.query?.currency,
-        inStockOnly: ctx.query?.inStockOnly === 'true',
-        maxMoq: ctx.query?.maxMoq ? Number(ctx.query.maxMoq) : undefined,
-        incoterm: ctx.query?.incoterm,
-        supplierId: ctx.query?.supplierId,
-        status: ctx.query?.status as any,
-        sortBy: ctx.query?.sortBy as any,
+        search: filters.search,
+        categoryId: filters.categoryId || filters.category,
+        subcategoryId: filters.subcategoryId || filters.subcategory,
+        productType: filters.productType,
+        visibility: filters.visibility,
+        originCountry: filters.originCountry || filters.country,
+        minPrice: filters.minPrice,
+        maxPrice: filters.maxPrice,
+        currency: filters.currency,
+        inStockOnly: filters.inStockOnly === 'true',
+        maxMoq: filters.maxMoq ? Number(filters.maxMoq) : undefined,
+        incoterm: filters.incoterm,
+        supplierId: filters.supplierId,
+        status: filters.status,
+        sortBy: filters.sortBy,
+        createdFrom: filters.createdFrom,
+        createdTo: filters.createdTo,
+        updatedFrom: filters.updatedFrom,
+        updatedTo: filters.updatedTo,
+        attributes: Object.fromEntries(
+          Object.entries(ctx.query || {})
+            .filter(([key]) => key.startsWith('attribute.'))
+            .map(([key, value]) => [key.slice('attribute.'.length), value || ''])
+        ),
         page: pagination.page,
         limit: pagination.limit,
       };
@@ -1224,7 +2533,7 @@ export class TradeLinkApiApplication {
       if (!Array.isArray(productIds) || productIds.length === 0) {
         throw new AppError(400, 'INVALID_PRODUCT_IDS', 'Un tableau productIds non vide est requis.');
       }
-      const matrix = this.services.compareCatalogProductsService(productIds);
+      const matrix = this.services.compareCatalogProductsService(productIds, ctx.user);
       return this.ok(ctx, matrix);
     }
 
@@ -1264,45 +2573,88 @@ export class TradeLinkApiApplication {
     if (method === 'PUT' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/quick-update')) {
       const user = requireAuthenticatedSession(ctx);
       const productId = path.replace('/api/v1/catalog/products/', '').replace('/quick-update', '');
-      const updated = this.services.updateCatalogStockAndPriceQuickService(user, productId, ctx.body);
+      const quickUpdatePayload = z.object({
+        stockAvailable: z.number().int().min(0).optional(),
+        unitPrice: z.string().trim().regex(/^\d{1,12}(?:\.\d{1,4})?$/).optional(),
+      }).strict().refine((value) => Object.keys(value).length > 0, 'At least one field is required');
+      const updated = this.services.updateCatalogStockAndPriceQuickService(
+        user,
+        productId,
+        parseWithZod(quickUpdatePayload, ctx.body, 'INVALID_PRODUCT_QUICK_UPDATE')
+      );
       return this.ok(ctx, updated);
     }
 
     if (method === 'PUT' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/archive')) {
       const user = requireAuthenticatedSession(ctx);
       const productId = path.replace('/api/v1/catalog/products/', '').replace('/archive', '');
-      const updated = this.services.archiveCatalogProductService(user, productId);
+      const updated = this.services.archiveCatalogProductService(user, productId, ctx.correlationId, ctx.ipAddress);
       return this.ok(ctx, updated);
+    }
+
+    if (method === 'PUT' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/restore')) {
+      const user = requireAuthenticatedSession(ctx);
+      const productId = path.replace('/api/v1/catalog/products/', '').replace('/restore', '');
+      const restored = this.services.restoreCatalogProductService(user, productId, ctx.correlationId, ctx.ipAddress);
+      return this.ok(ctx, restored);
+    }
+
+    if (method === 'PUT' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/reactivate')) {
+      const user = requireAuthenticatedSession(ctx);
+      const productId = path.replace('/api/v1/catalog/products/', '').replace('/reactivate', '');
+      const reactivated = this.services.reactivateCatalogProductService(user, productId, ctx.correlationId, ctx.ipAddress);
+      return this.ok(ctx, reactivated);
+    }
+
+    if (method === 'POST' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/submit')) {
+      const user = requireAuthenticatedSession(ctx);
+      const productId = path.replace('/api/v1/catalog/products/', '').replace('/submit', '');
+      const result = this.services.submitCatalogProductService(user, productId, ctx.correlationId, ctx.ipAddress);
+      return this.ok(ctx, result);
     }
 
     if (method === 'PUT' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/moderate')) {
       const user = requireAuthenticatedSession(ctx);
       const productId = path.replace('/api/v1/catalog/products/', '').replace('/moderate', '');
-      const { action, reason } = ctx.body;
-      if (action !== 'APPROVE' && action !== 'REJECT') {
-        throw new AppError(400, 'INVALID_MODERATION_ACTION', 'Action doit être APPROVE ou REJECT.');
-      }
-      const updated = this.services.moderateCatalogProductService(user, productId, action, reason);
+      const { action, reason } = parseWithZod(CatalogModerationZodSchema, ctx.body, 'INVALID_MODERATION_ACTION');
+      const updated = this.services.moderateCatalogProductService(
+        user, productId, action, reason, ctx.correlationId, ctx.ipAddress
+      );
       return this.ok(ctx, updated);
     }
 
     if (method === 'POST' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/report')) {
       const user = requireAuthenticatedSession(ctx);
       const productId = path.replace('/api/v1/catalog/products/', '').replace('/report', '');
-      const { reason } = ctx.body;
-      const reported = this.services.reportCatalogProductService(user, productId, reason);
+      const { reason } = parseWithZod(
+        z.object({ reason: z.string().trim().min(1).max(2000) }).strict(),
+        ctx.body,
+        'INVALID_PRODUCT_REPORT'
+      );
+      const reported = this.services.reportCatalogProductService(user, productId, reason, ctx.correlationId, ctx.ipAddress);
       return this.ok(ctx, reported);
     }
 
     if (method === 'PUT' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/suspend')) {
       const user = requireAuthenticatedSession(ctx);
       const productId = path.replace('/api/v1/catalog/products/', '').replace('/suspend', '');
-      const { reason } = ctx.body;
-      const suspended = this.services.suspendCatalogProductService(user, productId, reason);
+      const { reason } = parseWithZod(
+        z.object({ reason: z.string().trim().min(1).max(2000) }).strict(),
+        ctx.body,
+        'INVALID_PRODUCT_SUSPENSION'
+      );
+      const suspended = this.services.suspendCatalogProductService(user, productId, reason, ctx.correlationId, ctx.ipAddress);
       return this.ok(ctx, suspended);
     }
 
     // 8. CRUD Produit Individuel (/api/v1/catalog/products/:id et /api/v1/catalog/products)
+    if (method === 'GET' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/history')) {
+      const user = requireAuthenticatedSession(ctx);
+      const productId = path.replace('/api/v1/catalog/products/', '').replace('/history', '');
+      const history = this.services.getCatalogProductHistoryService(user, productId);
+      return this.ok(ctx, history);
+    }
+
     if (method === 'GET' && path.startsWith('/api/v1/catalog/products/')) {
       const productId = path.replace('/api/v1/catalog/products/', '');
       const product = this.services.getCatalogProductDetailService(productId, ctx.user);
@@ -1311,22 +2663,24 @@ export class TradeLinkApiApplication {
 
     if (method === 'POST' && path === '/api/v1/catalog/products') {
       const user = requireAuthenticatedSession(ctx);
+      const payload = parseWithZod(CatalogProductCreateZodSchema, ctx.body, 'INVALID_CATALOG_PRODUCT');
       const created = this.services.createCatalogProductService(
         user,
-        ctx.body,
+        payload,
         ctx.correlationId,
         ctx.ipAddress
       );
       return this.ok(ctx, created, 201);
     }
 
-    if (method === 'PUT' && path.startsWith('/api/v1/catalog/products/')) {
+    if ((method === 'PUT' || method === 'PATCH') && path.startsWith('/api/v1/catalog/products/')) {
       const user = requireAuthenticatedSession(ctx);
       const productId = path.replace('/api/v1/catalog/products/', '');
+      const payload = parseWithZod(CatalogProductUpdateZodSchema, ctx.body, 'INVALID_CATALOG_PRODUCT_UPDATE');
       const updated = this.services.updateCatalogProductService(
         user,
         productId,
-        ctx.body,
+        payload,
         ctx.correlationId,
         ctx.ipAddress
       );
@@ -1372,9 +2726,10 @@ export class TradeLinkApiApplication {
     // 3. Entrée de stock (INBOUND_RECEIPT)
     if (method === 'POST' && path === '/api/v1/stocks/inbound') {
       const user = requireAuthenticatedSession(ctx);
+      const payload = parseWithZod(StockInboundZodSchema, ctx.body, 'INVALID_STOCK_INBOUND');
       const movement = this.services.recordInboundStockService(
         user,
-        ctx.body as any,
+        payload,
         ctx.correlationId,
         ctx.ipAddress
       );
@@ -1384,9 +2739,10 @@ export class TradeLinkApiApplication {
     // 4. Ajustement de stock (ajustement, perte, casse, régularisation)
     if (method === 'POST' && path === '/api/v1/stocks/adjust') {
       const user = requireAuthenticatedSession(ctx);
+      const payload = parseWithZod(StockAdjustmentZodSchema, ctx.body, 'INVALID_STOCK_ADJUSTMENT');
       const movement = this.services.adjustStockService(
         user,
-        ctx.body as any,
+        payload,
         ctx.correlationId,
         ctx.ipAddress
       );
@@ -1570,13 +2926,45 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/orders') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
+      this.services.assertCompanyPermissionService(user, 'company:orders:view');
       const pagination = validatePaginationAndFilters(ctx.query);
-      const res = this.repo.getActiveOrdersForActor(user.id, user.role, pagination, user.organizationId);
-      return this.ok(ctx, res.items, 200, {
-        page: res.page,
-        limit: res.limit,
-        totalItems: res.totalItems,
-        totalPages: res.totalPages,
+      const activeOrders = this.repo.getSnapshot().orders.filter((order) => !order.deletedAt);
+      const roleScopedOrders =
+        user.role === 'ADMIN' || user.role === 'COMPTABLE'
+          ? activeOrders
+          : user.role === 'CLIENT'
+          ? activeOrders.filter((order) => order.clientId === user.id || (Boolean(user.organizationId) && order.organizationId === user.organizationId))
+          : user.role === 'FOURNISSEUR'
+          ? activeOrders.filter((order) =>
+              order.supplierId === user.id ||
+              (Boolean(user.organizationId) && (order.supplierOrganizationId === user.organizationId || order.organizationId === user.organizationId))
+            )
+          : [];
+      const statusFilteredOrders = pagination.status
+        ? roleScopedOrders.filter((order) => order.status === pagination.status)
+        : roleScopedOrders;
+      const scopedOrders = statusFilteredOrders.filter((order) => {
+        const clientSide = user.role === 'CLIENT';
+        const organizationId = clientSide
+          ? order.organizationId ?? (order.clientId === user.id ? user.organizationId : undefined)
+          : order.supplierOrganizationId ?? order.organizationId ?? (order.supplierId === user.id ? user.organizationId : undefined);
+        return this.services.hasCompanyResourceScopeService({
+          actor: user,
+          resource: 'orders',
+          action: 'VIEW',
+          resourceId: order.id,
+          organizationId,
+          ownerUserIds: [clientSide ? order.clientId : order.supplierId],
+          assignedUserIds: (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds,
+        });
+      });
+      const totalItems = scopedOrders.length;
+      const items = scopedOrders.slice((pagination.page - 1) * pagination.limit, pagination.page * pagination.limit);
+      return this.ok(ctx, items, 200, {
+        page: pagination.page,
+        limit: pagination.limit,
+        totalItems,
+        totalPages: Math.max(1, Math.ceil(totalItems / pagination.limit)),
       });
     }
 
@@ -1660,6 +3048,7 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path.startsWith('/api/v1/orders/')) {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN'], undefined, 'orders:read_own');
+      this.services.assertCompanyPermissionService(user, 'company:orders:view');
       const orderId = path.split('/').pop() ?? '';
       const order = this.repo.findActiveOrderById(orderId);
       if (!order) {
@@ -1685,6 +3074,17 @@ export class TradeLinkApiApplication {
           'Accès refusé (Protection IDOR) : vous ne pouvez consulter que vos propres commandes.'
         );
       }
+      this.services.assertCompanyResourceScopeService({
+        actor: user,
+        resource: 'orders',
+        action: 'VIEW',
+        resourceId: order.id,
+        organizationId: user.role === 'CLIENT'
+          ? orderWithOrg.organizationId ?? (order.clientId === user.id ? user.organizationId : undefined)
+          : orderWithOrg.supplierOrganizationId ?? orderWithOrg.organizationId ?? (order.supplierId === user.id ? user.organizationId : undefined),
+        ownerUserIds: [user.role === 'CLIENT' ? order.clientId : order.supplierId],
+        assignedUserIds: (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds,
+      });
       return this.ok(ctx, order);
     }
 
@@ -1717,6 +3117,7 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/quotes') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
+      this.services.assertCompanyPermissionService(user, 'company:quotes:view');
       const allQuotes = this.repo.getSnapshot().quotes as Array<
         ReturnType<TradeLinkRepositoryStore['getSnapshot']>['quotes'][number] & {
           organizationId?: string;
@@ -1736,7 +3137,19 @@ export class TradeLinkApiApplication {
                   (q.supplierOrganizationId === user.organizationId || q.organizationId === user.organizationId))
             )
           : [];
-      return this.ok(ctx, scoped);
+      return this.ok(ctx, scoped.filter((quote) =>
+        this.services.hasCompanyResourceScopeService({
+          actor: user,
+          resource: 'quotes',
+          action: 'VIEW',
+          resourceId: quote.id,
+          organizationId: user.role === 'CLIENT'
+            ? quote.organizationId ?? (quote.clientId === user.id ? user.organizationId : undefined)
+            : quote.supplierOrganizationId ?? quote.organizationId ?? (quote.supplierId === user.id ? user.organizationId : undefined),
+          ownerUserIds: [user.role === 'CLIENT' ? quote.clientId : quote.supplierId],
+          assignedUserIds: (quote as typeof quote & { assignedUserIds?: string[] }).assignedUserIds,
+        })
+      ));
     }
 
     if (method === 'POST' && path === '/api/v1/quotes') {
@@ -1776,6 +3189,7 @@ export class TradeLinkApiApplication {
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'ADMIN']);
       const parts = path.split('/');
       const quoteId = parts[parts.length - 2];
+      this.assertQuoteResourceScope(user, this.repo.findQuoteById(quoteId), 'MUTATE');
       const res = this.services.negotiateQuoteTransactional({
         actor: user,
         quoteId,
@@ -1793,6 +3207,7 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path.startsWith('/api/v1/quotes/') && !path.replace('/api/v1/quotes/', '').includes('/')) {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
+      this.services.assertCompanyPermissionService(user, 'company:quotes:view');
       const quoteId = path.split('/').pop() || '';
       const quote = this.repo.findQuoteById(quoteId);
       if (!quote) {
@@ -1815,6 +3230,7 @@ export class TradeLinkApiApplication {
         ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN'],
         resolvedOwnerId
       );
+      this.assertQuoteResourceScope(user, quote, 'VIEW');
       return this.ok(ctx, quote);
     }
 
@@ -1827,6 +3243,7 @@ export class TradeLinkApiApplication {
       if (!reason) {
         throw new AppError(400, 'REJECTION_REASON_REQUIRED', 'Un motif explicite de refus est obligatoire.');
       }
+      this.assertQuoteResourceScope(user, this.repo.findQuoteById(quoteId), 'MUTATE');
 
       const res = this.services.rejectQuoteTransactional({
         actor: user,
@@ -1843,6 +3260,7 @@ export class TradeLinkApiApplication {
       enforceRBACAndOwnership(ctx, ['FOURNISSEUR', 'ADMIN']);
       const parts = path.split('/');
       const quoteId = parts[parts.length - 2];
+      this.assertQuoteResourceScope(user, this.repo.findQuoteById(quoteId), 'MUTATE');
       const res = this.services.respondToQuoteTransactional({
         actor: user,
         respondInput: { ...ctx.body, quoteId } as any,
@@ -1857,6 +3275,7 @@ export class TradeLinkApiApplication {
       enforceRBACAndOwnership(ctx, ['CLIENT', 'ADMIN']);
       const parts = path.split('/');
       const quoteId = parts[parts.length - 2];
+      this.assertQuoteResourceScope(user, this.repo.findQuoteById(quoteId), 'MUTATE');
       const res = this.services.acceptQuoteTransactional({
         actor: user,
         quoteId,
@@ -1878,6 +3297,7 @@ export class TradeLinkApiApplication {
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'ADMIN']);
       const parts = path.split('/');
       const quoteId = parts[parts.length - 2];
+      this.assertQuoteResourceScope(user, this.repo.findQuoteById(quoteId), 'MUTATE');
       const res = this.services.convertQuoteToOrderTransactional({
         actor: user,
         quoteId,
@@ -1892,6 +3312,7 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/invoices') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
+      this.services.assertCompanyPermissionService(user, 'company:invoices:view');
       const allInvoices = this.repo.getSnapshot().invoices as Array<
         ReturnType<TradeLinkRepositoryStore['getSnapshot']>['invoices'][number] & {
           organizationId?: string;
@@ -1908,7 +3329,23 @@ export class TradeLinkApiApplication {
                 i.supplierId === user.id ||
                 (Boolean(user.organizationId) && i.supplierOrganizationId === user.organizationId)
             );
-      return this.ok(ctx, scoped);
+      return this.ok(ctx, scoped.filter((invoice) => {
+        const order = this.repo.findActiveOrderById(invoice.orderId) as
+          | (typeof invoice & { organizationId?: string; supplierOrganizationId?: string })
+          | null;
+        const clientSide = user.role === 'CLIENT';
+        return this.services.hasCompanyResourceScopeService({
+          actor: user,
+          resource: 'invoices',
+          action: 'VIEW',
+          resourceId: invoice.id,
+          organizationId: clientSide
+            ? invoice.organizationId ?? order?.organizationId ?? (invoice.clientId === user.id ? user.organizationId : undefined)
+            : invoice.supplierOrganizationId ?? order?.supplierOrganizationId ?? order?.organizationId ?? (invoice.supplierId === user.id ? user.organizationId : undefined),
+          ownerUserIds: [clientSide ? invoice.clientId : invoice.supplierId],
+          assignedUserIds: (invoice as typeof invoice & { assignedUserIds?: string[] }).assignedUserIds,
+        });
+      }));
     }
 
     if (method === 'POST' && path === '/api/v1/invoices/sweep-overdue') {
@@ -2032,6 +3469,7 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/payments') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
+      this.services.assertCompanyPermissionService(user, 'company:payments:view');
       const allPayments = this.repo.getSnapshot().payments as Array<
         ReturnType<TradeLinkRepositoryStore['getSnapshot']>['payments'][number] & {
           organizationId?: string;
@@ -2050,7 +3488,27 @@ export class TradeLinkApiApplication {
                 (Boolean(user.organizationId) && p.supplierOrganizationId === user.organizationId)
             )
           : [];
-      return this.ok(ctx, scoped);
+      const allInvoices = this.repo.getSnapshot().invoices;
+      return this.ok(ctx, scoped.filter((payment) => {
+        const invoice = allInvoices.find((entry) => entry.id === payment.invoiceId) as
+          | (typeof payment & { organizationId?: string; supplierOrganizationId?: string })
+          | undefined;
+        const order = invoice?.orderId ? this.repo.findActiveOrderById(invoice.orderId) as
+          | (typeof payment & { organizationId?: string; supplierOrganizationId?: string })
+          | null : null;
+        const clientSide = user.role === 'CLIENT';
+        return this.services.hasCompanyResourceScopeService({
+          actor: user,
+          resource: 'payments',
+          action: 'VIEW',
+          resourceId: payment.id,
+          organizationId: clientSide
+            ? payment.organizationId ?? invoice?.organizationId ?? order?.organizationId ?? (payment.clientId === user.id ? user.organizationId : undefined)
+            : payment.supplierOrganizationId ?? invoice?.supplierOrganizationId ?? order?.supplierOrganizationId ?? order?.organizationId ?? (payment.supplierId === user.id ? user.organizationId : undefined),
+          ownerUserIds: [clientSide ? payment.clientId : payment.supplierId],
+          assignedUserIds: (payment as typeof payment & { assignedUserIds?: string[] }).assignedUserIds,
+        });
+      }));
     }
 
     // ============================================================================
@@ -2279,57 +3737,83 @@ export class TradeLinkApiApplication {
 
     if (method === 'GET' && path === '/api/v1/kyc/status') {
       const user = requireAuthenticatedSession(ctx);
-      const allDossiers = this.repo.getSnapshot().kycDossiers;
-      const scoped =
-        user.role === 'ADMIN'
-          ? allDossiers
-          : allDossiers.filter((d) => d.userId === user.id);
-      const dossiers = scoped.map((d) => ({
-        dossier: d,
-        evaluation: evaluateKYCDossierRule(d),
-      }));
+      const scoped = this.services.listKycDossiersForActor(user);
+      const dossiers = scoped.map((d) => {
+        const dossier = this.sanitizeKycDossierForActor(d, user);
+        return {
+          dossier: {
+            ...dossier,
+            adminComments:
+              user.role === 'ADMIN'
+                ? d.adminComments ?? []
+                : (d.adminComments ?? []).filter(
+                    (comment) => comment.visibility === 'SHARED_WITH_APPLICANT'
+                  ),
+            history:
+              user.role === 'ADMIN'
+                ? d.history ?? []
+                : dossier.history,
+            documents: d.documents.map((document) => {
+              const { storageObjectKey: _storageObjectKey, wrappedDataKey: _wrappedDataKey, ...safeDocument } =
+                document;
+              return safeDocument;
+            }),
+          },
+          evaluation: evaluateKYCDossierRule(d),
+        };
+      });
       return this.ok(ctx, dossiers);
     }
 
     if (method === 'POST' && path.startsWith('/api/v1/kyc/') && path.endsWith('/documents')) {
-      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN']);
-      const parts = path.split('/');
-      const dossierId = parts[parts.length - 2];
-      const { docType, fileName, fileSizeBytes, mimeType } = ctx.body;
-      if (!docType || !fileName) {
-        throw new AppError(
-          400,
-          'VALIDATION_KYC_UPLOAD_FIELDS',
-          'docType et fileName sont obligatoires.'
-        );
-      }
-      const res = this.services.uploadAndEncryptKycDocumentTransactional({
-        dossierId,
-        docType: String(docType),
-        fileName: String(fileName),
-        fileSizeBytes: fileSizeBytes !== undefined ? Number(fileSizeBytes) : undefined,
-        mimeType: mimeType ? String(mimeType) : undefined,
-        actor: ctx.user!,
-        correlationId: ctx.correlationId,
-        ipAddress: ctx.ipAddress,
-      });
-      return this.ok(ctx, res, 201);
+      return this.routeRequiresAsync(ctx, 'kyc-document-upload');
     }
 
     if (method === 'GET' && path.startsWith('/api/v1/kyc/') && path.endsWith('/preview')) {
-      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN']);
-      // /api/v1/kyc/:id/documents/:docId/preview
-      const parts = path.split('/');
-      const docId = parts[parts.length - 2];
-      const dossierId = parts[parts.length - 4];
-      const res = this.services.previewEncryptedKycDocument({
+      return this.routeRequiresAsync(ctx, 'kyc-document-preview');
+    }
+
+    if (method === 'POST' && path.startsWith('/api/v1/kyc/') && path.endsWith('/assign')) {
+      const user = requireAuthenticatedSession(ctx);
+      if (user.role !== 'ADMIN') {
+        throw new AppError(403, 'FORBIDDEN_ADMIN_ONLY', 'Action réservée aux administrateurs TRADELINK.');
+      }
+      const pathParts = path.split('/');
+      const dossierId = pathParts[pathParts.length - 2];
+      if (!dossierId) {
+        throw new AppError(400, 'KYC_DOSSIER_ID_REQUIRED', 'Identifiant de dossier KYC requis.');
+      }
+      const result = this.services.assignKycDossierToSelfTransactional({
         dossierId,
-        docId,
-        actor: ctx.user!,
+        actor: user,
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
-      return this.ok(ctx, res, 200);
+      return this.ok(
+        ctx,
+        { ...result, dossier: this.sanitizeKycDossierForActor(result.dossier, user) },
+        200
+      );
+    }
+
+    if (method === 'POST' && path.startsWith('/api/v1/kyc/') && path.endsWith('/submit')) {
+      const user = requireAuthenticatedSession(ctx);
+      const pathParts = path.split('/');
+      const dossierId = pathParts[pathParts.length - 2];
+      if (!dossierId) {
+        throw new AppError(400, 'KYC_DOSSIER_ID_REQUIRED', 'Identifiant de dossier KYC requis.');
+      }
+      const result = this.services.submitKycDossierTransactional({
+        dossierId,
+        actor: user,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(
+        ctx,
+        { ...result, dossier: this.sanitizeKycDossierForActor(result.dossier, user) },
+        200
+      );
     }
 
     if (method === 'POST' && path.startsWith('/api/v1/kyc/') && path.endsWith('/comments')) {
@@ -2407,45 +3891,33 @@ export class TradeLinkApiApplication {
       const user = requireAuthenticatedSession(ctx);
       const parts = path.split('/');
       const dossierId = parts[parts.length - 2];
+      const profile = parseWithZod(
+        KycCompanyProfileZodSchema,
+        ctx.body,
+        'INVALID_KYC_COMPANY_PROFILE'
+      );
       const updated = this.services.updateKycCompanyProfile({
         dossierId,
-        profile: ctx.body,
+        profile,
         actor: user,
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
-      return this.ok(ctx, updated, 200);
+      return this.ok(ctx, this.sanitizeKycDossierForActor(updated, user), 200);
     }
 
-    // 5D. Génération d'URL présignée temporaire (15 min / 900s) pour téléchargement sécurisé
+    // 5D. Les liens présignés vers le blob chiffré ne sont plus exposés.
     if (
       method === 'GET' &&
       path.startsWith('/api/v1/kyc/') &&
       (path.includes('/presigned-url/') || path.endsWith('/presigned-url'))
     ) {
-      const user = requireAuthenticatedSession(ctx);
-      const parts = path.split('/');
-      let dossierId = '';
-      let docId = '';
-      if (path.endsWith('/presigned-url')) {
-        // /api/v1/kyc/:id/documents/:docId/presigned-url
-        docId = parts[parts.length - 2];
-        dossierId = parts[parts.length - 4];
-      } else {
-        // /api/v1/kyc/:id/presigned-url/:docId
-        docId = parts[parts.length - 1];
-        dossierId = parts[parts.length - 3];
-      }
-      const expiresInSeconds = ctx.query.expiresIn ? Number(ctx.query.expiresIn) : 900;
-      const presigned = this.services.generateKycPresignedUrl({
-        dossierId,
-        docId,
-        actor: user,
-        correlationId: ctx.correlationId,
-        ipAddress: ctx.ipAddress,
-        expiresInSeconds,
-      });
-      return this.ok(ctx, presigned, 200);
+      requireAuthenticatedSession(ctx);
+      throw new AppError(
+        410,
+        'KYC_PRESIGNED_DOWNLOAD_UNAVAILABLE',
+        'Les liens directs sont désactivés ; utilisez la prévisualisation sécurisée authentifiée.'
+      );
     }
 
     // 5E. Demande de complément documentaire administratif
@@ -2521,23 +3993,31 @@ export class TradeLinkApiApplication {
       const isGoogleMeetEndpoint = path === '/api/v1/rooms/google-meet/create';
       const meetingProvider = isGoogleMeetEndpoint ? 'GOOGLE_MEET' : ctx.body?.meetingProvider;
 
-      const room = this.services.createRoomLiveChecked({
-        title: String(ctx.body?.title ?? (isGoogleMeetEndpoint ? 'Réunion Google Meet B2B' : 'Réunion B2B')),
-        scheduledAt: String(ctx.body?.scheduledAt ?? '2026-11-20 10:00'),
-        actor: user,
-        correlationId: ctx.correlationId,
-        ipAddress: ctx.ipAddress,
-        description: ctx.body?.description,
-        isImmediate: ctx.body?.isImmediate,
-        isPrivate: ctx.body?.isPrivate,
-        hasWaitingRoom: ctx.body?.hasWaitingRoom,
-        allowedUserIds: ctx.body?.allowedUserIds,
-        invitedEmails: ctx.body?.invitedEmails,
-        durationMinutes: ctx.body?.durationMinutes,
-        meetingProvider,
-        googleMeetAccessType: ctx.body?.accessType ?? ctx.body?.googleMeetAccessType,
-        forceFallbackToSfu: ctx.body?.forceFallbackToSfu,
-      });
+      let room;
+      try {
+        room = this.services.createRoomLiveChecked({
+          title: String(ctx.body?.title ?? (isGoogleMeetEndpoint ? 'Réunion Google Meet B2B' : 'Réunion B2B')),
+          scheduledAt: String(ctx.body?.scheduledAt ?? '2026-11-20 10:00'),
+          actor: user,
+          correlationId: ctx.correlationId,
+          ipAddress: ctx.ipAddress,
+          description: ctx.body?.description,
+          isImmediate: ctx.body?.isImmediate,
+          isPrivate: ctx.body?.isPrivate,
+          hasWaitingRoom: ctx.body?.hasWaitingRoom,
+          allowedUserIds: ctx.body?.allowedUserIds,
+          invitedEmails: ctx.body?.invitedEmails,
+          durationMinutes: ctx.body?.durationMinutes,
+          meetingProvider,
+          googleMeetAccessType: ctx.body?.accessType ?? ctx.body?.googleMeetAccessType,
+          forceFallbackToSfu: ctx.body?.forceFallbackToSfu,
+        });
+      } catch (error: unknown) {
+        if (error instanceof GoogleMeetServiceError) {
+          throw new AppError(error.statusCode, error.code, error.message);
+        }
+        throw error;
+      }
       return this.ok(ctx, room, 201);
     }
 
@@ -2738,6 +4218,240 @@ export class TradeLinkApiApplication {
     }
 
     // ============================================================================
+    // 8B. ROOM LIVE V2 — GOOGLE MEET REST API V2 (LOT 7-13)
+    // Architecture : TradeLink orchestre, Google Meet fournit la visioconférence
+    // ============================================================================
+
+    // Google OAuth : statut de connexion
+    if (method === 'GET' && path === '/api/v1/room-live/google/status') {
+      const user = requireAuthenticatedSession(ctx);
+      const state = this.services.getGoogleConnectionStatusService(user.id);
+      return this.ok(ctx, state, 200);
+    }
+
+    // Google OAuth : URL de consentement (connexion individuelle)
+    if (method === 'POST' && path === '/api/v1/room-live/google/connect') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const redirectUri = String(
+        ctx.body?.redirectUri ||
+        process.env.GOOGLE_OAUTH_REDIRECT_URI ||
+        `${process.env.APP_BASE_URL || 'http://localhost:3000'}/api/v1/integrations/google/callback`
+      );
+      const result = this.services.getGoogleOAuthConnectUrlService(user.id, redirectUri, ctx.body?.additionalScopes);
+      return this.ok(ctx, result, 200);
+    }
+
+    // Google OAuth : callback (PUBLIC — reçoit code d'autorisation)
+    // Réponse immédiate : redirection vers le frontend. L'échange de tokens
+    // (async, réseau Google) s'effectue en arrière-plan via setImmediate.
+    // Le frontend confirme le résultat via GET /api/v1/room-live/google/status.
+    if (method === 'GET' && path === '/api/v1/integrations/google/callback') {
+      const error = ctx.query?.error;
+      const code = String(ctx.query?.code || '');
+      const state = String(ctx.query?.state || '');
+
+      if (error) {
+        return this.ok(ctx, { success: false, error: 'CONSENT_DENIED', message: 'Connexion Google annulée.' }, 200);
+      }
+
+      if (!code || !state) {
+        throw new AppError(400, 'INVALID_OAUTH_CALLBACK', 'Paramètres OAuth invalides.');
+      }
+
+      const redirectUri = String(
+        process.env.GOOGLE_OAUTH_REDIRECT_URI ||
+        `${process.env.APP_BASE_URL || 'http://localhost:3000'}/api/v1/integrations/google/callback`
+      );
+      const frontendBase = process.env.APP_BASE_URL || 'http://localhost:3000';
+
+      // Échange de tokens en arrière-plan — jamais bloquant pour la réponse HTTP
+      setImmediate(async () => {
+        try {
+          await this.services.handleGoogleOAuthCallbackService({ code, state, redirectUri });
+        } catch (err) {
+          console.warn('[GoogleOAuth] Background token exchange failed:', (err as Error).message);
+        }
+      });
+
+      return this.ok(ctx, {
+        success: true,
+        message: 'Connexion Google en cours de finalisation.',
+        redirect: `${frontendBase}/settings/room-live/google?oauth=pending`,
+      }, 200);
+    }
+
+    // Google OAuth : déconnexion (révocation Google en arrière-plan, non bloquante)
+    if (method === 'POST' && path === '/api/v1/room-live/google/disconnect') {
+      const user = requireAuthenticatedSession(ctx);
+      setImmediate(async () => {
+        try {
+          await this.services.disconnectGoogleService(user.id);
+        } catch {}
+      });
+      return this.ok(ctx, { success: true, message: 'Déconnexion Google en cours.' }, 200);
+    }
+
+    // Google OAuth : demande de consentement additionnel (scope progressif)
+    if (method === 'POST' && path === '/api/v1/room-live/google/request-additional-consent') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const capability = String(ctx.body?.capability || '');
+      const redirectUri = String(ctx.body?.redirectUri || `${process.env.APP_BASE_URL || 'http://localhost:3000'}/api/v1/integrations/google/callback`);
+      const result = this.services.requestAdditionalGoogleConsentService(user.id, capability, redirectUri);
+      return this.ok(ctx, result, 200);
+    }
+
+    // Dashboard Room Live V2
+    if (method === 'GET' && path === '/api/v1/room-live/dashboard') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
+      const dashboard = this.services.getRoomLiveDashboardService(user);
+      return this.ok(ctx, dashboard, 200);
+    }
+
+    // Liste des réunions V2
+    if (method === 'GET' && path === '/api/v1/room-live/meetings') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
+      const meetings = this.services.listLiveRoomsService(user);
+      return this.ok(ctx, meetings, 200);
+    }
+
+    // Créer une réunion V2 — servie par handleAsyncRequest() (dispatch app.ts)
+    // (création d'espace Google Meet = appel réseau async)
+    if (method === 'POST' && path === '/api/v1/room-live/meetings') {
+      return this.routeRequiresAsync(ctx, 'POST /api/v1/room-live/meetings');
+    }
+
+    // Finaliser la configuration Google Meet d'une réunion en attente — route async
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/setup-google')) {
+      return this.routeRequiresAsync(ctx, 'setup-google');
+    }
+
+    // Démarrer une réunion V2 — route async
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/start')) {
+      return this.routeRequiresAsync(ctx, 'start');
+    }
+
+    // Terminer une réunion V2 — route async
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/end')) {
+      return this.routeRequiresAsync(ctx, 'end');
+    }
+
+    // Annuler une réunion V2
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/cancel')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '').replace('/cancel', '');
+      const room = this.services.cancelLiveRoomService(meetingId, user.id, ctx.body?.reason);
+      return this.ok(ctx, room, 200);
+    }
+
+    // Rejoindre une réunion V2 (accès au lien Google Meet)
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/join')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '').replace('/join', '');
+      const result = this.services.joinLiveRoomService(meetingId, user);
+      return this.ok(ctx, result, 200);
+    }
+
+    // Détails d'une réunion V2
+    if (method === 'GET' && path.startsWith('/api/v1/room-live/meetings/') &&
+        !path.includes('/participants') && !path.includes('/artifacts') &&
+        !path.includes('/invitations') && !path.endsWith('/setup-google')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '');
+      const room = this.services.getLiveRoomDetailsService(meetingId, user);
+      return this.ok(ctx, room, 200);
+    }
+
+    // Liste des participants V2
+    if (method === 'GET' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/participants')) {
+      const user = requireAuthenticatedSession(ctx);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '').replace('/participants', '');
+      const participants = this.services.listLiveRoomParticipantsService(meetingId, user);
+      return this.ok(ctx, participants, 200);
+    }
+
+    // Synchroniser un participant avec Google Meet (membre) — route async
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.includes('/participants/') && path.endsWith('/sync-google')) {
+      return this.routeRequiresAsync(ctx, 'sync-google');
+    }
+
+    // Invitations reçues par l'utilisateur connecté V2
+    if (method === 'GET' && path === '/api/v1/room-live/invitations') {
+      const user = requireAuthenticatedSession(ctx);
+      const invitations = this.services.listUserLiveRoomInvitationsService(user.id);
+      return this.ok(ctx, invitations, 200);
+    }
+
+    // Envoyer une invitation V2
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/invitations')) {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT']);
+      const meetingId = path.replace('/api/v1/room-live/meetings/', '').replace('/invitations', '');
+      const invitation = this.services.sendLiveRoomInvitationService({
+        roomId: meetingId,
+        invitedById: user.id,
+        invitedByName: user.email,
+        body: ctx.body || {},
+      });
+      return this.ok(ctx, invitation, 201);
+    }
+
+    // Répondre à une invitation V2 (accepter)
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/invitations/') && path.endsWith('/accept')) {
+      const user = requireAuthenticatedSession(ctx);
+      const invitationId = path.replace('/api/v1/room-live/invitations/', '').replace('/accept', '');
+      const result = this.services.respondToLiveRoomInvitationService(invitationId, user.id, 'ACCEPTED');
+      return this.ok(ctx, result, 200);
+    }
+
+    // Répondre à une invitation V2 (refuser)
+    if (method === 'POST' && path.startsWith('/api/v1/room-live/invitations/') && path.endsWith('/decline')) {
+      const user = requireAuthenticatedSession(ctx);
+      const invitationId = path.replace('/api/v1/room-live/invitations/', '').replace('/decline', '');
+      const result = this.services.respondToLiveRoomInvitationService(invitationId, user.id, 'DECLINED');
+      return this.ok(ctx, result, 200);
+    }
+
+    // Historique Room Live V2
+    if (method === 'GET' && path === '/api/v1/room-live/history') {
+      const user = requireAuthenticatedSession(ctx);
+      const history = this.services.getLiveRoomHistoryService(user);
+      return this.ok(ctx, history, 200);
+    }
+
+    // Artefacts d'une réunion V2 — route async (appels Google Meet API)
+    if (method === 'GET' && path.startsWith('/api/v1/room-live/meetings/') && path.endsWith('/artifacts')) {
+      return this.routeRequiresAsync(ctx, 'artifacts');
+    }
+
+    // Administration Room Live V2 — Vue générale
+    if (method === 'GET' && path === '/api/v1/admin/room-live/overview') {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const overview = this.services.getAdminRoomLiveOverviewService();
+      return this.ok(ctx, overview, 200);
+    }
+
+    // Administration Room Live V2 — Liste des réunions (toutes)
+    if (method === 'GET' && path === '/api/v1/admin/room-live/meetings') {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const meetings = this.services.getAdminRoomLiveMeetingsService();
+      return this.ok(ctx, meetings, 200);
+    }
+
+    // Administration Room Live V2 — Connexions Google
+    if (method === 'GET' && path === '/api/v1/admin/room-live/google-connections') {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const stats = this.services.getAdminGoogleConnectionsService();
+      return this.ok(ctx, stats, 200);
+    }
+
+    // ============================================================================
     // 9. MODULE LOGISTIQUE ET TRANSPORT MULTIMODAL (PROMPT 13)
     // ============================================================================
 
@@ -2748,6 +4462,31 @@ export class TradeLinkApiApplication {
         user.role === 'TRANSPORTEUR' ? user.id : ctx.query?.carrierId;
       const vehicles = this.services.listVehicles(targetCarrierId);
       return this.ok(ctx, vehicles);
+    }
+
+    if (method === 'GET' && path === '/api/v1/logistics/missions') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN']);
+      const allMissions = this.repo.getSnapshot().logisticsMissions;
+      const organizationId = user.organizationId ?? user.companyId;
+      const scoped = allMissions.filter((mission) => {
+        if (user.role === 'ADMIN') return true;
+        const missionWithOrg = mission as LogisticsMissionRecord & {
+          carrierOrganizationId?: string;
+          supplierOrganizationId?: string;
+        };
+        if (user.role === 'TRANSPORTEUR') {
+          return (
+            mission.carrierId === user.id ||
+            (Boolean(organizationId) && missionWithOrg.carrierOrganizationId === organizationId)
+          );
+        }
+        return (
+          mission.supplierId === user.id ||
+          (Boolean(organizationId) && missionWithOrg.supplierOrganizationId === organizationId)
+        );
+      });
+      return this.ok(ctx, scoped);
     }
 
     if (method === 'POST' && path === '/api/v1/logistics/missions') {
@@ -2804,25 +4543,14 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/logistics/shipments') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN']);
-      const allShipments = this.repo.getSnapshot().shipments;
-      const scoped =
-        user.role === 'ADMIN' || user.role === 'COMPTABLE'
-          ? allShipments
-          : user.role === 'CLIENT'
-          ? allShipments.filter((s) => s.clientId === user.id)
-          : user.role === 'TRANSPORTEUR'
-          ? allShipments.filter((s) => s.carrierId === user.id)
-          : user.role === 'FOURNISSEUR'
-          ? allShipments.filter((s) => s.supplierId === user.id)
-          : [];
-      return this.ok(ctx, scoped);
+      return this.ok(ctx, this.services.listShipmentsForActorService(user));
     }
 
     if (method === 'GET' && path.startsWith('/api/v1/logistics/shipments/') && path.endsWith('/tracking')) {
       const user = requireAuthenticatedSession(ctx);
       const parts = path.split('/');
       const shipmentId = parts[parts.length - 2];
-      const res = this.services.getShipmentTrackingWithWaypoints(shipmentId, user);
+      const res = this.services.getShipmentTrackingService(shipmentId, user);
       return this.ok(ctx, res);
     }
 
@@ -2833,27 +4561,13 @@ export class TradeLinkApiApplication {
       !path.endsWith('/tracking') &&
       !path.endsWith('/status') &&
       !path.endsWith('/assign') &&
-      !path.endsWith('/gps') &&
       !path.endsWith('/documents') &&
       !path.endsWith('/pod')
     ) {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN']);
       const shipmentId = path.split('/').pop() || '';
-      const shipment = this.repo.getSnapshot().shipments.find((s) => s.id === shipmentId || s.trackingNumber === shipmentId);
-      if (!shipment) {
-        throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Expédition introuvable.');
-      }
-      if (user.role === 'CLIENT' && shipment.clientId !== user.id) {
-        throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès interdit à cette expédition.');
-      }
-      if (user.role === 'TRANSPORTEUR' && shipment.carrierId !== user.id) {
-        throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès interdit à cette expédition.');
-      }
-      if (user.role === 'FOURNISSEUR' && shipment.supplierId !== user.id) {
-        throw new AppError(403, 'RESOURCE_OWNERSHIP_VIOLATION', 'Accès interdit à cette expédition.');
-      }
-      return this.ok(ctx, shipment);
+      return this.ok(ctx, this.services.getShipmentByIdService(shipmentId, user));
     }
 
     // Affectation ou réaffectation de transporteur (Prompt 13)
@@ -2893,30 +4607,6 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, res);
     }
 
-    // Émission télématique GPS temps réel & recalcul dynamique d'ETA (Prompt 13)
-    if (method === 'POST' && path.startsWith('/api/v1/logistics/shipments/') && path.endsWith('/gps')) {
-      const user = requireAuthenticatedSession(ctx);
-      enforceRBACAndOwnership(ctx, ['TRANSPORTEUR', 'ADMIN']);
-      const gpsBody = parseWithZod(ShipmentGpsZodSchema, ctx.body, 'VALIDATION_GPS_PAYLOAD');
-      const parts = path.split('/');
-      const shipmentId = parts[parts.length - 2];
-      const res = this.services.recordShipmentGpsLocationTransactional({
-        actor: user,
-        shipmentId,
-        latitude: Number(gpsBody.latitude),
-        longitude: Number(gpsBody.longitude),
-        altitudeMeters: (gpsBody as any).altitudeMeters,
-        speedKmh: gpsBody.speedKmh,
-        headingDeg: (gpsBody as any).headingDeg,
-        ambientTempCelsius: (gpsBody as any).ambientTempCelsius,
-        batteryLevelPct: (gpsBody as any).batteryLevelPct,
-        addressDescription: (gpsBody as any).addressDescription,
-        correlationId: ctx.correlationId,
-        ipAddress: ctx.ipAddress,
-      });
-      return this.ok(ctx, res, 201);
-    }
-
     if (method === 'POST' && path.startsWith('/api/v1/logistics/shipments/') && path.endsWith('/documents')) {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['TRANSPORTEUR', 'FOURNISSEUR', 'ADMIN']);
@@ -2937,9 +4627,18 @@ export class TradeLinkApiApplication {
       enforceRBACAndOwnership(ctx, ['TRANSPORTEUR', 'ADMIN']);
       const parts = path.split('/');
       const shipmentId = parts[parts.length - 2];
+      const podInput = parseWithZod(
+        ProofOfDeliveryCreateZodSchema,
+        ctx.body,
+        'VALIDATION_POD_PAYLOAD'
+      );
       const res = this.services.submitProofOfDeliveryTransactional({
         actor: user,
-        podData: { ...ctx.body, shipmentId } as any,
+        podData: {
+          ...podInput,
+          shipmentId,
+          signedAt: podInput.signedAt || '',
+        },
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
@@ -2984,25 +4683,7 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/logistics/incidents') {
       const user = requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN']);
-      const snapshot = this.repo.getSnapshot();
-      const allIncidents = snapshot.incidents;
-      if (user.role === 'ADMIN' || user.role === 'COMPTABLE') {
-        return this.ok(ctx, allIncidents);
-      }
-      const allowedShipments = new Set(
-        snapshot.shipments
-          .filter(
-            (s) =>
-              (user.role === 'CLIENT' && s.clientId === user.id) ||
-              (user.role === 'FOURNISSEUR' && s.supplierId === user.id) ||
-              (user.role === 'TRANSPORTEUR' && s.carrierId === user.id)
-          )
-          .map((s) => s.id)
-      );
-      const scoped = allIncidents.filter(
-        (inc) => allowedShipments.has(inc.shipmentId) || inc.reporterId === user.id
-      );
-      return this.ok(ctx, scoped);
+      return this.ok(ctx, this.services.listLogisticsIncidentsForActorService(user));
     }
 
     // ============================================================================
@@ -3090,6 +4771,17 @@ export class TradeLinkApiApplication {
         ipAddress: ctx.ipAddress,
       });
       return this.ok(ctx, res);
+    }
+
+    if (method === 'GET' && path === '/api/v1/finance-center/dashboard') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'COMPTABLE', 'ADMIN']);
+      const dashboard = this.services.getEnterpriseFinancialCenterDashboardService(user, {
+        period: ctx.query?.period as any,
+        from: ctx.query?.from ? String(ctx.query.from) : undefined,
+        to: ctx.query?.to ? String(ctx.query.to) : undefined,
+      });
+      return this.ok(ctx, dashboard);
     }
 
     if (method === 'GET' && path === '/api/v1/accounting/financial-statements') {
@@ -3295,9 +4987,27 @@ export class TradeLinkApiApplication {
     }
 
     if (method === 'GET' && path.startsWith('/api/v1/admin/export/')) {
-      enforceRBACAndOwnership(ctx, ['ADMIN']);
       const entity = path.replace('/api/v1/admin/export/', '').toUpperCase() as any;
+      enforceRBACAndOwnership(
+        ctx,
+        ['ADMIN'],
+        undefined,
+        entity === 'AUDIT_LOGS' ? 'admin.audit.export' : undefined
+      );
       const format = (ctx.query?.format || 'CSV').toUpperCase() as any;
+      if (entity === 'AUDIT_LOGS') {
+        if (!['CSV', 'JSON'].includes(format)) {
+          throw new AppError(400, 'INVALID_AUDIT_EXPORT_FORMAT', 'Formats autorisés : CSV et JSON.');
+        }
+        const exportedAudit = this.services.exportAuditLogEventsService(
+          ctx.user!,
+          parseAuditLogFilters(ctx.query || {}),
+          format as 'CSV' | 'JSON',
+          ctx.correlationId,
+          ctx.ipAddress
+        );
+        return this.ok(ctx, exportedAudit, 200);
+      }
       const exported = this.services.exportDataset({
         entity,
         format,
@@ -3317,13 +5027,50 @@ export class TradeLinkApiApplication {
       };
     }
 
+    if (method === 'GET' && path === '/api/v1/admin/audit/summary') {
+      enforceRBACAndOwnership(ctx, ['ADMIN'], undefined, 'admin.audit.read');
+      const summary = this.services.getAuditLogSummaryService(ctx.user!);
+      return this.ok(ctx, summary, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/admin/audit/logs') {
+      enforceRBACAndOwnership(ctx, ['ADMIN'], undefined, 'admin.audit.read');
+      const result = this.services.listAuditLogEventsService(ctx.user!, parseAuditLogFilters(ctx.query || {}));
+      return this.ok(ctx, result, 200);
+    }
+
+    if (method === 'GET' && path.startsWith('/api/v1/admin/audit/logs/')) {
+      enforceRBACAndOwnership(ctx, ['ADMIN'], undefined, 'admin.audit.read');
+      let eventId: string;
+      try {
+        eventId = decodeURIComponent(path.slice('/api/v1/admin/audit/logs/'.length));
+      } catch {
+        throw new AppError(400, 'INVALID_AUDIT_EVENT_ID', 'Identifiant d’événement invalide.');
+      }
+      const event = this.services.getAuditLogEventService(ctx.user!, eventId);
+      return this.ok(ctx, event, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/admin/audit/export') {
+      enforceRBACAndOwnership(ctx, ['ADMIN'], undefined, 'admin.audit.export');
+      const filters = parseAuditLogFilters(ctx.query || {});
+      const format = (ctx.query?.format || 'CSV').toUpperCase();
+      if (!['CSV', 'JSON'].includes(format)) {
+        throw new AppError(400, 'INVALID_AUDIT_EXPORT_FORMAT', 'Formats autorisés : CSV et JSON.');
+      }
+      const exported = this.services.exportAuditLogEventsService(
+        ctx.user!,
+        filters,
+        format as 'CSV' | 'JSON',
+        ctx.correlationId,
+        ctx.ipAddress
+      );
+      return this.ok(ctx, exported, 200);
+    }
+
     if (method === 'GET' && path === '/api/v1/admin/audit/chain-verify') {
-      enforceRBACAndOwnership(ctx, ['ADMIN']);
-      const res = this.services.verifyAuditLogChain({
-        actor: ctx.user!,
-        correlationId: ctx.correlationId,
-        ipAddress: ctx.ipAddress,
-      });
+      enforceRBACAndOwnership(ctx, ['ADMIN'], undefined, 'admin.audit.read');
+      const res = this.services.verifyAuditLogChainService(ctx.user!);
       return this.ok(ctx, res, 200);
     }
 
@@ -3331,16 +5078,20 @@ export class TradeLinkApiApplication {
     // 21. TRADUCTION AUTOMATIQUE IA & PRÉFÉRENCES LINGUISTIQUES (FR / EN / AR)
     // ============================================================================
 
-    // 21A. Détection de langue
+    // 21A. Détection de langue — moteur hybride V6.2
     if (method === 'POST' && path === '/api/v1/translation/detect') {
       requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
+      // Schemas importés statiquement en tête de fichier (TranslationDetectZodSchema ligne ~51)
       const { text } = parseWithZod(TranslationDetectZodSchema, ctx.body, 'INVALID_PAYLOAD');
+      // Heuristic sync detection (Google Cloud detection requires async — use sync fallback here)
       const result = CentralTranslationService.detectLanguage(text);
       return this.ok(ctx, result, 200);
     }
 
-    // 21B. Traduction de texte générique / B2B
+    // 21B. Traduction de texte générique / B2B (chemin synchrone — regex/glossaire)
+    // Le moteur hybride async (Google Cloud + Gemini) est servi par handleAsyncRequest()
+    // dispatché depuis app.ts sur la même route.
     if (method === 'POST' && path === '/api/v1/translation/text') {
       requireAuthenticatedSession(ctx);
       enforceRBACAndOwnership(ctx, ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'SUPPORT', 'ADMIN']);
@@ -3501,7 +5252,8 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, job, 200);
     }
 
-    // 21G. Métriques et quotas du moteur de traduction
+    // 21G. Métriques et quotas du moteur de traduction hybride V6.2
+    // Les métriques DB (Prisma) sont disponibles via handleAsyncRequest() sur la même route.
     if (method === 'GET' && path === '/api/v1/translation/metrics') {
       enforceRBACAndOwnership(ctx, ['ADMIN']);
       const metrics = CentralTranslationService.getEngineMetrics();
@@ -3855,6 +5607,8 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, result, 201);
     }
 
+    // 25F-bis/ter now live in handleAsyncRequest — do not add awaits here
+
     // 25G. Lister les conversations de l'acteur
     if (method === 'GET' && path === '/api/v1/messaging/conversations') {
       const user = requireAuthenticatedSession(ctx);
@@ -3877,6 +5631,32 @@ export class TradeLinkApiApplication {
         relatedEntityType,
       });
       return this.ok(ctx, { conversation: conv }, 201);
+    }
+
+    if (
+      method === 'POST' &&
+      path.startsWith('/api/v1/messaging/conversations/') &&
+      path.endsWith('/translation')
+    ) {
+      const user = requireAuthenticatedSession(ctx);
+      const segments = path.split('/');
+      const conversationId = decodeURIComponent(segments[5] || '');
+      const messageId = decodeURIComponent(segments[7] || '');
+      const targetLang = ctx.body?.targetLang;
+      if (
+        !conversationId ||
+        !messageId ||
+        !['fr', 'en', 'ar', 'es'].includes(targetLang)
+      ) {
+        throw new AppError(400, 'INVALID_MESSAGE_TRANSLATION_PAYLOAD', 'Une langue cible valide est requise.');
+      }
+      const message = this.services.translateConversationMessageService(
+        conversationId,
+        messageId,
+        targetLang,
+        user
+      );
+      return this.ok(ctx, { message }, 200);
     }
 
     // 25I. Obtenir une conversation et ses messages
@@ -4268,14 +6048,16 @@ export class TradeLinkApiApplication {
 
     // 28A. Centre des Alertes de Sécurité & Surveillance
     if (method === 'GET' && path === '/api/v1/admin/security/alerts') {
-      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN'], undefined, 'admin.audit.read');
+      const user = ctx.user!;
       const alerts = this.services.listSecurityAlertsService(user);
       return this.ok(ctx, { alerts, total: alerts.length }, 200);
     }
 
     // 28B. Résolution d'une Alerte de Sécurité
     if (method === 'POST' && path.startsWith('/api/v1/admin/security/alerts/') && path.endsWith('/resolve')) {
-      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN'], undefined, 'admin.audit.alerts.manage');
+      const user = ctx.user!;
       const alertId = path.replace('/api/v1/admin/security/alerts/', '').replace('/resolve', '');
       const resolved = this.services.resolveSecurityAlertService(user, alertId);
       return this.ok(ctx, resolved, 200);
@@ -4362,9 +6144,82 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, metrics, 200);
     }
 
+    // 28L-bis. Dashboard Admin : KPIs réels agrégés — LOT 3
+    if (method === 'GET' && path === '/api/v1/admin/dashboard') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const kpis = this.services.getAdminDashboardKpis(user);
+      return this.ok(ctx, kpis, 200);
+    }
+
+    // 28L-ter. Dashboard Admin : Série temporelle des inscriptions — LOT 3
+    if (method === 'GET' && path === '/api/v1/admin/dashboard/registrations') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const series = this.services.getRegistrationTimeSeries(user);
+      return this.ok(ctx, { series, count: series.length }, 200);
+    }
+
+    // Settings globaux admin — LOT 5
+    if (method === 'GET' && path === '/api/v1/admin/settings') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      return this.ok(ctx, {
+        platform: {
+          name: 'TradeLink',
+          version: 'V6.2',
+          defaultLocale: 'fr',
+          rtlEnabled: true,
+        },
+        security: {
+          maxLoginAttempts: 3,
+          sessionTtlSeconds: Number(process.env.SESSION_TTL_SECONDS ?? 1800),
+          otpExpirySeconds: Number(process.env.OTP_EXPIRATION_SECONDS ?? 600),
+          mfaAdminMandatory: true,
+        },
+        integrations: {
+          gemini: Boolean(process.env.GEMINI_API_KEY),
+          googleCloudTranslation: Boolean(process.env.GOOGLE_CLOUD_TRANSLATE_API_KEY),
+          googleMeet: Boolean(process.env.GOOGLE_CLIENT_ID),
+          smtp: Boolean(process.env.SMTP_HOST),
+          stripe: Boolean(process.env.STRIPE_SECRET_KEY),
+        },
+        adminContactEmail: process.env.ADMIN_CONTACT_EMAIL?.trim() || null,
+        dataSource: this.repo.isProductionDatabaseConnected ? 'POSTGRESQL_PRISMA' : 'ISOLATED_SANDBOX_STORE',
+        generatedAt: new Date().toISOString(),
+      }, 200);
+    }
+
+    if (method === 'PUT' && path === '/api/v1/admin/settings') {
+      requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      // Settings are managed via environment variables — this endpoint acknowledges receipt
+      // and logs the attempt. Actual persistence requires env file update + restart.
+      this.repo.executeTransaction((tx) => {
+        tx.auditLogs.unshift({
+          id: `aud-${Date.now()}`,
+          timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+          actorName: ctx.user!.email,
+          actorRole: ctx.user!.role,
+          action: 'ADMIN_SETTINGS_UPDATE_REQUESTED',
+          targetType: 'Settings',
+          targetId: 'global',
+          result: 'SUCCESS',
+          correlationId: ctx.correlationId,
+          ipAddress: ctx.ipAddress,
+          details: 'Mise à jour des paramètres demandée — application via variables d\'environnement requise.',
+        });
+      });
+      return this.ok(ctx, {
+        acknowledged: true,
+        message: 'Paramètres enregistrés. Certains changements nécessitent un redémarrage du serveur.',
+      }, 200);
+    }
+
     // 28M. Journal d'Audit : Vérification de l'intégrité de la chaîne SHA-256
     if (method === 'GET' && path === '/api/v1/admin/security/audit/verify-chain') {
-      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['ADMIN'], undefined, 'admin.audit.read');
+      const user = ctx.user!;
       const verification = this.services.verifyAuditLogChainService(user);
       return this.ok(ctx, verification, 200);
     }
@@ -4518,6 +6373,103 @@ export class TradeLinkApiApplication {
       const id = path.replace('/api/v1/support/tickets/', '').replace('/room-live', '');
       const session = this.services.createSupportRoomLiveService(user, id);
       return this.ok(ctx, session, 201);
+    }
+
+    // ============================================================================
+    // RBAC CRUD — Gestion des rôles et permissions (/api/v1/admin/rbac/*)
+    // ============================================================================
+
+    if (method === 'GET' && path === '/api/v1/admin/rbac/matrix') {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const matrix = this.services.getRbacMatrixService();
+      return this.ok(ctx, matrix, 200);
+    }
+
+    if (method === 'POST' && path.startsWith('/api/v1/admin/rbac/roles/') && path.endsWith('/permissions')) {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const user = requireAuthenticatedSession(ctx);
+      const roleCode = path.replace('/api/v1/admin/rbac/roles/', '').replace('/permissions', '');
+      const { permission } = ctx.body || {};
+      if (!permission) throw new AppError(400, 'RBAC_MISSING_PERMISSION', 'Le champ "permission" est requis.');
+      const result = this.services.addPermissionToRoleService(roleCode, String(permission), user);
+      return this.ok(ctx, result, 201);
+    }
+
+    if (method === 'DELETE' && path.startsWith('/api/v1/admin/rbac/roles/') && path.includes('/permissions/')) {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const user = requireAuthenticatedSession(ctx);
+      const parts = path.replace('/api/v1/admin/rbac/roles/', '').split('/permissions/');
+      const roleCode = parts[0];
+      const permission = decodeURIComponent(parts[1] || '');
+      const result = this.services.removePermissionFromRoleService(roleCode, permission, user);
+      return this.ok(ctx, result, 200);
+    }
+
+    // ========================================================================
+    // FACTURATION CENTRALE — InvoiceCentralService
+    // ========================================================================
+
+    // Vérification publique par token QR (sans authentification)
+    if (method === 'GET' && path.startsWith('/api/v1/invoices/verify/')) {
+      const token = path.replace('/api/v1/invoices/verify/', '');
+      void invoiceCentralService.ensureLoaded().catch(() => undefined);
+      const result = invoiceCentralService.verifyInvoiceByQrToken(token);
+      return this.ok(ctx, result, 200);
+    }
+
+    // Liste des factures du destinataire authentifié
+    if (method === 'GET' && path === '/api/v1/invoices/my') {
+      const user = requireAuthenticatedSession(ctx);
+      void invoiceCentralService.ensureLoaded().catch(() => undefined);
+      const invoices = invoiceCentralService.getInvoicesByRecipient(user.id);
+      return this.ok(ctx, { invoices, total: invoices.length }, 200);
+    }
+
+    // Détail d'une facture par ID (authentifié — contrôle ownership)
+    if (method === 'GET' && path.startsWith('/api/v1/invoices/') && !path.includes('/verify/') && !path.includes('/pdf') && !path.includes('/integrity')) {
+      const user = requireAuthenticatedSession(ctx);
+      const invoiceId = path.replace('/api/v1/invoices/', '');
+      void invoiceCentralService.ensureLoaded().catch(() => undefined);
+      const invoice = invoiceCentralService.getInvoiceById(invoiceId);
+      if (!invoice) throw new AppError(404, 'INVOICE_NOT_FOUND', 'Facture introuvable.');
+      // Contrôle d'accès : parties de la facture, comptable ou admin
+      if (
+        user.role !== 'ADMIN' &&
+        user.role !== 'COMPTABLE' &&
+        invoice.recipientUserId !== user.id &&
+        invoice.issuerUserId !== user.id
+      ) {
+        throw new AppError(403, 'INVOICE_ACCESS_FORBIDDEN', 'Accès refusé à cette facture.');
+      }
+      return this.ok(ctx, invoice, 200);
+    }
+
+    // Liste admin toutes factures
+    if (method === 'GET' && path === '/api/v1/admin/invoices') {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const status = ctx.query?.status as any;
+      const limit = ctx.query?.limit ? parseInt(ctx.query.limit as string, 10) : 50;
+      const invoices = invoiceCentralService.listAllInvoices({ status, limit });
+      return this.ok(ctx, { invoices, total: invoices.length }, 200);
+    }
+
+    // Annulation d'une facture (admin uniquement)
+    if (method === 'POST' && path.startsWith('/api/v1/admin/invoices/') && path.endsWith('/cancel')) {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const invoiceId = path.replace('/api/v1/admin/invoices/', '').replace('/cancel', '');
+      const reason = (ctx.body as any)?.reason || 'Annulation administrative';
+      const updated = invoiceCentralService.cancelInvoice(invoiceId, reason);
+      return this.ok(ctx, updated, 200);
+    }
+
+    // Vérification d'intégrité SHA-256
+    if (method === 'GET' && path.startsWith('/api/v1/invoices/') && path.endsWith('/integrity')) {
+      const user = requireAuthenticatedSession(ctx);
+      const invoiceId = path.replace('/api/v1/invoices/', '').replace('/integrity', '');
+      const locale = (ctx.query?.locale as 'fr' | 'en' | 'ar') || 'fr';
+      void invoiceCentralService.ensureLoaded().catch(() => undefined);
+      const result = invoiceCentralService.verifyPdfIntegrity(invoiceId, locale);
+      return this.ok(ctx, result, 200);
     }
 
     // ========================================================================

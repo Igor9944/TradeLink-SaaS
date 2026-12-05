@@ -61,9 +61,10 @@ async function runCommercialCycleTestSuite() {
   // 2. Déclaration des acteurs de test
   const clientActor: NonNullable<ServerRequestContext['user']> = {
     id: 'usr-client-01',
-    email: 'achats@casablanca-logistics.ma',
+    email: 's.mansouri@atlas-import.ma',
     role: 'CLIENT',
     companyName: 'Casablanca Logistics & Cold Hub',
+    organizationId: 'comp-atlas-01',
     sessionId: 'sess-com-client-01',
     mfaVerified: true,
   };
@@ -123,8 +124,8 @@ async function runCommercialCycleTestSuite() {
   const productA: ProductItem = {
     id: 'prod-comm-01',
     sku: 'TL-COMM-01',
-    name: { fr: 'Groupe Froid Industriel 40ft', en: 'Industrial Cooling Unit', ar: 'وحدة تبريد' },
-    description: { fr: 'Groupe frigorifique', en: 'Cooling unit', ar: 'وحدة' },
+    name: { fr: 'Groupe Froid Industriel 40ft', en: 'Industrial Cooling Unit', ar: 'وحدة تبريد', es: 'industrial refrigeración unidad' },
+    description: { fr: 'Groupe frigorifique', en: 'Cooling unit', ar: 'وحدة', es: 'refrigeración unidad' },
     unitPrice: '12000.00',
     currency: 'EUR',
     taxRate: '20.00',
@@ -150,8 +151,8 @@ async function runCommercialCycleTestSuite() {
   const productB: ProductItem = {
     id: 'prod-comm-02',
     sku: 'TL-COMM-02',
-    name: { fr: 'Capteur Télématique IoT ATP', en: 'IoT Telemetry Sensor', ar: 'مستشعر' },
-    description: { fr: 'Capteur connecté', en: 'Connected sensor', ar: 'مستشعر' },
+    name: { fr: 'Capteur Télématique IoT ATP', en: 'IoT Telemetry Sensor', ar: 'مستشعر', es: 'iot telemetry sensor' },
+    description: { fr: 'Capteur connecté', en: 'Connected sensor', ar: 'مستشعر', es: 'connected sensor' },
     unitPrice: '350.00',
     currency: 'EUR',
     taxRate: '20.00',

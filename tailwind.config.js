@@ -10,11 +10,11 @@ export default {
       colors: {
         brand: {
           teal: '#0B3438',
-          tealLight: '#134B51',
-          tealDark: '#062023',
+          'teal-light': '#134B51',
+          'teal-dark': '#062023',
           orange: '#E85D22',
-          orangeHover: '#D14B13',
-          orangeLight: '#FCECE5',
+          'orange-hover': '#D14B13',
+          'orange-light': '#FCECE5',
           sand: '#EED9C4',
           emerald: '#16A34A',
         },

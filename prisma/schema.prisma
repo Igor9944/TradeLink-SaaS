@@ -13,6 +13,7 @@ generator client {
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 // 0. Organization — Locataire B2B multi-tenant (Isolation stricte par organisation)
@@ -62,6 +63,17 @@ model Organization {
   aiConversations         AIConversation[]
   importJobs              ImportJob[]
   exportJobs              ExportJob[]
+  ownedCommercialRelations  CommercialRelation[] @relation("CommercialRelationOwner")
+  partnerCommercialRelations CommercialRelation[] @relation("CommercialRelationPartner")
+  commercialRelationNotes   CommercialRelationNote[]
+  commercialRelationReminders CommercialRelationReminder[]
+  internationalOperations  InternationalOperation[] @relation("InternationalOperationOrganization")
+  commercialRecommendations CommercialRecommendation[]
+  recommendationPreferences RecommendationPreference[]
+  organizationUnits       OrganizationUnit[]
+  governanceChangeRequests GovernanceChangeRequest[]
+  productionLines         ProductionLine[]
+  manufacturingOrders     ManufacturingOrder[]
   backups                 Backup[]
   calculationPeriods      CalculationPeriod[]
   rooms                   Room[]
@@ -76,6 +88,8 @@ model Organization {
   userLanguagePreferences UserLanguagePreference[]
   translationJobs         TranslationJob[]
   translationGlossaries   TranslationGlossary[]
+  // Room Live Google Meet
+  liveRooms               LiveRoom[]
 
   @@index([type, status])
 }
@@ -105,7 +119,9 @@ model User {
   deletedAt           DateTime? // Suppression logique (Soft Delete)
 
   termsAcceptedAt     DateTime?
+  termsVersion        String?
   privacyAcceptedAt   DateTime?
+  privacyVersion      String?
   emailVerifiedAt     DateTime?
   phoneVerifiedAt     DateTime?
 
@@ -116,7 +132,7 @@ model User {
   refreshTokens       RefreshToken[]
   mfaConfig           MFAConfiguration?
   loginAttempts       LoginAttempt[]
-  kyc                 KYC?
+  kyc                 KYC[]
   clientProfile       Client?
   supplierProfile     Supplier?
   carrierProfile      Carrier?
@@ -128,12 +144,20 @@ model User {
   voiceInteractions   VoiceInteraction[]
   importJobs          ImportJob[]
   exportJobs          ExportJob[]
+  commercialRecommendations CommercialRecommendation[]
+  recommendationPreferences RecommendationPreference[]
   calculationPeriods  CalculationPeriod[]
   createdRooms        Room[]             @relation("RoomCreator")
   roomParticipations  Participant[]
   requestedTickets    Ticket[]           @relation("TicketRequester")
   assignedTickets     Ticket[]           @relation("TicketAssignee")
   languagePreference  UserLanguagePreference?
+  // Room Live Google Meet
+  organizedLiveRooms      LiveRoom[]             @relation("LiveRoomOrganizer")
+  liveRoomParticipations  LiveRoomParticipant[]  @relation("LiveRoomParticipations")
+  liveRoomInvitationsReceived LiveRoomInvitation[] @relation("LiveRoomInvitationsReceived")
+  liveRoomInvitationsSent     LiveRoomInvitation[] @relation("LiveRoomInvitationsSent")
+  googleOAuthConnection       GoogleOAuthConnection? @relation("GoogleOAuthConnections")
 
   @@index([organizationId])
   @@index([email, deletedAt])
@@ -312,7 +336,7 @@ model Device {
 model KYC {
   id                      String        @id @default(uuid())
   organizationId          String?
-  userId                  String        @unique
+  userId                  String
   actorType               String        // CLIENT | FOURNISSEUR | TRANSPORTEUR
   jurisdiction            String        @default("MA") // MA, FR, TN, AE, etc.
   status                  String        @default("PENDING_SUBMISSION") // PENDING_SUBMISSION | SUBMITTED_IN_TIME_PENDING_REVIEW | VALIDATED | REJECTED | SUSPENDED_J7
@@ -321,6 +345,7 @@ model KYC {
   submittedAt             DateTime?
   reviewedAt              DateTime?
   reviewedById            String?
+  assignedToUserId        String?
   rejectionReason         String?       // Motif explicite obligatoire en cas de rejet
   remindersSent           String[]      // ["J+1", "J+3", "J+5", "J+6"]
   companyLegalType        String?       // SARL, SA, SAS, SASU, GmbH, LLC, etc.
@@ -346,7 +371,10 @@ model KYC {
   reminders    KYCReminderLog[]
 
   @@index([organizationId])
+  @@index([userId])
+  @@unique([organizationId, userId])
   @@index([status, deadlineAt])
+  @@index([assignedToUserId, status])
   @@index([jurisdiction, actorType])
 }
 
@@ -706,6 +734,27 @@ model Invoice {
   @@index([orderId])
 }
 
+// Invoice centrale : journal durable indépendant des profils métier Prisma.
+// Permet au moteur de facturation de conserver ses données et son QR
+// même si une commande ne possède pas encore son rapprochement Client/Order.
+model InvoiceCentralRecord {
+  id              String   @id
+  invoiceNumber   String   @unique
+  orderId         String?
+  status          String
+  qrToken         String   @unique
+  issuedAt        DateTime
+  dueAt           DateTime?
+  pdfSha256       String?
+  pdfObjectKey    String?
+  payload         Json
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([orderId])
+  @@index([status, issuedAt])
+}
+
 // 21. Payment — Paiement
 model Payment {
   id               String           @id @default(uuid())
@@ -819,25 +868,6 @@ model Document {
 
   @@index([organizationId])
   @@index([ownerId, category, deletedAt])
-}
-
-// 26. Notification — Notifications multi-canaux
-model Notification {
-  id             String   @id @default(uuid())
-  organizationId String?
-  userId         String
-  category       String   // ORDER | KYC | SECURITY | LOGISTICS | FINANCE | SUPPORT
-  title          String
-  message        String
-  isRead         Boolean  @default(false)
-  link           String?
-  createdAt      DateTime @default(now())
-
-  organization Organization? @relation(fields: [organizationId], references: [id])
-  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([organizationId])
-  @@index([userId, isRead, createdAt])
 }
 
 // 27. AuditLog — Journal d'audit append-only immuable
@@ -1554,4 +1584,661 @@ model TranslationProviderConfig {
   updatedAt         DateTime @updatedAt
 
   @@index([isActive, priorityOrder])
+}
+
+// ============================================================================
+// ROOM LIVE — GOOGLE MEET REST API V2 (MODÈLES 63 À 69)
+// Intégration officielle Google Meet, OAuth 2.0 par utilisateur,
+// invitations B2B, participants, événements et artefacts de conférence.
+// ============================================================================
+
+// 63. LiveRoom — Salle de réunion TradeLink (orchestrateur Google Meet)
+model LiveRoom {
+  id                   String    @id @default(cuid())
+
+  // Identité
+  title                String
+  description          String?
+  type                 String    @default("BUSINESS_MEETING")
+  // BUSINESS_MEETING | NEGOTIATION | PRODUCT_PRESENTATION | SUPPLIER_MEETING
+  // BUYER_MEETING | SUPPORT_MEETING | INTERNAL_MEETING | OTHER
+
+  // Statut
+  status               String    @default("SCHEDULED")
+  // DRAFT | PENDING_GOOGLE_SETUP | SCHEDULED | READY | LIVE | COMPLETED | CANCELLED | FAILED
+
+  // Organisateur
+  organizerId          String
+  organizationId       String?
+
+  // Google Meet — valeurs retournées par l'API, jamais inventées
+  googleSpaceName      String?   @unique   // ex: spaces/XXXXXXXXX
+  googleMeetingUri     String?             // ex: https://meet.google.com/xxx-xxxx-xxx
+  googleMeetingCode    String?             // ex: xxx-xxxx-xxx
+
+  // Conference Record (après la réunion)
+  conferenceRecordName String?
+
+  // Planification
+  scheduledAt          DateTime?
+  scheduledEndAt       DateTime?
+  timezone             String?   @default("Africa/Casablanca")
+
+  // Déroulement réel
+  startedAt            DateTime?
+  endedAt              DateTime?
+
+  // Objet métier associé (facultatif)
+  relatedEntityType    String?   // ORDER | QUOTE | SHIPMENT | INCIDENT | TICKET | KYC
+  relatedEntityId      String?
+
+  // Paramètres Google Meet
+  googleAccessType     String?   @default("TRUSTED")
+  // OPEN | TRUSTED | RESTRICTED
+
+  // Synchronisation
+  googleSyncStatus     String?   @default("NOT_APPLICABLE")
+  // NOT_APPLICABLE | SYNCED | PENDING | FAILED
+
+  // Données de configuration optionnelles (JSON)
+  configJson           String?
+
+  // Traçabilité
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+  deletedAt            DateTime?
+
+  // Relations
+  organizer            User?              @relation("LiveRoomOrganizer", fields: [organizerId], references: [id])
+  organization         Organization?      @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  participants         LiveRoomParticipant[]
+  invitations          LiveRoomInvitation[]
+  events               LiveRoomEvent[]
+  artifacts            LiveRoomArtifact[]
+
+  @@index([organizerId, status])
+  @@index([organizationId, scheduledAt])
+  @@index([status, scheduledAt])
+  @@index([googleSpaceName])
+  @@index([relatedEntityType, relatedEntityId])
+}
+
+// 64. LiveRoomParticipant — Participants TradeLink à une réunion
+model LiveRoomParticipant {
+  id               String    @id @default(cuid())
+
+  roomId           String
+  userId           String
+
+  // Rôle TradeLink dans cette réunion
+  role             String    @default("PARTICIPANT")
+  // ORGANIZER | CO_ORGANIZER | PARTICIPANT | OBSERVER
+
+  // Statut de participation
+  status           String    @default("INVITED")
+  // INVITED | ACCEPTED | DECLINED | JOINED | LEFT | EXPELLED
+
+  // Correspondance membre Google Meet (si applicable)
+  googleMemberName String?   // ex: spaces/X/members/Y
+  googleRole       String?   // ROLE_UNSPECIFIED | COHOST
+
+  // Timestamps
+  joinedAt         DateTime?
+  leftAt           DateTime?
+
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  // Relations
+  room             LiveRoom  @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  user             User?     @relation("LiveRoomParticipations", fields: [userId], references: [id])
+
+  @@unique([roomId, userId])
+  @@index([userId, status])
+  @@index([roomId, role])
+}
+
+// 65. LiveRoomInvitation — Centre d'invitations B2B
+model LiveRoomInvitation {
+  id              String    @id @default(cuid())
+
+  roomId          String
+  invitedUserId   String
+  invitedById     String
+
+  // Statut
+  status          String    @default("PENDING")
+  // PENDING | ACCEPTED | DECLINED | CANCELLED | EXPIRED
+
+  // Message d'invitation
+  message         String?
+
+  // Timestamps
+  respondedAt     DateTime?
+  expiresAt       DateTime?
+
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  // Relations
+  room            LiveRoom  @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  invitedUser     User?     @relation("LiveRoomInvitationsReceived", fields: [invitedUserId], references: [id])
+  invitedBy       User?     @relation("LiveRoomInvitationsSent", fields: [invitedById], references: [id])
+
+  @@unique([roomId, invitedUserId])
+  @@index([invitedUserId, status])
+  @@index([roomId, status])
+  @@index([expiresAt])
+}
+
+// 66. GoogleOAuthConnection — Connexion OAuth 2.0 Google par utilisateur
+// Les tokens sont chiffrés AES-256-GCM avant stockage.
+// Le refresh token brut n'est JAMAIS stocké en clair.
+model GoogleOAuthConnection {
+  id                        String    @id @default(cuid())
+
+  userId                    String    @unique
+
+  // Compte Google connecté
+  googleAccountId           String?
+  googleEmail               String?
+
+  // Token chiffré (AES-256-GCM) — 3 champs pour IV + ciphertext + authTag
+  encryptedRefreshTokenData String?
+  // JSON : { ciphertextHex, ivHex, authTagHex }
+
+  // Scopes accordés par l'utilisateur
+  grantedScopes             String[]
+
+  // Statut de la connexion
+  status                    String    @default("NOT_CONNECTED")
+  // NOT_CONNECTED | CONNECTING | CONNECTED | PARTIAL_CONSENT
+  // TOKEN_EXPIRED | REAUTH_REQUIRED | REVOKED | ERROR
+
+  // Timestamps
+  connectedAt               DateTime?
+  lastRefreshedAt           DateTime?
+  expiresAt                 DateTime?
+
+  createdAt                 DateTime  @default(now())
+  updatedAt                 DateTime  @updatedAt
+
+  // Relation
+  user                      User?     @relation("GoogleOAuthConnections", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([googleEmail])
+}
+
+// 67. LiveRoomEvent — Journal d'événements d'une réunion (immuable)
+model LiveRoomEvent {
+  id          String    @id @default(cuid())
+
+  roomId      String
+  actorId     String?
+
+  eventType   String
+  // ROOM_CREATED | GOOGLE_SPACE_CREATED | GOOGLE_SPACE_FAILED
+  // INVITATION_SENT | INVITATION_ACCEPTED | INVITATION_DECLINED
+  // PARTICIPANT_JOINED | PARTICIPANT_LEFT | PARTICIPANT_EXPELLED
+  // MEETING_STARTED | MEETING_ENDED | MEETING_CANCELLED
+  // GOOGLE_SYNC_SUCCESS | GOOGLE_SYNC_FAILED | OAUTH_REVOKED
+  // RECORDING_STARTED | RECORDING_STOPPED | ARTIFACT_AVAILABLE
+
+  description String?
+  metadata    Json?
+
+  createdAt   DateTime  @default(now())
+
+  room        LiveRoom  @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId, createdAt])
+  @@index([eventType, createdAt])
+}
+
+// 68. LiveRoomArtifact — Artefacts Google Meet (enregistrements, transcriptions, notes)
+// Métadonnées uniquement. Les fichiers restent sur Google Drive.
+// Nécessite scope drive.readonly ou drive.meet.readonly pour accès réel.
+model LiveRoomArtifact {
+  id                   String    @id @default(cuid())
+
+  roomId               String
+  conferenceRecordName String?
+
+  // Type d'artefact
+  artifactType         String
+  // RECORDING | TRANSCRIPT | SMART_NOTE | PARTICIPANT_SESSION
+
+  // État de disponibilité
+  availabilityStatus   String    @default("UNKNOWN")
+  // UNKNOWN | AVAILABLE | NOT_AVAILABLE | ACCESS_DENIED | SCOPE_MISSING
+
+  // Métadonnées Google
+  googleResourceName   String?   // ex: conferenceRecords/X/recordings/Y
+  googleDriveFileId    String?
+  startTime            String?
+  endTime              String?
+
+  // Accès contrôlé
+  accessibleByOrganizerId Boolean @default(true)
+  requiresRestrictedScope  Boolean @default(false)
+  // true = nécessite drive.readonly ou drive.meet.readonly
+
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  room                 LiveRoom  @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId, artifactType])
+  @@index([conferenceRecordName])
+}
+
+// 69. GoogleOAuthState — État CSRF pour le flux OAuth 2.0
+// Un enregistrement par tentative de connexion. Consommé une seule fois.
+model GoogleOAuthState {
+  id          String    @id @default(cuid())
+
+  userId      String
+  stateToken  String    @unique
+  redirectUri String
+  scopes      String[]
+
+  // Consommé à la réception du callback
+  consumed    Boolean   @default(false)
+
+  expiresAt   DateTime
+  createdAt   DateTime  @default(now())
+
+  @@index([userId])
+  @@index([stateToken])
+  @@index([expiresAt])
+}
+
+// ============================================================================
+// NOTIFICATIONS PERSISTÉES — MODÈLE 70
+// Remplace le stockage purement en mémoire de notificationEngine.ts
+// par une persistence PostgreSQL avec TTL et lecture/marquage lu.
+// ============================================================================
+
+// 70. Notification — Notifications utilisateur persistées
+model Notification {
+  id             String    @id @default(uuid())
+  organizationId String?
+  userId         String
+  category       String    // AUTH | COMMERCIAL | KYC | LOGISTIQUE | SECURITY | SUPPORT | SYSTEM
+  priority       String    @default("NORMAL") // LOW | NORMAL | HIGH | CRITICAL
+  title          String
+  message        String    @db.Text
+  link           String?
+  actionUrl      String?
+  isRead         Boolean   @default(false)
+  readAt         DateTime?
+  channels       String[]  // EMAIL | PUSH | SMS | IN_APP
+  dedupeKey      String?   // Clé de déduplication (5 min fenêtre glissante)
+  metadata       Json?
+  expiresAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  user           User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([userId, isRead, createdAt])
+  @@index([userId, category])
+  @@index([dedupeKey])
+  @@index([expiresAt])
+}
+
+// LOT 48 — Relations commerciales B2B, notes privées et rappels CRM
+model CommercialRelation {
+  id                   String   @id @default(uuid())
+  ownerOrganizationId  String
+  partnerOrganizationId String
+  partnerCategory      String
+  status               String   @default("PROSPECT")
+  internalTags         String[]
+  createdByUserId      String
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  ownerOrganization    Organization @relation("CommercialRelationOwner", fields: [ownerOrganizationId], references: [id], onDelete: Cascade)
+  partnerOrganization  Organization @relation("CommercialRelationPartner", fields: [partnerOrganizationId], references: [id], onDelete: Cascade)
+  notes                CommercialRelationNote[]
+  reminders            CommercialRelationReminder[]
+
+  @@unique([ownerOrganizationId, partnerOrganizationId])
+  @@index([ownerOrganizationId, status])
+  @@index([partnerOrganizationId])
+}
+
+model CommercialRelationNote {
+  id             String   @id @default(uuid())
+  relationId     String
+  organizationId String
+  authorUserId   String
+  content        String   @db.Text
+  createdAt      DateTime @default(now())
+
+  relation       CommercialRelation @relation(fields: [relationId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([relationId, createdAt])
+  @@index([organizationId])
+}
+
+model CommercialRelationReminder {
+  id             String   @id @default(uuid())
+  relationId     String
+  organizationId String
+  ownerUserId    String
+  title          String
+  dueAt          DateTime
+  status         String   @default("PENDING")
+  createdAt      DateTime @default(now())
+
+  relation       CommercialRelation @relation(fields: [relationId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, dueAt])
+  @@index([relationId])
+}
+
+// LOT 75 — Opérations de commerce international
+model InternationalOperation {
+  id                    String   @id @default(uuid())
+  reference             String   @unique
+  organizationId        String
+  operationType         String   // IMPORT | EXPORT | REEXPORT | TRANSIT | INTERNATIONAL_DELIVERY | MULTIPARTY
+  status                String   @default("BROUILLON")
+  originCountry         String
+  destinationCountry    String
+  importerOrganizationId String?
+  exporterOrganizationId String?
+  quoteId               String?
+  orderId               String?
+  contractId            String?
+  invoiceId             String?
+  incoterm              String?
+  commercialDescription String?  @db.Text
+  departureAddress      String?
+  destinationAddress    String?
+  goodsDescription      String?  @db.Text
+  quantity              Decimal? @db.Decimal(18, 4)
+  unit                  String?
+  declaredCommercialValue Decimal? @db.Decimal(18, 4)
+  currency              String?
+  plannedDate           DateTime?
+  transporterId         String?
+  responsibleUserId     String?
+  createdByUserId       String
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  organization          Organization @relation("InternationalOperationOrganization", fields: [organizationId], references: [id], onDelete: Cascade)
+  participants          InternationalOperationParticipant[]
+  deadlines             InternationalOperationDeadline[]
+  events                InternationalOperationEvent[]
+  documents             InternationalOperationDocument[]
+
+  @@index([organizationId, status])
+  @@index([operationType, status])
+  @@index([originCountry, destinationCountry])
+  @@index([createdByUserId])
+}
+
+model InternationalOperationParticipant {
+  id            String   @id @default(uuid())
+  operationId   String
+  organizationId String?
+  userId        String?
+  role          String
+  status        String   @default("ACTIVE")
+  createdAt     DateTime @default(now())
+
+  operation     InternationalOperation @relation(fields: [operationId], references: [id], onDelete: Cascade)
+
+  @@index([operationId])
+  @@index([organizationId])
+  @@index([userId])
+}
+
+model InternationalOperationDeadline {
+  id          String   @id @default(uuid())
+  operationId String
+  title       String
+  dueAt       DateTime
+  status      String   @default("PENDING")
+  createdAt   DateTime @default(now())
+
+  operation   InternationalOperation @relation(fields: [operationId], references: [id], onDelete: Cascade)
+
+  @@index([operationId, dueAt])
+  @@index([status, dueAt])
+}
+
+model InternationalOperationEvent {
+  id          String   @id @default(uuid())
+  operationId String
+  eventType   String
+  message     String   @db.Text
+  actorUserId String?
+  createdAt   DateTime @default(now())
+
+  operation   InternationalOperation @relation(fields: [operationId], references: [id], onDelete: Cascade)
+
+  @@index([operationId, createdAt])
+}
+
+model InternationalOperationDocument {
+  id          String   @id @default(uuid())
+  operationId String
+  documentId  String?
+  name        String
+  category    String
+  status      String   @default("PENDING")
+  createdAt   DateTime @default(now())
+
+  operation   InternationalOperation @relation(fields: [operationId], references: [id], onDelete: Cascade)
+
+  @@index([operationId, category])
+  @@index([documentId])
+}
+
+// LOT 88 — Recommandations commerciales déterministes et explicables
+model CommercialRecommendation {
+  id             String   @id @default(uuid())
+  organizationId String
+  userId         String?
+  targetType     String
+  targetId       String
+  score          Int
+  reasons        Json
+  missingCriteria Json?
+  algorithmVersion String @default("b2b-match-v1")
+  status         String   @default("ACTIVE") // ACTIVE | SAVED | DISMISSED
+  calculatedAt   DateTime @default(now())
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User?       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, targetType, targetId, algorithmVersion])
+  @@index([organizationId, status, score])
+  @@index([targetType, targetId])
+}
+
+model RecommendationPreference {
+  id             String   @id @default(uuid())
+  organizationId String
+  userId         String
+  sectors        String[]
+  countries      String[]
+  categories     String[]
+  originCountries String[]
+  preferredLanguage String @default("fr")
+  updatedAt      DateTime @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([organizationId])
+}
+
+// LOT 101 — Gouvernance organisationnelle
+model OrganizationUnit {
+  id             String   @id @default(uuid())
+  organizationId String
+  parentUnitId   String?
+  internalCode   String
+  name           String
+  unitType       String
+  country        String?
+  address        String?
+  responsibleUserId String?
+  status         String   @default("ACTIVE")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  parentUnit     OrganizationUnit? @relation("OrganizationUnitHierarchy", fields: [parentUnitId], references: [id], onDelete: SetNull)
+  childUnits     OrganizationUnit[] @relation("OrganizationUnitHierarchy")
+
+  @@unique([organizationId, internalCode])
+  @@index([organizationId, status])
+  @@index([parentUnitId])
+}
+
+model GovernanceChangeRequest {
+  id             String   @id @default(uuid())
+  organizationId String
+  requestedByUserId String
+  changeType     String
+  payload        Json
+  status         String   @default("PENDING")
+  reviewedByUserId String?
+  reviewReason   String?
+  createdAt      DateTime @default(now())
+  reviewedAt     DateTime?
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, createdAt])
+  @@index([changeType])
+}
+
+// LOT 153 — Production industrielle
+model ProductionLine {
+  id             String   @id @default(uuid())
+  organizationId String
+  code           String
+  name           String
+  lineType       String
+  capacity       Decimal? @db.Decimal(18, 4)
+  availableCapacity Decimal? @db.Decimal(18, 4)
+  responsibleUserId String?
+  status         String   @default("ACTIVE")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  manufacturingOrders ManufacturingOrder[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId, status])
+}
+
+model ManufacturingOrder {
+  id             String   @id @default(uuid())
+  organizationId String
+  lineId         String?
+  reference      String   @unique
+  productId      String
+  productSku     String
+  plannedQuantity Decimal @db.Decimal(18, 4)
+  producedQuantity Decimal @default(0) @db.Decimal(18, 4)
+  conformingQuantity Decimal @default(0) @db.Decimal(18, 4)
+  rejectedQuantity Decimal @default(0) @db.Decimal(18, 4)
+  lostQuantity   Decimal @default(0) @db.Decimal(18, 4)
+  unit           String
+  plannedStartAt DateTime?
+  plannedEndAt   DateTime?
+  responsibleUserId String?
+  teamId         String?
+  instructions   String? @db.Text
+  priority       String @default("NORMAL")
+  status         String @default("BROUILLON")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  line           ProductionLine? @relation(fields: [lineId], references: [id], onDelete: SetNull)
+  updates        ProductionUpdate[]
+
+  @@index([organizationId, status])
+  @@index([productId])
+  @@index([lineId, status])
+}
+
+model ProductionUpdate {
+  id             String   @id @default(uuid())
+  manufacturingOrderId String
+  operatorUserId String?
+  producedQuantity Decimal @db.Decimal(18, 4)
+  conformingQuantity Decimal @db.Decimal(18, 4)
+  rejectedQuantity Decimal @db.Decimal(18, 4)
+  lostQuantity   Decimal @db.Decimal(18, 4)
+  effectiveDurationMinutes Int?
+  downtimeMinutes Int?
+  downtimeReason String?
+  observation    String? @db.Text
+  createdAt      DateTime @default(now())
+
+  manufacturingOrder ManufacturingOrder @relation(fields: [manufacturingOrderId], references: [id], onDelete: Cascade)
+
+  @@index([manufacturingOrderId, createdAt])
+}
+
+model AuthStateSnapshot {
+  id              String   @id @default("global")
+  encryptedPayload String   @db.Text
+  nonce           String
+  authTag          String
+  updatedAt        DateTime @updatedAt
+}
+
+model Conversation {
+  id              String               @id
+  participantIds  String[]
+  conversationData Json
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  messages        ConversationMessage[]
+  attachments     MessageAttachmentObject[]
+
+  @@index([participantIds], type: Gin)
+}
+
+model ConversationMessage {
+  id             String       @id
+  conversationId String
+  senderId       String
+  messageData    Json
+  createdAt      DateTime     @default(now())
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@index([senderId, createdAt])
+}
+
+model MessageAttachmentObject {
+  id             String       @id
+  conversationId String
+  storageKey     String       @unique
+  attachmentData Json
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
 }

@@ -55,6 +55,7 @@ function httpRequestJson(
 
 function registerAndOnboardUser(
   app: TradeLinkApiApplication,
+  repo: TradeLinkRepositoryStore,
   params: {
     email: string;
     password: string;
@@ -99,10 +100,49 @@ function registerAndOnboardUser(
   });
   assert.strictEqual(verifyOtpRes.statusCode, 200, `OTP ${params.email} doit réussir`);
 
-  return loginWithMfa(app, {
+  const visitorAuth = loginWithMfa(app, {
     email: params.email,
     password: params.password,
   });
+  assert.strictEqual(visitorAuth.user.role, 'VISITEUR', 'Le compte reste visiteur avant la décision KYC');
+  const dossier = repo.getSnapshot().kycDossiers.find((candidate) => candidate.userId === visitorAuth.user.id);
+  assert.ok(dossier, `Un dossier KYC doit être initialisé pour ${params.email}`);
+  repo.executeTransaction((tx) => {
+    const reviewableDossier = tx.kycDossiers.find((candidate) => candidate.id === dossier.id);
+    if (!reviewableDossier) throw new Error(`Dossier KYC introuvable pour ${params.email}`);
+    reviewableDossier.status = 'SUBMITTED_IN_TIME_PENDING_REVIEW';
+    reviewableDossier.submittedAt = new Date().toISOString();
+  });
+
+  const kycAdminActor: NonNullable<ServerRequestContext['user']> = {
+    id: 'usr-lot12-kyc-admin',
+    email: 'kyc-admin@tradelink.ma',
+    role: 'ADMIN',
+    sessionId: 'sess-lot12-kyc-admin',
+    companyName: 'TradeLink KYC Administration',
+    organizationId: 'org-tradelink-hq',
+    mfaVerified: true,
+  };
+  registerSingleActiveSession(kycAdminActor.id, kycAdminActor.sessionId, true);
+  const decisionRes = app.handleRequest({
+    method: 'PUT',
+    path: `/api/v1/kyc/${dossier.id}/decision`,
+    headers: {},
+    query: {},
+    params: {},
+    body: { decision: 'VALIDATED' },
+    correlationId: `lot12-kyc-approved-${visitorAuth.user.id}`,
+    ipAddress: '127.0.0.1',
+    user: kycAdminActor,
+  });
+  assert.strictEqual(decisionRes.statusCode, 200, `Le dossier KYC de ${params.email} doit être approuvé`);
+
+  const activeAuth = loginWithMfa(app, {
+    email: params.email,
+    password: params.password,
+  });
+  assert.strictEqual(activeAuth.user.role, params.requestedRole, 'Le rôle demandé est attribué après validation KYC');
+  return activeAuth;
 }
 
 function createInitialSnapshot(): DatabaseStateSnapshot {
@@ -444,6 +484,28 @@ async function runLot12Tests() {
        ($4, $5, $4, $6, 'Marseille');`,
       [suppAId, orgAId, `SUP-A-${suffix}`, suppBId, orgBId, `SUP-B-${suffix}`]
     );
+    await pg.query(
+      `INSERT INTO "KYC" ("id", "organizationId", "userId", "actorType", "jurisdiction", "deadlineAt", "updatedAt") VALUES
+       ($1, $2, $3, 'FOURNISSEUR', 'MA', CURRENT_TIMESTAMP + INTERVAL '7 days', CURRENT_TIMESTAMP),
+       ($4, $5, $3, 'FOURNISSEUR', 'FR', CURRENT_TIMESTAMP + INTERVAL '7 days', CURRENT_TIMESTAMP);`,
+      [`kyc-a-${suffix}`, orgAId, suppAId, `kyc-b-${suffix}`, orgBId]
+    );
+    const sharedUserDossiers = await pg.query<{ id: string }>(
+      `SELECT "id" FROM "KYC" WHERE "userId" = $1 AND "id" IN ($2, $3);`,
+      [suppAId, `kyc-a-${suffix}`, `kyc-b-${suffix}`]
+    );
+    assert.strictEqual(sharedUserDossiers.rows.length, 2, 'Une identité doit pouvoir porter un dossier KYC par organisation');
+    let duplicateOrganizationDossierRejected = false;
+    try {
+      await pg.query(
+        `INSERT INTO "KYC" ("id", "organizationId", "userId", "actorType", "jurisdiction", "deadlineAt", "updatedAt")
+         VALUES ($1, $2, $3, 'FOURNISSEUR', 'MA', CURRENT_TIMESTAMP + INTERVAL '7 days', CURRENT_TIMESTAMP);`,
+        [`kyc-a-duplicate-${suffix}`, orgAId, suppAId]
+      );
+    } catch {
+      duplicateOrganizationDossierRejected = true;
+    }
+    assert.ok(duplicateOrganizationDossierRejected, 'Deux dossiers du même utilisateur dans la même organisation doivent être refusés');
 
     const sharedSku = `SKU-SHARED-${suffix}`;
     await pg.query(
@@ -458,49 +520,49 @@ async function runLot12Tests() {
       [sharedSku]
     );
     assert.strictEqual(skuRows.rows.length, 2, 'Le même SKU doit pouvoir exister dans Org A et Org B');
-    console.log('✓ [LOT12-03] Schéma PGlite/PG16 Organization (>=69 tables), défaut GOOGLE_GEMINI et même SKU multi-org validés.');
+    console.log('✓ [LOT12-03] Schéma PGlite/PG16 Organization (>=69 tables), KYC multi-organisation, défaut GOOGLE_GEMINI et même SKU multi-org validés.');
   }
 
   // --------------------------------------------------------------------------
   // 4. End-to-End Cross-Organization Isolation (Org A vs Org B -> 403) across All 18 Vectors
   // --------------------------------------------------------------------------
   {
-    const buyerA = registerAndOnboardUser(app, {
+    const buyerA = registerAndOnboardUser(app, repo, {
       email: 'buyer.orga@alpha-trade.ma',
       password: 'BuyerOrgA!Strong2026',
       companyName: 'Alpha Trade Org A',
       requestedRole: 'CLIENT',
       taxId: 'ICE-ALPHA-001',
     });
-    const buyerB = registerAndOnboardUser(app, {
+    const buyerB = registerAndOnboardUser(app, repo, {
       email: 'buyer.orgb@beta-trade.ma',
       password: 'BuyerOrgB!Strong2026',
       companyName: 'Beta Trade Org B',
       requestedRole: 'CLIENT',
       taxId: 'ICE-BETA-001',
     });
-    const supplierA = registerAndOnboardUser(app, {
+    const supplierA = registerAndOnboardUser(app, repo, {
       email: 'supp.orga@gamma-supply.de',
       password: 'SuppOrgA!Strong2026',
       companyName: 'Gamma Supply Org A',
       requestedRole: 'FOURNISSEUR',
       taxId: 'DE-GAMMA-001',
     });
-    const supplierB = registerAndOnboardUser(app, {
+    const supplierB = registerAndOnboardUser(app, repo, {
       email: 'supp.orgb@delta-supply.de',
       password: 'SuppOrgB!Strong2026',
       companyName: 'Delta Supply Org B',
       requestedRole: 'FOURNISSEUR',
       taxId: 'DE-DELTA-001',
     });
-    const carrierA = registerAndOnboardUser(app, {
+    const carrierA = registerAndOnboardUser(app, repo, {
       email: 'carrier.orga@cargo-a.ma',
       password: 'CarrOrgA!Strong2026',
       companyName: 'Cargo Org A',
       requestedRole: 'TRANSPORTEUR',
       taxId: 'ICE-CARR-A',
     });
-    const carrierB = registerAndOnboardUser(app, {
+    const carrierB = registerAndOnboardUser(app, repo, {
       email: 'carrier.orgb@cargo-b.ma',
       password: 'CarrOrgB!Strong2026',
       companyName: 'Cargo Org B',
@@ -536,29 +598,29 @@ async function runLot12Tests() {
         sku: `SKU-SPOOF-${Date.now()}`,
         supplierId: supplierA.user.id,
         supplierName: 'Spoofed Name',
-        category: 'INDUSTRIAL',
-        name: { fr: 'Produit B', en: 'Product B', ar: 'منتج ب' },
-        description: { fr: 'Desc', en: 'Desc', ar: 'وصف' },
+        category: 'INDUSTRIAL_EQUIPMENT',
+        name: { fr: 'Produit B', en: 'Product B', ar: 'منتج ب', es: 'product b' },
+        description: { fr: 'Desc', en: 'Desc', ar: 'وصف', es: 'desc' },
         unitPrice: '50.00',
         currency: 'EUR',
         taxRate: '20.00',
         unit: 'UNIT',
         stockAvailable: 100,
-        stockReserved: 0,
         minStockAlert: 10,
         icon3d: 'pallet-load',
         originCountry: 'DE',
         incoterm: 'CIP',
         leadTimeDays: 5,
-        isPublished: true,
       },
       correlationId: 'lot12-prod-spoof',
       ipAddress: '127.0.0.1',
       user: supplierB.user,
     });
-    assert.strictEqual(spoofProdRes.statusCode, 201);
+    assert.strictEqual(spoofProdRes.statusCode, 201, `La création fournisseur doit réussir: ${JSON.stringify(spoofProdRes.body)}`);
     assert.strictEqual((spoofProdRes.body.data as any).supplierId, supplierB.user.id, 'supplierId forcé au fournisseur authentifié');
     assert.strictEqual((spoofProdRes.body.data as any).organizationId, supplierB.user.organizationId);
+    assert.strictEqual((spoofProdRes.body.data as any).status, 'DRAFT', 'Un fournisseur ne peut pas publier directement un produit');
+    assert.strictEqual((spoofProdRes.body.data as any).isPublished, false, 'La publication reste contrôlée par le workflow admin');
 
     // Create legitimate product for supplierA
     const prodARes = app.handleRequest({
@@ -571,28 +633,64 @@ async function runLot12Tests() {
         sku: `SKU-ORGA-${Date.now()}`,
         supplierId: supplierA.user.id,
         supplierName: supplierA.user.companyName,
-        category: 'INDUSTRIAL',
-        name: { fr: 'Compresseur Org A', en: 'Compressor Org A', ar: 'ضاغط أ' },
-        description: { fr: 'Desc A', en: 'Desc A', ar: 'وصف' },
+        category: 'INDUSTRIAL_EQUIPMENT',
+        name: { fr: 'Compresseur Org A', en: 'Compressor Org A', ar: 'ضاغط أ', es: 'compressor org a' },
+        description: { fr: 'Desc A', en: 'Desc A', ar: 'وصف', es: 'desc a' },
         unitPrice: '500.00',
         currency: 'EUR',
         taxRate: '20.00',
         unit: 'UNIT',
         stockAvailable: 50,
-        stockReserved: 0,
         minStockAlert: 5,
         icon3d: 'pallet-load',
         originCountry: 'DE',
         incoterm: 'CIP',
         leadTimeDays: 5,
-        isPublished: true,
       },
       correlationId: 'lot12-prod-a',
       ipAddress: '127.0.0.1',
       user: supplierA.user,
     });
-    assert.strictEqual(prodARes.statusCode, 201);
+    assert.strictEqual(prodARes.statusCode, 201, `La création fournisseur doit réussir: ${JSON.stringify(prodARes.body)}`);
     const prodA = prodARes.body.data as any;
+    assert.strictEqual(prodA.status, 'DRAFT');
+
+    const catalogAdminActor: NonNullable<ServerRequestContext['user']> = {
+      id: 'usr-lot12-catalog-admin',
+      email: 'catalog-admin@tradelink.ma',
+      role: 'ADMIN',
+      sessionId: 'sess-lot12-catalog-admin',
+      companyName: 'TradeLink Catalog Administration',
+      organizationId: 'org-tradelink-hq',
+      mfaVerified: true,
+    };
+    registerSingleActiveSession(catalogAdminActor.id, catalogAdminActor.sessionId, true);
+    const productSubmission = app.handleRequest({
+      method: 'POST',
+      path: `/api/v1/catalog/products/${prodA.id}/submit`,
+      headers: {},
+      query: {},
+      params: {},
+      body: {},
+      correlationId: 'lot12-prod-a-submit',
+      ipAddress: '127.0.0.1',
+      user: supplierA.user,
+    });
+    assert.strictEqual(productSubmission.statusCode, 200);
+    assert.strictEqual((productSubmission.body.data as any).product.status, 'PENDING_REVIEW');
+    const productApproval = app.handleRequest({
+      method: 'PUT',
+      path: `/api/v1/catalog/products/${prodA.id}/moderate`,
+      headers: {},
+      query: {},
+      params: {},
+      body: { action: 'APPROVE' },
+      correlationId: 'lot12-prod-a-approve',
+      ipAddress: '127.0.0.1',
+      user: catalogAdminActor,
+    });
+    assert.strictEqual(productApproval.statusCode, 200);
+    assert.strictEqual((productApproval.body.data as any).status, 'PUBLISHED');
 
     // #17 Order creation + anti-query-bypass (?orgId= & ?userId=) + read isolation
     const orderARes = app.handleRequest({
@@ -1142,7 +1240,7 @@ async function runLot12Tests() {
         lines: [
           {
             sku: prodA.sku,
-            description: { fr: 'Compresseur Org A', en: 'Compressor Org A', ar: 'ضاغط أ' },
+            description: { fr: 'Compresseur Org A', en: 'Compressor Org A', ar: 'ضاغط أ', es: 'compressor org a' },
             quantity: 2,
             unit: 'UNIT',
             unitPrice: '500.00',
@@ -1239,7 +1337,7 @@ async function runLot12Tests() {
         orderId: orderA.id,
         issuer: { companyName: buyerB.user.companyName, address: 'Tanger', country: 'MA' },
         recipient: { companyName: supplierA.user.companyName, address: 'Hamburg', country: 'DE' },
-        lines: [{ sku: prodA.sku, description: { fr: 'Test', en: 'Test', ar: 'اختبار' }, quantity: 1, unit: 'UNIT', unitPrice: '100.00' }],
+        lines: [{ sku: prodA.sku, description: { fr: 'Test', en: 'Test', ar: 'اختبار', es: 'test' }, quantity: 1, unit: 'UNIT', unitPrice: '100.00' }],
       },
       correlationId: 'lot12-doc-attach-idor',
       ipAddress: '127.0.0.1',
@@ -1324,7 +1422,7 @@ async function runLot12Tests() {
 
     // Finding 2B: Global Search ORDERS/QUOTES/INVOICES/SHIPMENTS/TICKETS cross-org isolation
     SearchAndAnalyticsCache.clear();
-    const dupBuyerB = registerAndOnboardUser(app, {
+    const dupBuyerB = registerAndOnboardUser(app, repo, {
       email: 'dup.company.orgb@beta-trade.ma',
       password: 'DupBuyerOrgB!Strong2026',
       companyName: buyerA.user.companyName!,
@@ -1572,8 +1670,8 @@ async function runLot12Tests() {
             supplierId: supplierA.user.id,
             supplierName: supplierA.user.companyName || 'Gamma',
             category: 'INDUSTRIAL',
-            name: { fr: 'Secret Draft', en: 'Secret Draft', ar: 'مسودة' },
-            description: { fr: 'Secret', en: 'Secret', ar: 'سري' },
+            name: { fr: 'Secret Draft', en: 'Secret Draft', ar: 'مسودة', es: 'secret draft' },
+            description: { fr: 'Secret', en: 'Secret', ar: 'سري', es: 'secret' },
             unitPrice: '999.00',
             currency: 'EUR',
             taxRate: '20.00',
@@ -1745,16 +1843,23 @@ async function runLot12Tests() {
     // 6. Positive Same-Org Multi-User Collaboration (userA1 & userA2 share organizationId, blocked from Org B)
     // ------------------------------------------------------------------------
     {
-      const buyerCollab1 = registerAndOnboardUser(app, {
+      const buyerCollab1 = registerAndOnboardUser(app, repo, {
         email: 'collab.buyer1@omega-org.ma',
         password: 'CollabBuyer1!Strong2026',
         companyName: 'Omega Collab Buyer SARL',
         requestedRole: 'CLIENT',
         taxId: 'ICE-OMEGA-001',
       });
-      const buyerCollab2Init = registerAndOnboardUser(app, {
+      const buyerCollab2Init = registerAndOnboardUser(app, repo, {
         email: 'collab.buyer2@omega-org.ma',
         password: 'CollabBuyer2!Strong2026',
+        companyName: 'Omega Collab Buyer SARL',
+        requestedRole: 'CLIENT',
+        taxId: 'ICE-OMEGA-001',
+      });
+      const buyerCollab3Init = registerAndOnboardUser(app, repo, {
+        email: 'collab.buyer3@omega-org.ma',
+        password: 'CollabBuyer3!Strong2026',
         companyName: 'Omega Collab Buyer SARL',
         requestedRole: 'CLIENT',
         taxId: 'ICE-OMEGA-001',
@@ -1768,15 +1873,21 @@ async function runLot12Tests() {
         body: {
           legalName: 'Omega Collab Buyer SARL',
           actorType: 'CLIENT',
+          legalForm: 'SARL',
           registrationNumber: `RC-OMEGA-${Date.now()}`,
           taxId: `ICE-OMEGA-${Date.now()}`,
           countryCode: 'MA',
+          headquartersAddress: '1 Avenue Mohammed V',
+          city: 'Casablanca',
+          postalCode: '20000',
+          contactEmail: buyerCollab1.user.email,
+          contactPhone: '+212600000001',
         },
         correlationId: 'lot12-collab-comp-buyer',
         ipAddress: '127.0.0.1',
         user: buyerCollab1.user,
       });
-      assert.strictEqual(compBuyerRes.statusCode, 201);
+      assert.strictEqual(compBuyerRes.statusCode, 201, `Création organisation acheteur: ${JSON.stringify(compBuyerRes.body)}`);
       const compBuyerId = (compBuyerRes.body.data as any).id;
 
       const invBuyerRes = app.handleRequest({
@@ -1785,7 +1896,12 @@ async function runLot12Tests() {
         headers: {},
         query: {},
         params: {},
-        body: { invitedEmail: buyerCollab2Init.user.email, targetInternalRole: 'COMPANY_BUYER' },
+        body: {
+          invitedEmail: buyerCollab2Init.user.email,
+          targetInternalRole: 'COMPANY_BUYER',
+          resourceScopes: { quotes: 'TEAM' },
+          teamId: 'team-buyers-west',
+        },
         correlationId: 'lot12-collab-inv-buyer',
         ipAddress: '127.0.0.1',
         user: buyerCollab1.user,
@@ -1805,6 +1921,39 @@ async function runLot12Tests() {
         user: buyerCollab2Init.user,
       });
       assert.strictEqual(acceptBuyerRes.statusCode, 200);
+      const buyerCollab2Member = acceptBuyerRes.body.data as any;
+      assert.strictEqual(buyerCollab2Member.resourceScopes.quotes, 'TEAM');
+      assert.strictEqual(buyerCollab2Member.teamId, 'team-buyers-west');
+
+      const inviteBuyer3 = app.handleRequest({
+        method: 'POST',
+        path: `/api/v1/companies/${compBuyerId}/invitations`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          invitedEmail: buyerCollab3Init.user.email,
+          targetInternalRole: 'COMPANY_BUYER',
+          teamId: 'team-buyers-west',
+        },
+        correlationId: 'lot12-collab-inv-buyer3',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab1.user,
+      });
+      assert.strictEqual(inviteBuyer3.statusCode, 201);
+      const inviteBuyer3Data = inviteBuyer3.body.data as any;
+      const acceptBuyer3 = app.handleRequest({
+        method: 'POST',
+        path: `/api/v1/companies/${compBuyerId}/invitations/${inviteBuyer3Data.invitation.id}/accept`,
+        headers: {},
+        query: {},
+        params: {},
+        body: { token: inviteBuyer3Data.rawInvitationToken },
+        correlationId: 'lot12-collab-acc-buyer3',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab3Init.user,
+      });
+      assert.strictEqual(acceptBuyer3.statusCode, 200);
 
       // Re-login both users with MFA so JWT/session carries the shared organizationId = compBuyerId
       const buyerCollab1Authed = loginWithMfa(app, {
@@ -1815,19 +1964,36 @@ async function runLot12Tests() {
         email: buyerCollab2Init.user.email,
         password: 'CollabBuyer2!Strong2026',
       });
+      const buyerCollab3Authed = loginWithMfa(app, {
+        email: buyerCollab3Init.user.email,
+        password: 'CollabBuyer3!Strong2026',
+      });
       assert.strictEqual(buyerCollab1Authed.user.organizationId, compBuyerId);
       assert.strictEqual(buyerCollab2Authed.user.organizationId, compBuyerId);
+      assert.strictEqual(buyerCollab3Authed.user.organizationId, compBuyerId);
       assert.notStrictEqual(buyerCollab1Authed.user.id, buyerCollab2Authed.user.id);
+      const updateBuyer2ResourceAccess = (body: Record<string, unknown>, correlationId: string) =>
+        app.handleRequest({
+          method: 'PUT',
+          path: `/api/v1/companies/${compBuyerId}/members/${buyerCollab2Member.memberId}/permissions`,
+          headers: {},
+          query: {},
+          params: {},
+          body,
+          correlationId,
+          ipAddress: '127.0.0.1',
+          user: buyerCollab1Authed.user,
+        });
 
       // Same for Supplier org (suppCollab1 & suppCollab2)
-      const suppCollab1 = registerAndOnboardUser(app, {
+      const suppCollab1 = registerAndOnboardUser(app, repo, {
         email: 'collab.supp1@sigma-org.de',
         password: 'CollabSupp1!Strong2026',
         companyName: 'Sigma Collab Supply GmbH',
         requestedRole: 'FOURNISSEUR',
         taxId: 'DE-SIGMA-001',
       });
-      const suppCollab2Init = registerAndOnboardUser(app, {
+      const suppCollab2Init = registerAndOnboardUser(app, repo, {
         email: 'collab.supp2@sigma-org.de',
         password: 'CollabSupp2!Strong2026',
         companyName: 'Sigma Collab Supply GmbH',
@@ -1843,15 +2009,21 @@ async function runLot12Tests() {
         body: {
           legalName: 'Sigma Collab Supply GmbH',
           actorType: 'FOURNISSEUR',
+          legalForm: 'GmbH',
           registrationNumber: `HRB-SIGMA-${Date.now()}`,
           taxId: `DE-SIGMA-${Date.now()}`,
           countryCode: 'DE',
+          headquartersAddress: '1 Musterstraße',
+          city: 'Berlin',
+          postalCode: '10115',
+          contactEmail: suppCollab1.user.email,
+          contactPhone: '+493012345678',
         },
         correlationId: 'lot12-collab-comp-supp',
         ipAddress: '127.0.0.1',
         user: suppCollab1.user,
       });
-      assert.strictEqual(compSuppRes.statusCode, 201);
+      assert.strictEqual(compSuppRes.statusCode, 201, `Création organisation fournisseur: ${JSON.stringify(compSuppRes.body)}`);
       const compSuppId = (compSuppRes.body.data as any).id;
 
       const invSuppRes = app.handleRequest({
@@ -1860,12 +2032,12 @@ async function runLot12Tests() {
         headers: {},
         query: {},
         params: {},
-        body: { invitedEmail: suppCollab2Init.user.email, targetInternalRole: 'COMPANY_OPERATOR' },
+        body: { invitedEmail: suppCollab2Init.user.email, targetInternalRole: 'COMPANY_SALES' },
         correlationId: 'lot12-collab-inv-supp',
         ipAddress: '127.0.0.1',
         user: suppCollab1.user,
       });
-      assert.strictEqual(invSuppRes.statusCode, 201);
+      assert.strictEqual(invSuppRes.statusCode, 201, `Invitation fournisseur: ${JSON.stringify(invSuppRes.body)}`);
       const invSuppData = invSuppRes.body.data as any;
 
       const acceptSuppRes = app.handleRequest({
@@ -1903,29 +2075,29 @@ async function runLot12Tests() {
           sku: `SKU-SIGMA-COLLAB-${Date.now()}`,
           supplierId: suppCollab1Authed.user.id,
           supplierName: 'Sigma Collab Supply GmbH',
-          category: 'INDUSTRIAL',
-          name: { fr: 'Pompe Sigma Collab', en: 'Sigma Collab Pump', ar: 'مضخة سيجما' },
-          description: { fr: 'Collab', en: 'Collab', ar: 'تعاون' },
+          category: 'INDUSTRIAL_EQUIPMENT',
+          name: { fr: 'Pompe Sigma Collab', en: 'Sigma Collab Pump', ar: 'مضخة سيجما', es: 'sigma collab pump' },
+          description: { fr: 'Collab', en: 'Collab', ar: 'تعاون', es: 'collab' },
           unitPrice: '800.00',
           currency: 'EUR',
           taxRate: '20.00',
           unit: 'UNIT',
           stockAvailable: 30,
-          stockReserved: 0,
           minStockAlert: 5,
           icon3d: 'pallet-load',
           originCountry: 'DE',
           incoterm: 'CIP',
           leadTimeDays: 5,
-          isPublished: true,
         },
         correlationId: 'lot12-collab-prod',
         ipAddress: '127.0.0.1',
         user: suppCollab1Authed.user,
       });
-      assert.strictEqual(collabProdRes.statusCode, 201);
+      assert.strictEqual(collabProdRes.statusCode, 201, `Création produit collaboratif: ${JSON.stringify(collabProdRes.body)}`);
       const collabProd = collabProdRes.body.data as any;
       assert.strictEqual(collabProd.organizationId, compSuppId);
+      assert.strictEqual(collabProd.status, 'DRAFT');
+      assert.strictEqual(collabProd.isPublished, false);
 
       const collabInbound = app.handleRequest({
         method: 'POST',
@@ -1989,6 +2161,206 @@ async function runLot12Tests() {
       assert.strictEqual(collabOrderRes.statusCode, 201);
       const collabOrder = collabOrderRes.body.data as any;
 
+      const teamOrderRes = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/orders',
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          shippingAddress: 'Port Casablanca Omega',
+          lines: [{ productId: collabProd.id, quantity: 1 }],
+        },
+        correlationId: 'lot12-collab-team-order',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab3Authed.user,
+      });
+      assert.strictEqual(teamOrderRes.statusCode, 201);
+      const teamOrder = teamOrderRes.body.data as any;
+      const teamScopeSet = updateBuyer2ResourceAccess({ resourceScopes: { orders: 'TEAM' } }, 'lot12-collab-team-scope-set');
+      assert.strictEqual(teamScopeSet.statusCode, 200);
+      const teamOrderAllowed = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${teamOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-team-scope-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(teamOrderAllowed.statusCode, 200, 'Les membres de la même équipe peuvent consulter leurs commandes partagées.');
+      const otherTeamOrderDenied = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${collabOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-team-scope-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(otherTeamOrderDenied.statusCode, 403, 'TEAM ne doit pas s’étendre aux membres hors équipe.');
+
+      const ownOrderRes = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/orders',
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          shippingAddress: 'Port Casablanca Omega',
+          lines: [{ productId: collabProd.id, quantity: 1 }],
+        },
+        correlationId: 'lot12-collab-own-order',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(ownOrderRes.statusCode, 201);
+      const ownOrder = ownOrderRes.body.data as any;
+      const ownScopeSet = updateBuyer2ResourceAccess({ resourceScopes: { orders: 'OWN_RECORDS' } }, 'lot12-collab-own-scope-set');
+      assert.strictEqual(ownScopeSet.statusCode, 200);
+      const ownOrderAllowed = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${ownOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-own-scope-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(ownOrderAllowed.statusCode, 200);
+      const otherOwnOrderDenied = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${collabOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-own-scope-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(otherOwnOrderDenied.statusCode, 403);
+
+      repo.executeTransaction((tx) => {
+        const order = tx.orders.find((candidate) => candidate.id === collabOrder.id);
+        if (order) (order as typeof order & { assignedUserIds?: string[] }).assignedUserIds = [buyerCollab2Authed.user.id];
+      });
+      const assignedScopeSet = updateBuyer2ResourceAccess({ resourceScopes: { orders: 'ASSIGNED_RECORDS' } }, 'lot12-collab-assigned-scope-set');
+      assert.strictEqual(assignedScopeSet.statusCode, 200);
+      const assignedOrderAllowed = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${collabOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-assigned-scope-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(assignedOrderAllowed.statusCode, 200);
+      repo.executeTransaction((tx) => {
+        const order = tx.orders.find((candidate) => candidate.id === collabOrder.id) as
+          | (typeof tx.orders[number] & { assignedUserIds?: string[] })
+          | undefined;
+        if (order) order.assignedUserIds = [];
+      });
+      const unassignedOrderDenied = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${collabOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-assigned-scope-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(unassignedOrderDenied.statusCode, 403);
+
+      const readOnlyScopeSet = updateBuyer2ResourceAccess({ resourceScopes: { orders: 'READ_ONLY' } }, 'lot12-collab-readonly-scope-set');
+      assert.strictEqual(readOnlyScopeSet.statusCode, 200);
+      const readOnlyMutation = app.handleRequest({
+        method: 'POST',
+        path: `/api/v1/orders/${ownOrder.id}/cancel`,
+        headers: {},
+        query: {},
+        params: {},
+        body: { reason: 'Read-only scope regression' },
+        correlationId: 'lot12-collab-readonly-mutation',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(readOnlyMutation.statusCode, 403);
+      assert.strictEqual(readOnlyMutation.body.error?.code, 'COMPANY_RESOURCE_READ_ONLY');
+
+      const restoreOrgOrderScopeAfterScopeTests = updateBuyer2ResourceAccess({ resourceScopes: { orders: 'ORGANIZATION' } }, 'lot12-collab-org-order-scope-restore');
+      assert.strictEqual(restoreOrgOrderScopeAfterScopeTests.statusCode, 200);
+
+      const collabShipmentRes = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/logistics/shipments',
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          orderId: collabOrder.id,
+          carrierId: carrierA.user.id,
+          carrierName: carrierA.user.companyName,
+          packages: [{ packageNumber: 'COLLAB-PKG-1', type: 'PALLET', weightKg: 20, volumeM3: 0.5, itemCount: 1 }],
+          pickupAddress: { companyName: 'Sigma', streetAddress: '1 Musterstraße', city: 'Berlin', postalCode: '10115', country: 'DE' },
+          deliveryAddress: { companyName: 'Omega', streetAddress: '1 Port', city: 'Casablanca', postalCode: '20000', country: 'MA' },
+        },
+        correlationId: 'lot12-collab-shipment',
+        ipAddress: '127.0.0.1',
+        user: suppCollab1Authed.user,
+      });
+      assert.strictEqual(collabShipmentRes.statusCode, 201);
+      const collabShipment = (collabShipmentRes.body.data as any).shipment;
+
+      const setCustomLogisticsScope = updateBuyer2ResourceAccess({
+        resourceScopes: { logistics: 'CUSTOM' },
+        customResourceIds: { logistics: ['other-shipment'] },
+      }, 'lot12-collab-custom-logistics-scope-set');
+      assert.strictEqual(setCustomLogisticsScope.statusCode, 200);
+      const customShipmentDenied = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/logistics/shipments/${collabShipment.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-logistics-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customShipmentDenied.statusCode, 403);
+      const allowSpecificShipment = updateBuyer2ResourceAccess({
+        resourceScopes: { logistics: 'CUSTOM' },
+        customResourceIds: { logistics: [collabShipment.id] },
+      }, 'lot12-collab-custom-logistics-allow-set');
+      assert.strictEqual(allowSpecificShipment.statusCode, 200);
+      const customShipmentAllowed = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/logistics/shipments/${collabShipment.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-logistics-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customShipmentAllowed.statusCode, 200);
+      const restoreOrgLogisticsScope = updateBuyer2ResourceAccess({ resourceScopes: { logistics: 'ORGANIZATION' } }, 'lot12-collab-logistics-scope-restore');
+      assert.strictEqual(restoreOrgLogisticsScope.statusCode, 200);
+
       const collabInvRes = app.handleRequest({
         method: 'POST',
         path: '/api/v1/invoices/generate',
@@ -2002,6 +2374,113 @@ async function runLot12Tests() {
       });
       assert.strictEqual(collabInvRes.statusCode, 201);
       const collabInv = collabInvRes.body.data as any;
+
+      const setCustomInvoiceScope = updateBuyer2ResourceAccess({
+        resourceScopes: { invoices: 'CUSTOM' },
+        customResourceIds: { invoices: ['other-invoice'] },
+      }, 'lot12-collab-custom-invoice-scope-set');
+      assert.strictEqual(setCustomInvoiceScope.statusCode, 200);
+      const customInvoiceDenied = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/invoices/${collabInv.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-invoice-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customInvoiceDenied.statusCode, 403);
+      const allowSpecificInvoice = updateBuyer2ResourceAccess({
+        resourceScopes: { invoices: 'CUSTOM' },
+        customResourceIds: { invoices: [collabInv.id] },
+      }, 'lot12-collab-custom-invoice-allow-set');
+      assert.strictEqual(allowSpecificInvoice.statusCode, 200);
+      const customInvoiceAllowed = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/invoices/${collabInv.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-invoice-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customInvoiceAllowed.statusCode, 200);
+      const restoreOrgInvoiceScope = updateBuyer2ResourceAccess({ resourceScopes: { invoices: 'ORGANIZATION' } }, 'lot12-collab-invoice-scope-restore');
+      assert.strictEqual(restoreOrgInvoiceScope.statusCode, 200);
+
+      const setCustomOrderScope = app.handleRequest({
+        method: 'PUT',
+        path: `/api/v1/companies/${compBuyerId}/members/${buyerCollab2Member.memberId}/permissions`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          resourceScopes: { orders: 'CUSTOM' },
+          customResourceIds: { orders: ['another-order'] },
+        },
+        correlationId: 'lot12-collab-custom-order-scope-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab1Authed.user,
+      });
+      assert.strictEqual(setCustomOrderScope.statusCode, 200);
+      const customScopeDenied = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${collabOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-order-scope-read-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customScopeDenied.statusCode, 403);
+      assert.strictEqual(customScopeDenied.body.error?.code, 'COMPANY_RESOURCE_SCOPE_DENIED');
+
+      const allowSpecificOrder = app.handleRequest({
+        method: 'PUT',
+        path: `/api/v1/companies/${compBuyerId}/members/${buyerCollab2Member.memberId}/permissions`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          resourceScopes: { orders: 'CUSTOM' },
+          customResourceIds: { orders: [collabOrder.id] },
+        },
+        correlationId: 'lot12-collab-custom-order-scope-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab1Authed.user,
+      });
+      assert.strictEqual(allowSpecificOrder.statusCode, 200);
+      const customScopeAllowed = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${collabOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-order-scope-read-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customScopeAllowed.statusCode, 200);
+
+      const restoreOrgOrderScope = app.handleRequest({
+        method: 'PUT',
+        path: `/api/v1/companies/${compBuyerId}/members/${buyerCollab2Member.memberId}/permissions`,
+        headers: {},
+        query: {},
+        params: {},
+        body: { resourceScopes: { orders: 'ORGANIZATION' } },
+        correlationId: 'lot12-collab-org-order-scope-restore',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab1Authed.user,
+      });
+      assert.strictEqual(restoreOrgOrderScope.statusCode, 200);
 
       const buyer2ReadOrder = app.handleRequest({
         method: 'GET',
@@ -2029,6 +2508,23 @@ async function runLot12Tests() {
       });
       assert.strictEqual(buyer2ReadInv.statusCode, 200, 'buyerCollab2 doit lire la facture de buyerCollab1 (même org)');
 
+      const buyer2ReadsOrgShipment = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/logistics/shipments/${collabShipment.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-shipment',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(
+        buyer2ReadsOrgShipment.statusCode,
+        200,
+        'Un membre ayant la permission logistique doit voir les expéditions de son organisation'
+      );
+
       SearchAndAnalyticsCache.clear();
       const buyer2SearchOrd = app.handleRequest({
         method: 'GET',
@@ -2043,6 +2539,287 @@ async function runLot12Tests() {
       });
       assert.strictEqual(buyer2SearchOrd.statusCode, 200);
       assert.strictEqual((buyer2SearchOrd.body.data as any).items.length, 1);
+
+      const collabPaymentInit = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/payments/initiate',
+        headers: {},
+        query: {},
+        params: {},
+        body: { orderId: collabOrder.id, invoiceId: collabInv.id, provider: 'STRIPE' },
+        correlationId: 'lot12-collab-payment-scope-create',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab1Authed.user,
+      });
+      assert.strictEqual(collabPaymentInit.statusCode, 201);
+      const collabPayment = repo.getSnapshot().payments.find((payment) => payment.orderId === collabOrder.id);
+      assert.ok(collabPayment, 'Le paiement collaboratif doit exister avant de vérifier son périmètre');
+
+      const grantBuyerPaymentPermissions = updateBuyer2ResourceAccess({
+        permissions: ['company:payments:view', 'company:payments:initiate'],
+        resourceScopes: { payments: 'CUSTOM' },
+        customResourceIds: { payments: ['other-payment'] },
+      }, 'lot12-collab-custom-payment-scope-set');
+      assert.strictEqual(grantBuyerPaymentPermissions.statusCode, 200);
+      const customPaymentListDenied = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/payments',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-payment-scope-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customPaymentListDenied.statusCode, 200);
+      assert.ok(!(customPaymentListDenied.body.data as any[]).some((payment) => payment.id === collabPayment!.id));
+
+      const allowSpecificPayment = updateBuyer2ResourceAccess({
+        permissions: ['company:payments:view', 'company:payments:initiate'],
+        resourceScopes: { payments: 'CUSTOM' },
+        customResourceIds: { payments: [collabPayment!.id] },
+      }, 'lot12-collab-custom-payment-scope-allow-set');
+      assert.strictEqual(allowSpecificPayment.statusCode, 200);
+      const customPaymentListAllowed = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/payments',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-payment-scope-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customPaymentListAllowed.statusCode, 200);
+      assert.ok((customPaymentListAllowed.body.data as any[]).some((payment) => payment.id === collabPayment!.id));
+
+      const setPaymentReadOnly = updateBuyer2ResourceAccess({
+        permissions: ['company:payments:view', 'company:payments:initiate'],
+        resourceScopes: { payments: 'READ_ONLY' },
+      }, 'lot12-collab-payment-read-only-scope-set');
+      assert.strictEqual(setPaymentReadOnly.statusCode, 200);
+      const readOnlyPaymentMutation = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/payments/initiate',
+        headers: {},
+        query: {},
+        params: {},
+        body: { orderId: collabOrder.id, invoiceId: collabInv.id, provider: 'STRIPE' },
+        correlationId: 'lot12-collab-payment-read-only-mutation',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(readOnlyPaymentMutation.statusCode, 403);
+      const restoreOrgPaymentScope = updateBuyer2ResourceAccess({ resourceScopes: { payments: 'ORGANIZATION' } }, 'lot12-collab-payment-scope-restore');
+      assert.strictEqual(restoreOrgPaymentScope.statusCode, 200);
+
+      const restrictBuyerPermissions = app.handleRequest({
+        method: 'PUT',
+        path: `/api/v1/companies/${compBuyerId}/members/${buyerCollab2Member.memberId}/permissions`,
+        headers: {},
+        query: {},
+        params: {},
+        body: { permissions: ['company:invoices:view'] },
+        correlationId: 'lot12-collab-b2-restrict-permissions',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab1Authed.user,
+      });
+      assert.strictEqual(restrictBuyerPermissions.statusCode, 200);
+
+      const buyer2BlockedShipmentList = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/logistics/shipments',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-shipment-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedShipmentList.statusCode, 403);
+
+      const buyer2BlockedOrderList = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/orders',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-orders-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(
+        buyer2BlockedOrderList.statusCode,
+        403,
+        'Un membre sans permission de lecture des commandes ne doit pas voir celles de son organisation'
+      );
+      assert.strictEqual(buyer2BlockedOrderList.body.error?.code, 'COMPANY_INTERNAL_PERMISSION_DENIED');
+
+      const buyer2BlockedOrderDetail = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/orders/${collabOrder.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-order-detail-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedOrderDetail.statusCode, 403);
+
+      const buyer2BlockedQuoteList = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/quotes',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-quote-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedQuoteList.statusCode, 403);
+
+      const buyer2BlockedOrderSearch = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/search',
+        headers: {},
+        query: { q: collabOrder.orderNumber, domains: 'ORDERS' },
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-order-search-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedOrderSearch.statusCode, 403);
+
+      const buyer2BlockedOrderCreate = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/orders',
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          shippingAddress: 'Port Casablanca Omega',
+          lines: [{ productId: collabProd.id, quantity: 1 }],
+        },
+        correlationId: 'lot12-collab-b2-order-create-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedOrderCreate.statusCode, 403);
+
+      const buyer2StillReadsInvoices = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/invoices',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-invoice-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(
+        buyer2StillReadsInvoices.statusCode,
+        200,
+        'La permission invoices:view doit rester indépendante de la permission de lecture des commandes'
+      );
+
+      const buyer2ReadsInvoiceDetail = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/invoices/${collabInv.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-invoice-detail-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2ReadsInvoiceDetail.statusCode, 200);
+
+      const buyer2BlockedPayments = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/payments',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-payment-read-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedPayments.statusCode, 403);
+
+      const buyer2BlockedPaymentInitiation = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/payments/initiate',
+        headers: {},
+        query: {},
+        params: {},
+        body: { orderId: collabOrder.id, provider: 'STRIPE' },
+        correlationId: 'lot12-collab-b2-payment-init-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedPaymentInitiation.statusCode, 403);
+
+      const buyer2BlockedOrderExport = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/export',
+        headers: {},
+        query: {},
+        params: {},
+        body: { entity: 'ORDERS', format: 'JSON' },
+        correlationId: 'lot12-collab-b2-order-export-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedOrderExport.statusCode, 403);
+
+      const buyer2PermissionScopedDashboard = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/analytics/dashboard',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-dashboard-permissions',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2PermissionScopedDashboard.statusCode, 200);
+      assert.strictEqual(
+        ((buyer2PermissionScopedDashboard.body.data as any).kpis as any[]).find(
+          (metric) => metric.id === 'kpi-active-orders'
+        )?.numericValue,
+        0,
+        'Le tableau de bord ne doit pas exposer les indicateurs de commande sans orders:view'
+      );
+
+      const buyer2ScopedInvoiceExport = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/export',
+        headers: {},
+        query: {},
+        params: {},
+        body: { entity: 'INVOICES', format: 'JSON' },
+        correlationId: 'lot12-collab-b2-invoice-export-scope',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2ScopedInvoiceExport.statusCode, 200);
+      assert.strictEqual(
+        (buyer2ScopedInvoiceExport.body.data as any).rowsCount,
+        1,
+        'L’export facture doit rester limité à l’organisation autorisée'
+      );
 
       // Both collab users remain strictly blocked (403) from Org A / Org B external orders/invoices
       const buyer2BlockedOrderA = app.handleRequest({
@@ -2085,7 +2862,7 @@ async function runLot12Tests() {
           orderNumber: collabOrder.orderNumber,
           issuer: { companyName: 'Omega Collab Buyer SARL', address: 'Casablanca', city: 'Casablanca', country: 'MA' },
           recipient: { companyName: 'Sigma Collab Supply GmbH', address: 'Hamburg', city: 'Hamburg', country: 'DE' },
-          lines: [{ sku: collabProd.sku, description: { fr: 'Pompe Sigma', en: 'Sigma Pump', ar: 'مضخة' }, quantity: 3, unit: 'UNIT', unitPrice: '800.00' }],
+          lines: [{ sku: collabProd.sku, description: { fr: 'Pompe Sigma', en: 'Sigma Pump', ar: 'مضخة', es: 'sigma pump' }, quantity: 3, unit: 'UNIT', unitPrice: '800.00' }],
         },
         correlationId: 'lot12-collab-b1-doc',
         ipAddress: '127.0.0.1',
@@ -2096,7 +2873,29 @@ async function runLot12Tests() {
       assert.strictEqual(collabPoDoc.organizationId, compBuyerId);
       assert.strictEqual(collabPoDoc.supplierOrganizationId, compSuppId);
 
-      // buyerCollab2 (same Org as buyerCollab1) can list, read, preview, pdf, and issue download token
+      const buyer2BlockedDocumentUpload = app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/documents',
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          documentType: 'PURCHASE_ORDER',
+          jurisdiction: 'MA',
+          orderId: collabOrder.id,
+          orderNumber: collabOrder.orderNumber,
+          issuer: { companyName: 'Omega Collab Buyer SARL', address: 'Casablanca', city: 'Casablanca', country: 'MA' },
+          recipient: { companyName: 'Sigma Collab Supply GmbH', address: 'Hamburg', city: 'Hamburg', postalCode: '10115', country: 'DE' },
+          lines: [{ sku: collabProd.sku, description: { fr: 'Pompe Sigma', en: 'Sigma Pump', ar: 'مضخة' }, quantity: 3, unit: 'UNIT', unitPrice: '800.00' }],
+        },
+        correlationId: 'lot12-collab-b2-doc-upload-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedDocumentUpload.statusCode, 403);
+      assert.strictEqual(buyer2BlockedDocumentUpload.body.error?.code, 'COMPANY_INTERNAL_PERMISSION_DENIED');
+
+      // Members need explicit document permission in addition to belonging to the organization.
       const buyer2ListDocs = app.handleRequest({
         method: 'GET',
         path: '/api/v1/documents',
@@ -2109,7 +2908,87 @@ async function runLot12Tests() {
         user: buyerCollab2Authed.user,
       });
       assert.strictEqual(buyer2ListDocs.statusCode, 200);
-      assert.ok((buyer2ListDocs.body.data as any).documents.some((d: any) => d.id === collabPoDoc.id));
+      assert.ok(
+        !(buyer2ListDocs.body.data as any).documents.some((d: any) => d.id === collabPoDoc.id),
+        'Sans documents:view, la liste ne doit pas exposer les documents de l’organisation'
+      );
+
+      const buyer2BlockedDocumentDetail = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/documents/${collabPoDoc.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-doc-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2BlockedDocumentDetail.statusCode, 403);
+
+      const grantBuyerDocumentPermission = app.handleRequest({
+        method: 'PUT',
+        path: `/api/v1/companies/${compBuyerId}/members/${buyerCollab2Member.memberId}/permissions`,
+        headers: {},
+        query: {},
+        params: {},
+        body: { permissions: ['company:invoices:view', 'company:documents:view'] },
+        correlationId: 'lot12-collab-b2-grant-docs-view',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab1Authed.user,
+      });
+      assert.strictEqual(grantBuyerDocumentPermission.statusCode, 200);
+
+      const buyer2DocsAfterPermission = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/documents',
+        headers: {},
+        query: { documentType: 'PURCHASE_ORDER' },
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-b2-doc-list-after-permission',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(buyer2DocsAfterPermission.statusCode, 200);
+      assert.ok((buyer2DocsAfterPermission.body.data as any).documents.some((d: any) => d.id === collabPoDoc.id));
+
+      const restrictDocumentScope = updateBuyer2ResourceAccess({
+        resourceScopes: { documents: 'CUSTOM' },
+        customResourceIds: { documents: ['other-document'] },
+      }, 'lot12-collab-custom-document-scope-set');
+      assert.strictEqual(restrictDocumentScope.statusCode, 200);
+      const customDocumentDenied = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/documents/${collabPoDoc.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-document-scope-deny',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customDocumentDenied.statusCode, 403);
+      const allowSpecificDocument = updateBuyer2ResourceAccess({
+        resourceScopes: { documents: 'CUSTOM' },
+        customResourceIds: { documents: [collabPoDoc.id] },
+      }, 'lot12-collab-custom-document-scope-allow-set');
+      assert.strictEqual(allowSpecificDocument.statusCode, 200);
+      const customDocumentAllowed = app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/documents/${collabPoDoc.id}`,
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-collab-custom-document-scope-allow',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab2Authed.user,
+      });
+      assert.strictEqual(customDocumentAllowed.statusCode, 200);
+      const restoreOrgDocumentScope = updateBuyer2ResourceAccess({ resourceScopes: { documents: 'ORGANIZATION' } }, 'lot12-collab-document-scope-restore');
+      assert.strictEqual(restoreOrgDocumentScope.statusCode, 200);
 
       for (const [m, p] of [
         ['GET', `/api/v1/documents/${collabPoDoc.id}`],
@@ -2158,7 +3037,7 @@ async function runLot12Tests() {
           orderNumber: collabOrder.orderNumber,
           issuer: { companyName: 'Sigma Collab Supply GmbH', address: 'Hamburg', city: 'Hamburg', country: 'DE' },
           recipient: { companyName: 'Omega Collab Buyer SARL', address: 'Casablanca', city: 'Casablanca', country: 'MA' },
-          lines: [{ sku: collabProd.sku, description: { fr: 'Pompe Sigma', en: 'Sigma Pump', ar: 'مضخة' }, quantity: 3, unit: 'UNIT', unitPrice: '800.00' }],
+          lines: [{ sku: collabProd.sku, description: { fr: 'Pompe Sigma', en: 'Sigma Pump', ar: 'مضخة', es: 'sigma pump' }, quantity: 3, unit: 'UNIT', unitPrice: '800.00' }],
         },
         correlationId: 'lot12-collab-s1-invdoc',
         ipAddress: '127.0.0.1',
@@ -2191,7 +3070,82 @@ async function runLot12Tests() {
         ipAddress: '127.0.0.1',
         user: suppCollab2Authed.user,
       });
-      assert.strictEqual(supp2CreditRes.statusCode, 201, 'suppCollab2 (même org fournisseur) doit pouvoir émettre un avoir');
+      assert.strictEqual(
+        supp2CreditRes.statusCode,
+        201,
+        `suppCollab2 (même org fournisseur) doit pouvoir émettre un avoir: ${JSON.stringify(supp2CreditRes.body)}`
+      );
+
+      const companyAdmin: NonNullable<ServerRequestContext['user']> = {
+        id: 'usr-lot12-company-status-admin',
+        email: 'company-status-admin@tradelink.ma',
+        role: 'ADMIN',
+        sessionId: 'sess-lot12-company-status-admin',
+        companyName: 'TradeLink Administration',
+        mfaVerified: true,
+      };
+      registerSingleActiveSession(companyAdmin.id, companyAdmin.sessionId, true);
+      const suspendCompany = app.handleRequest({
+        method: 'PUT',
+        path: `/api/v1/companies/${compBuyerId}/status`,
+        headers: {},
+        query: {},
+        params: {},
+        body: { status: 'SUSPENDED', reason: 'Audit de conformité requis' },
+        correlationId: 'lot12-company-status-suspend',
+        ipAddress: '127.0.0.1',
+        user: companyAdmin,
+      });
+      assert.strictEqual(suspendCompany.statusCode, 200);
+      assert.ok(
+        repo.getSnapshot().auditLogs.some(
+          (entry) =>
+            entry.action === 'COMPANY_STATUS_UPDATED' &&
+            entry.targetId === compBuyerId &&
+            entry.result === 'SUCCESS'
+        ),
+        'Le changement de statut doit être présent dans le journal d’audit'
+      );
+
+      const suspendedCompanyOrderAccess = app.handleRequest({
+        method: 'GET',
+        path: '/api/v1/orders',
+        headers: {},
+        query: {},
+        params: {},
+        body: {},
+        correlationId: 'lot12-suspended-company-order-denied',
+        ipAddress: '127.0.0.1',
+        user: buyerCollab1Authed.user,
+      });
+      assert.strictEqual(suspendedCompanyOrderAccess.statusCode, 403);
+      assert.strictEqual(suspendedCompanyOrderAccess.body.error?.code, 'COMPANY_STATUS_ACCESS_DENIED');
+
+      const invalidCompanyTransition = app.handleRequest({
+        method: 'PUT',
+        path: `/api/v1/companies/${compBuyerId}/status`,
+        headers: {},
+        query: {},
+        params: {},
+        body: { status: 'DRAFT', reason: 'Tentative de transition invalide' },
+        correlationId: 'lot12-company-status-invalid-transition',
+        ipAddress: '127.0.0.1',
+        user: companyAdmin,
+      });
+      assert.strictEqual(invalidCompanyTransition.statusCode, 409);
+
+      const reactivateCompany = app.handleRequest({
+        method: 'PUT',
+        path: `/api/v1/companies/${compBuyerId}/status`,
+        headers: {},
+        query: {},
+        params: {},
+        body: { status: 'ACTIVE', reason: 'Contrôle terminé sans anomalie' },
+        correlationId: 'lot12-company-status-reactivate',
+        ipAddress: '127.0.0.1',
+        user: companyAdmin,
+      });
+      assert.strictEqual(reactivateCompany.statusCode, 200);
 
       console.log('✓ [LOT12-06] Collaboration positive intra-organisation (Client & Fournisseur, y compris /documents/*) et blocage inter-org 403 validés.');
     }
@@ -2217,7 +3171,7 @@ async function runLot12Tests() {
           lines: [
             {
               sku: prodA.sku,
-              description: { fr: 'BL Sans Transporteur', en: 'Unassigned DN', ar: 'إشعار تسليم' },
+              description: { fr: 'BL Sans Transporteur', en: 'Unassigned DN', ar: 'إشعار تسليم', es: 'unassigned dn' },
               quantity: 1,
               unit: 'UNIT',
               unitPrice: '500.00',
@@ -2246,7 +3200,7 @@ async function runLot12Tests() {
           lines: [
             {
               sku: prodA.sku,
-              description: { fr: 'BL Assigné Carrier A', en: 'Assigned DN', ar: 'إشعار تسليم' },
+              description: { fr: 'BL Assigné Carrier A', en: 'Assigned DN', ar: 'إشعار تسليم', es: 'assigned dn' },
               quantity: 1,
               unit: 'UNIT',
               unitPrice: '500.00',
@@ -2330,7 +3284,7 @@ async function runLot12Tests() {
           lines: [
             {
               sku: prodA.sku,
-              description: { fr: 'CMR Piraté', en: 'Hijacked CMR', ar: 'شحن' },
+              description: { fr: 'CMR Piraté', en: 'Hijacked CMR', ar: 'شحن', es: 'hijacked cmr' },
               quantity: 1,
               unit: 'UNIT',
               unitPrice: '100.00',
@@ -2391,7 +3345,7 @@ async function runLot12Tests() {
             lines: [
               {
                 sku: 'SKU-RBAC-01',
-                description: { fr: 'Test', en: 'Test', ar: 'اختبار' },
+                description: { fr: 'Test', en: 'Test', ar: 'اختبار', es: 'test' },
                 quantity: 1,
                 unit: 'UNIT',
                 unitPrice: '100.00',
@@ -2417,7 +3371,7 @@ async function runLot12Tests() {
           jurisdiction: 'FR_UE',
           issuer: { companyName: carrierA.user.companyName, address: 'Tanger', country: 'MA' },
           recipient: { companyName: buyerA.user.companyName, address: 'Casablanca', country: 'MA' },
-          lines: [{ sku: 'SKU-1', description: { fr: 'A', en: 'A', ar: 'أ' }, quantity: 1, unit: 'UNIT', unitPrice: '50.00' }],
+          lines: [{ sku: 'SKU-1', description: { fr: 'A', en: 'A', ar: 'أ', es: 'a' }, quantity: 1, unit: 'UNIT', unitPrice: '50.00' }],
         },
         correlationId: 'lot12-it2-carrier-quote-403',
         ipAddress: '127.0.0.1',
@@ -2438,7 +3392,7 @@ async function runLot12Tests() {
           trackingNumber: shipmentA.trackingNumber,
           issuer: { companyName: carrierA.user.companyName, address: 'Tanger', country: 'MA' },
           recipient: { companyName: buyerA.user.companyName, address: 'Casablanca', country: 'MA' },
-          lines: [{ sku: 'SKU-CMR-1', description: { fr: 'Fret', en: 'Freight', ar: 'شحن' }, quantity: 1, unit: 'PALLET', unitPrice: '250.00' }],
+          lines: [{ sku: 'SKU-CMR-1', description: { fr: 'Fret', en: 'Freight', ar: 'شحن', es: 'freight' }, quantity: 1, unit: 'PALLET', unitPrice: '250.00' }],
         },
         correlationId: 'lot12-it2-carrier-cmr-ok',
         ipAddress: '127.0.0.1',
@@ -2456,7 +3410,7 @@ async function runLot12Tests() {
             documentType: 'COMMERCIAL_INVOICE',
             jurisdiction: 'FR_UE',
             issuer: { companyName: supplierA.user.companyName, address: 'Hamburg', country: 'DE' },
-            lines: [{ sku: 'SKU-1', description: { fr: 'A', en: 'A', ar: 'أ' }, quantity: 1, unit: 'UNIT', unitPrice: '10.00' }],
+            lines: [{ sku: 'SKU-1', description: { fr: 'A', en: 'A', ar: 'أ', es: 'a' }, quantity: 1, unit: 'UNIT', unitPrice: '10.00' }],
           },
         ],
         [
@@ -2466,7 +3420,7 @@ async function runLot12Tests() {
             jurisdiction: 'FR_UE',
             issuer: { companyName: supplierA.user.companyName, address: 'Hamburg', country: 'DE' },
             recipient: { companyName: buyerA.user.companyName, address: 'Casa', country: 'MA' },
-            lines: [{ sku: 'SKU-1', description: { fr: 'A', en: 'A', ar: 'أ' }, quantity: 1, unit: 'UNIT', unitPrice: 'NOT_A_NUMBER' }],
+            lines: [{ sku: 'SKU-1', description: { fr: 'A', en: 'A', ar: 'أ', es: 'a' }, quantity: 1, unit: 'UNIT', unitPrice: 'NOT_A_NUMBER' }],
           },
         ],
         [
@@ -2476,7 +3430,7 @@ async function runLot12Tests() {
             jurisdiction: 'FR_UE',
             issuer: { companyName: supplierA.user.companyName, address: 'Hamburg', country: 'DE' },
             recipient: { companyName: buyerA.user.companyName, address: 'Casa', country: 'MA' },
-            lines: [{ sku: 'SKU-1', description: { fr: 'A', en: 'A', ar: 'أ' }, quantity: 1, unit: 'UNIT', unitPrice: '10.00', taxRatePct: 'BAD_TAX' }],
+            lines: [{ sku: 'SKU-1', description: { fr: 'A', en: 'A', ar: 'أ', es: 'a' }, quantity: 1, unit: 'UNIT', unitPrice: '10.00', taxRatePct: 'BAD_TAX' }],
           },
         ],
       ] as const) {

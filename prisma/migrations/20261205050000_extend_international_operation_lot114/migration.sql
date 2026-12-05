@@ -1,0 +1,10 @@
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "departureAddress" TEXT;
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "destinationAddress" TEXT;
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "goodsDescription" TEXT;
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "quantity" DECIMAL(18,4);
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "unit" TEXT;
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "declaredCommercialValue" DECIMAL(18,4);
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "currency" TEXT;
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "plannedDate" TIMESTAMP(3);
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "transporterId" TEXT;
+ALTER TABLE "InternationalOperation" ADD COLUMN IF NOT EXISTS "responsibleUserId" TEXT;

@@ -50,11 +50,13 @@ export function createTranslationTestInitialDatabase(): DatabaseStateSnapshot {
         fr: 'Unité Frigorifique Médicale Industrielle ATP/GDP',
         en: 'Industrial Medical Refrigeration Unit ATP/GDP',
         ar: 'وحدة تبريد صناعية معتمدة للمختبرات الطبية',
+        es: 'industrial medical refrigeration unit atp/gdp',
       },
       description: {
         fr: 'Système frigorifique haute précision certifié CE avec sonde télémétrique',
         en: 'High-precision CE-certified refrigeration system with telemetric probe',
         ar: 'نظام تبريد عالي الدقة مع مجس تتبع عن بعد معتمد دوليا',
+        es: 'high-precision ce-certified refrigeration system with telemetric probe',
       },
       unitPrice: '4500.00',
       currency: 'EUR',

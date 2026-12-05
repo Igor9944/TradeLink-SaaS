@@ -4,7 +4,7 @@
 // 1. Expéditions & Colisage détaillé (palettes, cartons, conteneurs, ADR, ATP)
 // 2. Affectation, réaffectation avec motif et suivi transporteurs
 // 3. Machine d'états déterministe à 10 statuts (blocage des sauts illégaux)
-// 4. Cartographie, télémétrie GPS, calcul dynamique d'ETA & alerte chaîne du froid
+// 4. Suivi événementiel sans GPS ni géolocalisation continue
 // 5. Preuve de livraison (POD) certifiée et scellée cryptographiquement SHA-256
 // 6. Gestion complète des incidents logistiques (déclaration, photos, résolution)
 // 7. Cloisonnement strict RBAC Anti-IDOR (Client, Fournisseur, Transporteur, Admin)
@@ -20,10 +20,7 @@ import {
 import { computeCurrentTotpCode } from '../../services/securityCrypto';
 import { loginWithMfa } from './helpers/authTestHelper';
 import { OrderRecord, ShipmentPackageDetail, ShipmentAddressDetail, UserRoleCode } from '../../types';
-import {
-  calculateHaversineDistanceKm,
-  LogisticsEngine,
-} from '../../services/logisticsEngine';
+import { LogisticsEngine } from '../../services/logisticsEngine';
 
 function assert(condition: boolean, message: string) {
   if (!condition) {
@@ -450,63 +447,41 @@ export function runAdvancedLogisticsTests(): { passed: number; results: string[]
   results.push('✓ [LOG-ADV-03] Machine d’états déterministe à 10 statuts contrôlée et séquence ordonnée validées');
 
   // ==========================================================================
-  // [LOG-ADV-04] Cartographie, Télémétrie GPS, ETA dynamique & Chaîne du Froid (Prompt 13 §4)
+  // [LOG-ADV-04] Suivi événementiel sans GPS ni géolocalisation continue
   // ==========================================================================
-  // 1. Calcul géodésique Haversine (Casablanca -> Paris Rungis)
-  const distanceKm = calculateHaversineDistanceKm(33.6333, -7.4833, 48.7497, 2.3556);
-  assert(distanceKm > 1800 && distanceKm < 2100, `Distance Haversine cohérente : ${distanceKm} km`);
-
-  // 2. Calcul dynamique d'ETA par le moteur
-  const etaCalc = LogisticsEngine.calculateEstimatedTimeOfArrival({
-    originLat: 33.6333,
-    originLon: -7.4833,
-    destLat: 48.7497,
-    destLon: 2.3556,
-    speedKmh: 75,
-    transportMode: 'ROAD',
-    requiresCustomsClearance: true,
-  });
-  assert(etaCalc.remainingDistanceKm > 2000, 'Distance routière avec coefficient de détour > 2000 km');
-  assert(etaCalc.remainingHours > 40, 'Temps de parcours avec pauses réglementaires RSE et douane > 40 heures');
-  assert(etaCalc.estimatedArrivalIso.length > 10, 'Date ISO d’arrivée calculée');
-
-  // 3. Émission d'une balise GPS télématique normale
-  const gps1Res = makeReq({
+  const gpsRouteRes = makeReq({
     method: 'POST',
     path: `/api/v1/logistics/shipments/${createdShipment.id}/gps`,
     user: carrierUser,
-    body: {
-      latitude: 35.8856,
-      longitude: -5.5019,
-      speedKmh: 82,
-      ambientTempCelsius: -19.4,
-      batteryLevelPct: 98,
-      addressDescription: 'Autoroute A1, Approche Terminal Tanger Med',
-    },
+    body: { latitude: 35.8856, longitude: -5.5019 },
   });
-  assert(gps1Res.statusCode === 201, 'Balise GPS enregistrée avec succès');
-  assert(gps1Res.body.data.temperatureAnomalyDetected === false, 'Température -19.4°C conforme à la consigne ATP FRC');
-  assert(gps1Res.body.data.shipment.currentGpsLocation.latitude === 35.8856, 'Dernière position GPS mise à jour');
-
-  // 4. Émission d'une balise avec anomalie de chaîne du froid (-8.5°C au lieu de -18°C)
-  const gpsAnomalyRes = makeReq({
-    method: 'POST',
-    path: `/api/v1/logistics/shipments/${createdShipment.id}/gps`,
+  assert(gpsRouteRes.statusCode === 404, 'La route GPS n’est pas exposée par le module de suivi événementiel');
+  const eventTrackingRes = makeReq({
+    method: 'GET',
+    path: `/api/v1/logistics/shipments/${createdShipment.id}/tracking`,
     user: carrierUser,
-    body: {
-      latitude: 36.1333,
-      longitude: -5.45,
-      speedKmh: 65,
-      ambientTempCelsius: -8.5, // Trop chaud pour du surgelé FRC (-18°C max tolérance -12°C)
-      batteryLevelPct: 84,
-      addressDescription: 'Terminal Algésiras Port Cargo',
-    },
   });
-  assert(gpsAnomalyRes.statusCode === 201, 'Balise anomalie enregistrée');
-  assert(gpsAnomalyRes.body.data.temperatureAnomalyDetected === true, 'Détection automatique d’anomalie chaîne du froid');
-  assert(gpsAnomalyRes.body.data.shipment.gpsHistory.length === 2, 'Historique des relevés GPS enrichi');
+  assert(eventTrackingRes.statusCode === 200, 'Le suivi événementiel reste accessible au transporteur affecté');
+  assert(Array.isArray(eventTrackingRes.body.data.events), 'Les événements horodatés sont renvoyés');
+  assert(!('waypoints' in eventTrackingRes.body.data), 'Aucun waypoint géographique n’est renvoyé');
+  assert(
+    !('currentGpsLocation' in eventTrackingRes.body.data.shipment) &&
+      !('gpsHistory' in eventTrackingRes.body.data.shipment),
+    'La réponse de suivi n’expose aucun historique ou position GPS'
+  );
+  const pickupDetails = eventTrackingRes.body.data.shipment.pickupAddressDetails;
+  const deliveryDetails = eventTrackingRes.body.data.shipment.deliveryAddressDetails;
+  assert(
+    (!pickupDetails ||
+      (!Object.prototype.hasOwnProperty.call(pickupDetails, 'latitude') &&
+        !Object.prototype.hasOwnProperty.call(pickupDetails, 'longitude'))) &&
+      (!deliveryDetails ||
+        (!Object.prototype.hasOwnProperty.call(deliveryDetails, 'latitude') &&
+          !Object.prototype.hasOwnProperty.call(deliveryDetails, 'longitude'))),
+    'Le suivi ne divulgue pas les coordonnées des adresses'
+  );
   passed++;
-  results.push('✓ [LOG-ADV-04] Cartographie, télémétrie GPS, calcul dynamique d’ETA et alerte chaîne du froid validés');
+  results.push('✓ [LOG-ADV-04] Suivi événementiel sans GPS ni géolocalisation continue validé');
 
   // ==========================================================================
   // [LOG-ADV-05] Preuve de Livraison (POD) Scellée Cryptographiquement SHA-256 (Prompt 13 §5)
@@ -552,6 +527,13 @@ export function runAdvancedLogisticsTests(): { passed: number; results: string[]
   const podResult = validPodRes.body.data;
   assert(podResult.updatedShipment.status === 'DELIVERED', 'Statut expédition = DELIVERED');
   assert(podResult.updatedShipment.podSigned === true, 'Drapeau podSigned = true');
+  assert(
+    !Object.prototype.hasOwnProperty.call(podResult.podCertifiedRecord, 'deliveryLatitude') &&
+      !Object.prototype.hasOwnProperty.call(podResult.podCertifiedRecord, 'deliveryLongitude') &&
+      !Object.prototype.hasOwnProperty.call(podResult.updatedShipment.podData, 'deliveryLatitude') &&
+      !Object.prototype.hasOwnProperty.call(podResult.updatedShipment.podData, 'deliveryLongitude'),
+    'La POD n’accepte ni ne conserve de coordonnées géographiques'
+  );
   assert(
     podResult.podCertifiedRecord.certificationSha256.startsWith('POD-SHA256-'),
     'Sceau cryptographique SHA-256 généré pour la POD'
@@ -636,6 +618,7 @@ export function runAdvancedLogisticsTests(): { passed: number; results: string[]
   const incident = reportIncRes.body.data;
   assert(incident.status === 'OPEN', 'Statut incident initial = OPEN');
   assert(incident.severity === 'CRITICAL', 'Gravité = CRITICAL');
+  assert(!Object.prototype.hasOwnProperty.call(incident, 'gpsLocation'), 'Les coordonnées d’incident ne sont pas conservées');
   assert(incident.notificationsSent.length >= 3, 'Notifications automatiques adressées au client, transporteur et admin');
 
   // Vérifier que le statut de l'expédition est automatiquement passé à INCIDENT

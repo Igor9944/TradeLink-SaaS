@@ -268,7 +268,25 @@ export async function runPerformanceBenchSuite() {
   // BENCH 8 : En-têtes HTTP de Caching & Sécurité OWASP
   // --------------------------------------------------------------------------
   console.log('BENCH 8 : En-têtes HTTP de Caching (Cache-Control) & Sécurité OWASP...');
-  const cacheRes = app.handleRequest({
+  const publicCacheRes = app.handleRequest({
+    method: 'GET',
+    path: '/api/v1/products',
+    headers: {},
+    query: { limit: '10' },
+    params: {},
+    body: {},
+    correlationId: `corr-cache-${Date.now()}`,
+    ipAddress: '127.0.0.1',
+  });
+  assert(
+    Boolean(publicCacheRes.headers['Cache-Control']?.includes('public, max-age=60')),
+    'Cache-Control public réservé au catalogue non authentifié'
+  );
+  assert(
+    publicCacheRes.headers['Vary'] === 'Authorization, Cookie',
+    'Vary protège le cache public du catalogue'
+  );
+  const privateCacheRes = app.handleRequest({
     method: 'GET',
     path: '/api/v1/products',
     headers: {},
@@ -276,13 +294,16 @@ export async function runPerformanceBenchSuite() {
     params: {},
     body: {},
     user: benchUser,
-    correlationId: `corr-cache-${Date.now()}`,
+    correlationId: `corr-private-cache-${Date.now()}`,
     ipAddress: '127.0.0.1',
   });
-  assert(Boolean(cacheRes.headers['Cache-Control']?.includes('public, max-age=60')), 'Cache-Control présent pour GET');
-  assert(cacheRes.headers['X-Content-Type-Options'] === 'nosniff', 'X-Content-Type-Options nosniff validé');
-  assert(cacheRes.headers['X-Frame-Options'] === 'DENY', 'X-Frame-Options DENY validé');
-  assert(Boolean(cacheRes.headers['Strict-Transport-Security']?.includes('max-age=63072000')), 'HSTS strict validé');
+  assert(
+    privateCacheRes.headers['Cache-Control'] === 'private, no-store, no-cache, must-revalidate',
+    'Les réponses GET authentifiées sont privées et non mises en cache'
+  );
+  assert(publicCacheRes.headers['X-Content-Type-Options'] === 'nosniff', 'X-Content-Type-Options nosniff validé');
+  assert(publicCacheRes.headers['X-Frame-Options'] === 'DENY', 'X-Frame-Options DENY validé');
+  assert(Boolean(publicCacheRes.headers['Strict-Transport-Security']?.includes('max-age=63072000')), 'HSTS strict validé');
   console.log('  -> [PASS] En-têtes de Caching et de protection OWASP validés avec succès.\n');
   passed++;
 
