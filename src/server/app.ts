@@ -587,6 +587,8 @@ export function createApp(options: AppOptions = {}): Application {
     try {
       // Routes nécessitant des appels réseau async (Google Cloud, Gemini, Prisma)
       const asyncRoutePrefixes = [
+        '/api/v1/public/',
+        '/api/v1/admin/institutional/',
         '/api/v1/auth/',
         '/api/v1/admin/accounts/',
         '/api/v1/translation/text',

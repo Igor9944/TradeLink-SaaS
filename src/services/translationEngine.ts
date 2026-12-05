@@ -23,7 +23,7 @@ import {
 import { TradeGlossaryManager } from './tradeGlossary';
 import { generateSha256Hash, getSecureRandomAlphanumeric } from './securityCrypto';
 // geminiAiService conservé pour compatibilité avec le code existant
-import { geminiAiService } from './geminiAiService';
+import { geminiAiService as _geminiAiService } from './geminiAiService';
 
 // Référence optionnelle vers le service de métriques hybrides (V6.2)
 // Initialisée par setHybridMetricsProvider() pour éviter les imports circulaires

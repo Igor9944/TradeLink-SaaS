@@ -111,6 +111,17 @@ export const catalogApi = {
     return requestData(`/api/v1/catalog/products/${encodeURIComponent(id)}/history`);
   },
 
+  getCategoryHistory(id: string): Promise<AuditLogRecord[]> {
+    return requestData(`/api/v1/catalog/categories/${encodeURIComponent(id)}/history`);
+  },
+
+  renewProduct(id: string, expiresAt?: string): Promise<ProductItem> {
+    return requestData(`/api/v1/catalog/products/${encodeURIComponent(id)}/renew`, {
+      method: 'PUT',
+      body: jsonBody(expiresAt ? { expiresAt } : {}),
+    });
+  },
+
   createProduct(payload: Partial<ProductItem>): Promise<ProductItem> {
     return requestData('/api/v1/catalog/products', { method: 'POST', body: jsonBody(payload) });
   },
@@ -205,6 +216,78 @@ export const catalogApi = {
 
   listFavorites(): Promise<ProductItem[]> {
     return requestData('/api/v1/catalog/favorites');
+  },
+};
+
+export const supplierStorefrontApi = {
+  listPublicSuppliers(params?: {
+    search?: string;
+    country?: string;
+    sector?: string;
+    verifiedOnly?: boolean;
+    page?: number;
+    limit?: number;
+  }): Promise<{
+    suppliers: import('../types').SupplierPublicProfileSummary[];
+    total: number;
+    page: number;
+    totalPages: number;
+    countries: string[];
+    sectors: string[];
+  }> {
+    const query = new URLSearchParams();
+    if (params?.search) query.set('search', params.search);
+    if (params?.country) query.set('country', params.country);
+    if (params?.sector) query.set('sector', params.sector);
+    if (params?.verifiedOnly) query.set('verifiedOnly', 'true');
+    if (params?.page) query.set('page', String(params.page));
+    if (params?.limit) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return requestData(`/api/v1/public/suppliers${qs ? `?${qs}` : ''}`);
+  },
+
+  getPublicSupplier(idOrSlug: string): Promise<{
+    supplier: import('../types').SupplierPublicProfileSummary;
+    offers: ProductItem[];
+  }> {
+    return requestData(`/api/v1/public/suppliers/${encodeURIComponent(idOrSlug)}`);
+  },
+
+  getOwnStorefront(): Promise<import('../types').SupplierStorefrontRecord> {
+    return requestData('/api/v1/supplier/storefront');
+  },
+
+  updateOwnStorefront(
+    payload: Partial<import('../types').SupplierStorefrontRecord>
+  ): Promise<import('../types').SupplierStorefrontRecord> {
+    return requestData('/api/v1/supplier/storefront', {
+      method: 'PUT',
+      body: jsonBody(payload),
+    });
+  },
+
+  getDashboardSummary(): Promise<import('../types').SupplierDashboardSummary> {
+    return requestData('/api/v1/supplier/dashboard-summary');
+  },
+};
+
+export const globalSearchApi = {
+  autocomplete(q: string, limit = 8): Promise<import('../types').AutocompleteSuggestion[]> {
+    const query = new URLSearchParams({ q, limit: String(limit) });
+    return requestData(`/api/v1/search/autocomplete?${query.toString()}`);
+  },
+
+  search(params: {
+    q: string;
+    domain?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<import('../types').GlobalSearchResponse> {
+    const query = new URLSearchParams({ q: params.q });
+    if (params.domain) query.set('domain', params.domain);
+    if (params.page) query.set('page', String(params.page));
+    if (params.limit) query.set('limit', String(params.limit));
+    return requestData(`/api/v1/search?${query.toString()}`);
   },
 };
 

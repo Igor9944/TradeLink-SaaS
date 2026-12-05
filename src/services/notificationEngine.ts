@@ -633,7 +633,7 @@ export class CentralNotificationDispatcher {
       notification,
       preferences,
       recipientEmail,
-      recipientPhone,
+      recipientPhone: _recipientPhone,
       recipientName,
       currentTime = new Date(),
     } = params;
@@ -799,7 +799,7 @@ export class CentralNotificationDispatcher {
       notification,
       preferences,
       recipientEmail,
-      recipientPhone,
+      recipientPhone: _recipientPhone,
       recipientName,
       currentTime = new Date(),
     } = params;

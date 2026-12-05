@@ -138,6 +138,11 @@ import {
   MessageAttachment,
   ProductCategoryRecord,
   Locale,
+  ProductStatus,
+  CatalogProductType,
+  SupplierStorefrontRecord,
+  SupplierPublicProfileSummary,
+  SupplierDashboardSummary,
   StockMovementRecord,
   StockReservationRecord,
   PhysicalInventorySession,
@@ -245,6 +250,13 @@ import {
   defaultIdempotencyStore,
 } from '../../services/commercialEngine';
 import {
+  BiAnalyticsEngine,
+  BiPeriod,
+  BiCustomReport,
+  BiOverviewBundle,
+  BiActorScope,
+} from '../../services/biAnalyticsEngine';
+import {
   LogisticsEngine,
   LogisticsMissionRecord,
   ProofOfDeliveryData,
@@ -299,6 +311,25 @@ import {
   MessagingAttachmentObjectStore,
   MessagingAttachmentStorageError,
 } from '../../services/integrations/messagingAttachmentStorage.service';
+import type {
+  OfficialLocale,
+  InstitutionalPageSlug,
+  InstitutionalPageStatus,
+  PublicEditorialPageRecord,
+  PublicContactSubject,
+  PublicContactStatus,
+  PublicContactInquiryRecord,
+} from '../../types';
+import {
+  buildDefaultInstitutionalPages,
+  INSTITUTIONAL_PAGE_SLUGS,
+} from './institutionalDefaults';
+import {
+  parseWithZod,
+  PublicContactInquiryCreateZodSchema,
+  PublicContactInquiryUpdateZodSchema,
+  PublicEditorialPageUpdateZodSchema,
+} from '../validators/schema.validator';
 
 export interface RegisteredAccountRecord {
   userId: string;
@@ -345,6 +376,11 @@ export interface RegisteredAccountRecord {
   themePreference?: 'system' | 'light' | 'dark';
   companyId?: string;
   organizationId?: string;
+  accountProfileType?: 'B2B' | 'INDIVIDUAL';
+  transportLicenseNumber?: string;
+  fleetSize?: number;
+  serviceZones?: string[];
+  vehicleTypes?: string[];
 }
 
 const ONBOARDING_BUSINESS_ROLES = new Set<UserRoleCode>([
@@ -1037,6 +1073,11 @@ export class TradeLinkDomainServices {
     website?: string;
     commercialDescription?: string;
     requestedRole?: string;
+    accountProfileType?: 'B2B' | 'INDIVIDUAL';
+    transportLicenseNumber?: string;
+    fleetSize?: number;
+    serviceZones?: string[];
+    vehicleTypes?: string[];
     termsAccepted?: boolean;
     privacyAccepted?: boolean;
     correlationId: string;
@@ -1181,6 +1222,11 @@ export class TradeLinkDomainServices {
       failedLoginAttempts: 0,
       companyId: orgId,
       organizationId: orgId,
+      accountProfileType: params.accountProfileType,
+      transportLicenseNumber: params.transportLicenseNumber?.trim(),
+      fleetSize: params.fleetSize,
+      serviceZones: params.serviceZones,
+      vehicleTypes: params.vehicleTypes,
       termsAcceptedAt: nowIso,
       termsVersion,
       privacyAcceptedAt: nowIso,
@@ -12997,10 +13043,54 @@ export class TradeLinkDomainServices {
     );
   }
 
+  public syncExpiredCatalogProducts(
+    correlationId = 'cid-catalog-expiry',
+    ipAddress = 'SYSTEM'
+  ): ProductItem[] {
+    const engine = this.createScopedCatalogEngine();
+    const expiredProducts = engine.syncExpiredProducts();
+    for (const expired of expiredProducts) {
+      this.persistCatalogProduct(expired);
+      this.repo.executeTransaction((tx) => {
+        tx.auditLogs.unshift({
+          id: `audit-catalog-exp-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+          timestamp: new Date().toISOString(),
+          actorName: 'SYSTEM_CATALOG_EXPIRY',
+          actorRole: 'ADMIN',
+          actorType: 'SYSTEM',
+          organizationId: expired.organizationId,
+          action: 'CATALOG_PRODUCT_EXPIRED',
+          targetType: 'CATALOG_PRODUCT',
+          targetId: expired.id,
+          result: 'SUCCESS',
+          correlationId,
+          ipAddress,
+          category: 'MARKETPLACE',
+          severity: 'INFO',
+          details: `Offre ${expired.sku} passée automatiquement au statut EXPIRED après échéance (${expired.expiresAt}).`,
+          beforeState: { status: 'PUBLISHED', isPublished: true },
+          afterState: { status: 'EXPIRED', isPublished: false },
+        });
+      });
+      this.persistNotificationAsync({
+        userId: expired.supplierId,
+        category: 'COMMERCIAL',
+        priority: 'MEDIUM',
+        title: `Offre expirée : ${expired.sku}`,
+        message: `Votre offre ${expired.name.fr || expired.sku} a expiré et n’est plus visible publiquement. Vous pouvez la renouveler depuis votre espace fournisseur.`,
+        actionUrl: `/fournisseur/catalogue`,
+        channels: ['IN_APP'],
+        dedupeKey: `catalog-product-expired:${expired.id}`,
+      });
+    }
+    return expiredProducts;
+  }
+
   public searchCatalogProductsService(
     criteria: CatalogFilterCriteria,
     actor?: ServerRequestContext['user']
   ): CatalogSearchResult {
+    this.syncExpiredCatalogProducts();
     return this.createScopedCatalogEngine().searchProducts(
       criteria,
       actor?.role || 'CLIENT',
@@ -13012,6 +13102,7 @@ export class TradeLinkDomainServices {
     id: string,
     actor?: ServerRequestContext['user']
   ): ProductItem {
+    this.syncExpiredCatalogProducts();
     const product = this.createScopedCatalogEngine().getProductById(id);
     if (!product) {
       throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
@@ -13508,6 +13599,445 @@ export class TradeLinkDomainServices {
       .filter((entry) => entry.targetType === 'CATALOG_PRODUCT' && entry.targetId === id)
       .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
       .map((entry) => structuredClone(entry));
+  }
+
+  public renewCatalogProductService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string,
+    newExpiresAt?: string,
+    correlationId = 'cid-catalog',
+    ipAddress = 'NOT_COLLECTED'
+  ): ProductItem {
+    const engine = this.createScopedCatalogEngine();
+    const before = engine.getProductById(id);
+    if (!before) throw new AppError(404, 'PRODUCT_NOT_FOUND', `Produit "${id}" introuvable.`);
+    try {
+      const renewed = engine.renewProduct(id, actor.id, actor.role, newExpiresAt);
+      this.persistCatalogProduct(renewed);
+      this.recordCatalogAudit({
+        actor,
+        action: 'CATALOG_PRODUCT_RENEWED',
+        targetType: 'CATALOG_PRODUCT',
+        targetId: id,
+        details: `Offre ${renewed.sku} renouvelée jusqu’au ${renewed.expiresAt} (statut : ${renewed.status}).`,
+        correlationId,
+        ipAddress,
+        beforeState: { status: before.status, expiresAt: before.expiresAt },
+        afterState: { status: renewed.status, expiresAt: renewed.expiresAt },
+      });
+      return renewed;
+    } catch (err: unknown) {
+      if (err instanceof AppError) throw err;
+      const statusCode = err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      const message = err instanceof Error ? err.message : 'PRODUCT_RENEWAL_FAILED';
+      throw new AppError(statusCode, message, message);
+    }
+  }
+
+  public getCatalogCategoryHistoryService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    categoryId: string
+  ): AuditLogRecord[] {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_CATEGORY_MANAGEMENT', 'Seul un Administrateur peut consulter l’historique d’une catégorie.');
+    }
+    const category = this.repo.getCatalogCategoryById(categoryId);
+    if (!category) throw new AppError(404, 'CATEGORY_NOT_FOUND', `Catégorie "${categoryId}" introuvable.`);
+    return this.repo.getSnapshot().auditLogs
+      .filter((entry) => entry.targetType === 'CATALOG_CATEGORY' && entry.targetId === categoryId)
+      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+      .map((entry) => structuredClone(entry));
+  }
+
+  // ============================================================================
+  // MODULE 006 — VITRINES & PROFILS FOURNISSEURS PUBLICS / B2B + KPI VENDEUR
+  // ============================================================================
+
+  private slugifySupplierName(name: string, id: string): string {
+    const base = name
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return base || id;
+  }
+
+  private isSupplierKycVerified(account: RegisteredAccountRecord): boolean {
+    if (account.kycStatus === 'VALIDATED') return true;
+    const dossier = this.repo.getSnapshot().kycDossiers.find((d) => d.userId === account.userId);
+    return dossier?.status === 'VALIDATED' || dossier?.status === 'VALIDE';
+  }
+
+  private getPublishedSupplierOffers(supplierId: string): ProductItem[] {
+    this.syncExpiredCatalogProducts();
+    const now = Date.now();
+    const snapshot = this.repo.getSnapshot();
+    const categoriesById = new Map(this.repo.listCatalogCategories(true).map((c) => [c.id, c]));
+    return snapshot.products
+      .filter((p) => {
+        if (p.deletedAt || p.supplierId !== supplierId) return false;
+        const st = p.status || (p.isPublished ? 'PUBLISHED' : 'DRAFT');
+        if (st !== 'PUBLISHED' || p.isPublished === false || p.visibility === 'PRIVATE') return false;
+        if (p.expiresAt && Date.parse(p.expiresAt) <= now) return false;
+        if (p.categoryId && categoriesById.get(p.categoryId)?.isActive === false) return false;
+        if (p.subcategoryId && categoriesById.get(p.subcategoryId)?.isActive === false) return false;
+        return true;
+      })
+      .map((p) => structuredClone(p));
+  }
+
+  private buildDefaultStorefrontForAccount(account: RegisteredAccountRecord): SupplierStorefrontRecord {
+    const company = this.companyEngine.findCompanyByUserId(account.userId, account.email);
+    const slug = this.slugifySupplierName(account.companyName || account.fullName, account.userId);
+    const isSeedEuroTech = account.userId === 'usr-supp-01';
+    return {
+      supplierId: account.userId,
+      organizationId: account.organizationId || account.companyId || company?.id,
+      companyName: account.companyName || company?.companyName || account.fullName,
+      slug,
+      country: account.country || company?.country || 'DE',
+      city: account.city || (isSeedEuroTech ? 'Hamburg' : undefined),
+      sector: account.sector || company?.sector || (isSeedEuroTech ? 'Équipements industriels & Chaîne du froid' : undefined),
+      website: account.website,
+      headline: {
+        fr: isSeedEuroTech
+          ? 'Fournisseur industriel & solutions chaîne du froid certifiées UE'
+          : `Partenaire fournisseur B2B — ${account.companyName || account.fullName}`,
+        en: isSeedEuroTech
+          ? 'Industrial equipment & EU-certified cold-chain solutions'
+          : `B2B supplier partner — ${account.companyName || account.fullName}`,
+        ar: isSeedEuroTech
+          ? 'مورد معدات صناعية وحلول سلسلة التبريد المعتمدة أوروبياً'
+          : `شريك مورد للأعمال — ${account.companyName || account.fullName}`,
+      },
+      description: {
+        fr:
+          account.commercialDescription ||
+          `Vitrine professionnelle TradeLink de ${account.companyName || account.fullName}. Offres vérifiées avec conditions commerciales B2B et expéditions tracées.`,
+        en:
+          account.commercialDescription ||
+          `TradeLink B2B storefront of ${account.companyName || account.fullName}. Verified offers with structured commercial terms and tracked logistics.`,
+        ar:
+          account.commercialDescription ||
+          `واجهة الأعمال الرسمية لشركة ${account.companyName || account.fullName} على منصة تريدلينك مع شروط تجارية موثقة وشحن متتبع.`,
+      },
+      certifications: isSeedEuroTech ? ['ISO 9001', 'CE', 'ATP Cold Chain'] : [],
+      defaultIncoterms: ['DAP', 'CIF', 'FOB'],
+      paymentTerms: 'Escrow B2B / Virement SEPA / LC 30j',
+      minOrderAmount: '1000 EUR',
+      leadTimeRangeDays: '3 - 10 jours',
+      languages: ['fr', 'en'],
+      updatedAt: account.createdAt,
+    };
+  }
+
+  private buildSupplierPublicSummary(account: RegisteredAccountRecord): SupplierPublicProfileSummary {
+    const saved = this.repo.getSupplierStorefront(account.userId);
+    const base = saved || this.buildDefaultStorefrontForAccount(account);
+    const offers = this.getPublishedSupplierOffers(account.userId);
+    const categories = Array.from(new Set(offers.map((o) => o.category).filter(Boolean)));
+    const productTypes = Array.from(
+      new Set(offers.map((o) => (o.productType || 'PRODUCT') as CatalogProductType))
+    );
+    const incotermsFromOffers = Array.from(new Set(offers.map((o) => o.incoterm).filter(Boolean)));
+    return {
+      supplierId: account.userId,
+      organizationId: base.organizationId,
+      companyName: base.companyName,
+      slug: base.slug,
+      country: base.country,
+      city: base.city,
+      sector: base.sector,
+      website: base.website,
+      verifiedKyc: this.isSupplierKycVerified(account),
+      headline: base.headline,
+      description: base.description,
+      certifications: base.certifications,
+      defaultIncoterms: base.defaultIncoterms.length > 0 ? base.defaultIncoterms : incotermsFromOffers,
+      paymentTerms: base.paymentTerms,
+      minOrderAmount: base.minOrderAmount,
+      leadTimeRangeDays: base.leadTimeRangeDays,
+      languages: base.languages,
+      publishedOffersCount: offers.length,
+      productTypes,
+      categories,
+      updatedAt: base.updatedAt,
+    };
+  }
+
+  public listPublicSuppliersService(filters?: {
+    search?: string;
+    country?: string;
+    sector?: string;
+    verifiedOnly?: boolean;
+    page?: number;
+    limit?: number;
+  }): {
+    suppliers: SupplierPublicProfileSummary[];
+    total: number;
+    page: number;
+    totalPages: number;
+    countries: string[];
+    sectors: string[];
+  } {
+    const activeAccounts = Array.from(this.accountsByEmail.values()).filter(
+      (acc) =>
+        acc.role === 'FOURNISSEUR' &&
+        !acc.isSuspended &&
+        !acc.isDeactivated &&
+        !acc.deletedAt
+    );
+    let summaries = activeAccounts.map((acc) => this.buildSupplierPublicSummary(acc));
+
+    const countries = Array.from(new Set(summaries.map((s) => s.country).filter(Boolean))).sort();
+    const sectors = Array.from(new Set(summaries.map((s) => s.sector).filter((v): v is string => Boolean(v)))).sort();
+
+    if (filters?.verifiedOnly) {
+      summaries = summaries.filter((s) => s.verifiedKyc);
+    }
+    if (filters?.country?.trim()) {
+      const c = filters.country.trim().toLowerCase();
+      summaries = summaries.filter((s) => s.country.toLowerCase() === c);
+    }
+    if (filters?.sector?.trim()) {
+      const sec = filters.sector.trim().toLowerCase();
+      summaries = summaries.filter((s) => (s.sector || '').toLowerCase().includes(sec));
+    }
+    if (filters?.search?.trim()) {
+      const q = filters.search.trim().toLowerCase();
+      summaries = summaries.filter(
+        (s) =>
+          s.companyName.toLowerCase().includes(q) ||
+          (s.sector || '').toLowerCase().includes(q) ||
+          s.country.toLowerCase().includes(q) ||
+          s.headline.fr.toLowerCase().includes(q) ||
+          s.headline.en.toLowerCase().includes(q) ||
+          s.headline.ar.toLowerCase().includes(q) ||
+          s.certifications.some((cert) => cert.toLowerCase().includes(q)) ||
+          s.categories.some((cat) => cat.toLowerCase().includes(q))
+      );
+    }
+
+    summaries.sort((a, b) => {
+      if (a.verifiedKyc !== b.verifiedKyc) return a.verifiedKyc ? -1 : 1;
+      return b.publishedOffersCount - a.publishedOffersCount;
+    });
+
+    const total = summaries.length;
+    const page = Math.max(1, filters?.page || 1);
+    const limit = Math.max(1, Math.min(50, filters?.limit || 12));
+    const totalPages = Math.ceil(total / limit) || 1;
+    const start = (page - 1) * limit;
+
+    return {
+      suppliers: summaries.slice(start, start + limit),
+      total,
+      page,
+      totalPages,
+      countries,
+      sectors,
+    };
+  }
+
+  public getPublicSupplierDetailService(idOrSlug: string): {
+    supplier: SupplierPublicProfileSummary;
+    offers: ProductItem[];
+  } {
+    const key = decodeURIComponent(idOrSlug).trim();
+    const account = Array.from(this.accountsByEmail.values()).find((acc) => {
+      if (acc.role !== 'FOURNISSEUR' || acc.isSuspended || acc.isDeactivated || acc.deletedAt) {
+        return false;
+      }
+      const slug = this.slugifySupplierName(acc.companyName || acc.fullName, acc.userId);
+      const saved = this.repo.getSupplierStorefront(acc.userId);
+      return (
+        acc.userId === key ||
+        acc.organizationId === key ||
+        acc.companyId === key ||
+        slug === key ||
+        saved?.slug === key
+      );
+    });
+    if (!account) {
+      throw new AppError(404, 'SUPPLIER_NOT_FOUND', `Fournisseur "${idOrSlug}" introuvable.`);
+    }
+    return {
+      supplier: this.buildSupplierPublicSummary(account),
+      offers: this.getPublishedSupplierOffers(account.userId),
+    };
+  }
+
+  public getSupplierStorefrontService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    targetSupplierId?: string
+  ): SupplierStorefrontRecord {
+    if (actor.role !== 'FOURNISSEUR' && actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_SUPPLIER_STOREFRONT', 'Accès réservé au fournisseur ou à l’administrateur.');
+    }
+    const supplierId = actor.role === 'ADMIN' && targetSupplierId ? targetSupplierId : actor.id;
+    const account = this.findAccountByIdOrEmail(supplierId);
+    if (!account || account.role !== 'FOURNISSEUR') {
+      throw new AppError(404, 'SUPPLIER_NOT_FOUND', `Fournisseur "${supplierId}" introuvable.`);
+    }
+    return this.repo.getSupplierStorefront(account.userId) || this.buildDefaultStorefrontForAccount(account);
+  }
+
+  public updateSupplierStorefrontService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    payload: Partial<SupplierStorefrontRecord>,
+    targetSupplierId?: string,
+    correlationId = 'cid-storefront',
+    ipAddress = 'NOT_COLLECTED'
+  ): SupplierStorefrontRecord {
+    if (actor.role !== 'FOURNISSEUR' && actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_SUPPLIER_STOREFRONT', 'Action réservée au fournisseur ou à l’administrateur.');
+    }
+    const supplierId = actor.role === 'ADMIN' && targetSupplierId ? targetSupplierId : actor.id;
+    if (actor.role !== 'ADMIN' && supplierId !== actor.id) {
+      throw new AppError(403, 'FORBIDDEN_IDOR_SUPPLIER_STOREFRONT', 'Modification d’une vitrine tierce interdite.');
+    }
+    const account = this.findAccountByIdOrEmail(supplierId);
+    if (!account || account.role !== 'FOURNISSEUR') {
+      throw new AppError(404, 'SUPPLIER_NOT_FOUND', `Fournisseur "${supplierId}" introuvable.`);
+    }
+    const current = this.repo.getSupplierStorefront(account.userId) || this.buildDefaultStorefrontForAccount(account);
+    const updated: SupplierStorefrontRecord = {
+      ...current,
+      city: payload.city !== undefined ? payload.city : current.city,
+      sector: payload.sector !== undefined ? payload.sector : current.sector,
+      website: payload.website !== undefined ? payload.website : current.website,
+      headline: payload.headline ? { ...current.headline, ...payload.headline } : current.headline,
+      description: payload.description ? { ...current.description, ...payload.description } : current.description,
+      certifications: payload.certifications ?? current.certifications,
+      defaultIncoterms: payload.defaultIncoterms ?? current.defaultIncoterms,
+      paymentTerms: payload.paymentTerms !== undefined ? payload.paymentTerms : current.paymentTerms,
+      minOrderAmount: payload.minOrderAmount !== undefined ? payload.minOrderAmount : current.minOrderAmount,
+      leadTimeRangeDays: payload.leadTimeRangeDays !== undefined ? payload.leadTimeRangeDays : current.leadTimeRangeDays,
+      languages: payload.languages ?? current.languages,
+      updatedAt: new Date().toISOString(),
+      updatedByUserId: actor.id,
+    };
+    const saved = this.repo.upsertSupplierStorefront(updated);
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `audit-storefront-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: saved.updatedAt,
+        actorName: actor.companyName || actor.email,
+        actorRole: actor.role,
+        actorId: actor.id,
+        organizationId: current.organizationId,
+        action: 'SUPPLIER_STOREFRONT_UPDATED',
+        targetType: 'Organization',
+        targetId: supplierId,
+        result: 'SUCCESS',
+        correlationId,
+        ipAddress,
+        details: `Vitrine publique du fournisseur ${current.companyName} mise à jour.`,
+      });
+    });
+    return saved;
+  }
+
+  public getSupplierDashboardSummaryService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    targetSupplierId?: string
+  ): SupplierDashboardSummary {
+    if (actor.role !== 'FOURNISSEUR' && actor.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN_SUPPLIER_DASHBOARD', 'Accès réservé au fournisseur ou à l’administrateur.');
+    }
+    this.syncExpiredCatalogProducts();
+    const supplierId = actor.role === 'ADMIN' && targetSupplierId ? targetSupplierId : actor.id;
+    const account = this.findAccountByIdOrEmail(supplierId);
+    const snap = this.repo.getSnapshot();
+    const products = snap.products.filter((p) => !p.deletedAt && p.supplierId === supplierId);
+    const catalogCounts: Record<ProductStatus, number> & { total: number; lowStock: number } = {
+      DRAFT: 0,
+      INCOMPLETE: 0,
+      PENDING_REVIEW: 0,
+      PUBLISHED: 0,
+      REJECTED: 0,
+      ARCHIVED: 0,
+      SUSPENDED: 0,
+      EXPIRED: 0,
+      total: products.length,
+      lowStock: 0,
+    };
+    for (const p of products) {
+      const st = (p.status || (p.isPublished ? 'PUBLISHED' : 'DRAFT')) as ProductStatus;
+      catalogCounts[st] = (catalogCounts[st] || 0) + 1;
+      if (p.stockAvailable <= p.minStockAlert) catalogCounts.lowStock += 1;
+    }
+
+    const myOrders = snap.orders.filter((o) => !o.deletedAt && o.supplierId === supplierId);
+    const myQuotes = (snap.quotes || []).filter((q) => q.supplierId === supplierId);
+    const orderIds = new Set(myOrders.map((o) => o.id));
+    const myShipments = (snap.shipments || []).filter((s) => orderIds.has(s.orderId));
+    const myDocs = (snap.commercialDocuments || []).filter(
+      (d) =>
+        d.issuer?.companyName === (account?.companyName || actor.companyName) ||
+        (d.orderId ? orderIds.has(d.orderId) : false)
+    );
+
+    const activity: SupplierDashboardSummary['recentActivity'] = [
+      ...myOrders.slice(0, 5).map((o) => ({
+        id: `act-ord-${o.id}`,
+        type: 'ORDER' as const,
+        reference: o.orderNumber,
+        title: o.clientName,
+        status: o.status,
+        timestamp: o.createdAt,
+        href: `/fournisseur/commandes/${o.id}`,
+      })),
+      ...myQuotes.slice(0, 5).map((q) => ({
+        id: `act-qt-${q.id}`,
+        type: 'QUOTE' as const,
+        reference: q.quoteNumber,
+        title: q.clientName,
+        status: q.status,
+        timestamp: q.createdAt,
+        href: `/fournisseur/devis`,
+      })),
+      ...myShipments.slice(0, 4).map((s) => ({
+        id: `act-shp-${s.id}`,
+        type: 'SHIPMENT' as const,
+        reference: s.trackingCode || s.id,
+        title: s.carrierName || 'Logistique',
+        status: s.status,
+        timestamp: s.updatedAt || s.estimatedArrival || new Date().toISOString(),
+        href: `/fournisseur/commandes/${s.orderId}`,
+      })),
+      ...snap.auditLogs
+        .filter((a) => a.actorId === supplierId || (a.targetType === 'CATALOG_PRODUCT' && products.some((p) => p.id === a.targetId)))
+        .slice(0, 5)
+        .map((a) => ({
+          id: `act-aud-${a.id}`,
+          type: 'CATALOG' as const,
+          reference: a.targetId,
+          title: a.details,
+          status: a.action,
+          timestamp: a.timestamp,
+          href: `/fournisseur/catalogue`,
+        })),
+    ]
+      .sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''))
+      .slice(0, 10);
+
+    return {
+      supplierId,
+      companyName: account?.companyName || actor.companyName || actor.email,
+      verifiedKyc: account ? this.isSupplierKycVerified(account) : false,
+      catalogCounts,
+      commercialCounts: {
+        quotesTotal: myQuotes.length,
+        quotesPending: myQuotes.filter((q) => !['ACCEPTED', 'CONVERTED', 'REJECTED', 'EXPIRED'].includes(q.status)).length,
+        ordersTotal: myOrders.length,
+        ordersActive: myOrders.filter((o) => !['DELIVERED', 'COMPLETED', 'CANCELLED', 'REFUSED'].includes(o.status)).length,
+        shipmentsActive: myShipments.filter((s) => !['DELIVERED', 'CANCELLED'].includes(s.status)).length,
+        documentsTotal: myDocs.length,
+      },
+      recentActivity: activity,
+    };
   }
 
   public toggleCatalogFavoriteService(
@@ -17776,6 +18306,728 @@ export class TradeLinkDomainServices {
     });
 
     return { code: roleCode, permissions: [...perms] };
+  }
+
+  // ============================================================================
+  // MODULE 001 — SITE PUBLIC, CONTENUS INSTITUTIONNELS & DEMANDES DE CONTACT
+  // ============================================================================
+
+  private assertInstitutionalPlatformOrgScope(actor: NonNullable<ServerRequestContext['user']>): string {
+    const actorOrgId = this.resolveActorOrganizationId(actor);
+    if (!actorOrgId || actorOrgId !== 'org-tradelink-hq') {
+      throw new AppError(
+        403,
+        'MULTI_TENANT_ISOLATION_VIOLATION',
+        'Accès refusé : seule l’organisation plateforme TradeLink HQ peut administrer le site institutionnel.'
+      );
+    }
+    return actorOrgId;
+  }
+
+  private assertValidInstitutionalSlug(slug: string): InstitutionalPageSlug {
+    const normalized = String(slug || '').trim().toLowerCase() as InstitutionalPageSlug;
+    if (!INSTITUTIONAL_PAGE_SLUGS.includes(normalized)) {
+      throw new AppError(404, 'EDITORIAL_PAGE_NOT_FOUND', `Page institutionnelle "${slug}" introuvable.`);
+    }
+    return normalized;
+  }
+
+  private async ensureInstitutionalSeededAsync(): Promise<void> {
+    await TradeLinkPostgresManager.ensureInstitutionalPagesSeeded(buildDefaultInstitutionalPages());
+  }
+
+  public async listPublicEditorialPagesService(filters?: {
+    search?: string;
+  }): Promise<{ pages: PublicEditorialPageRecord[]; total: number }> {
+    await this.ensureInstitutionalSeededAsync();
+    const pages = await TradeLinkPostgresManager.listPublicEditorialPages({
+      organizationId: 'org-tradelink-hq',
+      status: 'PUBLISHED',
+      search: filters?.search,
+    });
+    return { pages, total: pages.length };
+  }
+
+  public async getPublicEditorialPageService(slug: string): Promise<PublicEditorialPageRecord> {
+    const validSlug = this.assertValidInstitutionalSlug(slug);
+    await this.ensureInstitutionalSeededAsync();
+    const page = await TradeLinkPostgresManager.getPublicEditorialPageBySlug(validSlug, 'org-tradelink-hq');
+    if (!page || page.deletedAt || page.status !== 'PUBLISHED') {
+      throw new AppError(404, 'EDITORIAL_PAGE_NOT_FOUND', `Page institutionnelle "${slug}" introuvable ou non publiée.`);
+    }
+    return page;
+  }
+
+  public async submitPublicContactInquiryService(
+    body: unknown,
+    ctx: Pick<ServerRequestContext, 'headers' | 'correlationId' | 'ipAddress'>
+  ): Promise<{ inquiry: PublicContactInquiryRecord; replayed: boolean }> {
+    const validated = parseWithZod(
+      PublicContactInquiryCreateZodSchema,
+      body,
+      'VALIDATION_CONTACT_INQUIRY'
+    );
+
+    const rawIdemKey = ctx.headers['idempotency-key'] || ctx.headers['Idempotency-Key'];
+    const idempotencyKey =
+      typeof rawIdemKey === 'string' && rawIdemKey.trim().length > 0
+        ? rawIdemKey.trim().slice(0, 128)
+        : null;
+
+    if (idempotencyKey) {
+      const existing = await TradeLinkPostgresManager.findPublicContactInquiryByIdempotencyKey(idempotencyKey);
+      if (existing) {
+        return { inquiry: existing, replayed: true };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const randomSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const newInquiry: PublicContactInquiryRecord = {
+      id: `inq-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+      referenceCode: `INQ-${new Date().getUTCFullYear()}-${randomSuffix}`,
+      organizationId: 'org-tradelink-hq',
+      fullName: validated.fullName,
+      companyName: validated.companyName,
+      registrationNumber: validated.registrationNumber,
+      email: validated.email.toLowerCase(),
+      phone: validated.phone,
+      locale: validated.locale as OfficialLocale,
+      subject: validated.subject as PublicContactSubject,
+      message: validated.message,
+      status: 'NEW',
+      assignedToUserId: null,
+      resolutionNote: null,
+      idempotencyKey,
+      correlationId: ctx.correlationId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      respondedAt: null,
+      deletedAt: null,
+    };
+
+    const { inquiry: saved, replayed } = await TradeLinkPostgresManager.createPublicContactInquiry(newInquiry);
+    if (replayed) {
+      return { inquiry: saved, replayed: true };
+    }
+
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-contact-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: nowIso,
+        actorName: `${saved.fullName} (${saved.companyName})`,
+        actorRole: 'VISITEUR',
+        actorType: 'USER',
+        organizationId: 'org-tradelink-hq',
+        action: 'PUBLIC_CONTACT_SUBMITTED',
+        targetType: 'PublicContactInquiry',
+        targetId: saved.id,
+        result: 'SUCCESS',
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress || 'NOT_COLLECTED',
+        category: 'COMMUNICATION',
+        severity: 'INFO',
+        details: `Demande de contact publique ${saved.referenceCode} (${saved.subject}) soumise par ${saved.companyName}.`,
+        afterState: {
+          referenceCode: saved.referenceCode,
+          subject: saved.subject,
+          locale: saved.locale,
+          status: saved.status,
+        },
+      });
+    });
+
+    // Notifications dédupliquées uniquement vers les comptes ADMIN / SUPPORT actifs réels
+    const recipients = Array.from(this.accountsByEmail.values()).filter(
+      (acc) =>
+        (acc.role === 'ADMIN' || acc.role === 'SUPPORT') &&
+        !acc.isSuspended &&
+        !acc.lockedPermanently &&
+        (this.resolveAccountOrganizationId(acc) === 'org-tradelink-hq')
+    );
+
+    for (const recipient of recipients) {
+      const notif: NotificationRecord = {
+        id: `notif-inq-${saved.id}-${recipient.userId}`,
+        userId: recipient.userId,
+        category: 'SUPPORT',
+        priority: saved.subject === 'COMPLIANCE' ? 'HIGH' : 'MEDIUM',
+        title: `Nouvelle demande publique ${saved.referenceCode}`,
+        body: `${saved.companyName} (${saved.fullName}) — Objet : ${saved.subject}.`,
+        channels: ['IN_APP'],
+        actionUrl: '/admin?tab=institutional',
+        isRead: false,
+        deduplicationKey: `public-contact:${saved.id}:${recipient.userId}`,
+        metadata: {
+          inquiryId: saved.id,
+          referenceCode: saved.referenceCode,
+          subject: saved.subject,
+          locale: saved.locale,
+        },
+        createdAt: nowIso,
+      };
+      const prefs = this.repo.getNotificationPreferences(recipient.userId);
+      const dispatchRes = defaultNotificationDispatcher.dispatch({
+        notification: notif,
+        preferences: prefs,
+        recipientName: recipient.fullName,
+      });
+      if (!dispatchRes.isDeduplicated) {
+        this.repo.saveNotification(notif);
+        this.persistNotificationAsync({
+          userId: recipient.userId,
+          category: 'SUPPORT',
+          priority: notif.priority,
+          title: notif.title,
+          message: notif.body,
+          actionUrl: notif.actionUrl,
+          channels: ['IN_APP'],
+          dedupeKey: notif.deduplicationKey,
+          metadata: notif.metadata,
+        });
+      }
+    }
+
+    return { inquiry: saved, replayed: false };
+  }
+
+  public async adminListEditorialPagesService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    filters?: { status?: string; search?: string }
+  ): Promise<{ pages: PublicEditorialPageRecord[]; total: number }> {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'RBAC_FORBIDDEN_ROLE', 'Seul un administrateur peut gérer les contenus institutionnels.');
+    }
+    this.assertInstitutionalPlatformOrgScope(actor);
+    await this.ensureInstitutionalSeededAsync();
+
+    const statusFilter =
+      filters?.status && ['DRAFT', 'PUBLISHED', 'ARCHIVED'].includes(filters.status.toUpperCase())
+        ? (filters.status.toUpperCase() as InstitutionalPageStatus)
+        : undefined;
+
+    const pages = await TradeLinkPostgresManager.listPublicEditorialPages({
+      organizationId: 'org-tradelink-hq',
+      status: statusFilter,
+      search: filters?.search,
+    });
+    return { pages, total: pages.length };
+  }
+
+  public async adminGetEditorialPageService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    slug: string
+  ): Promise<PublicEditorialPageRecord> {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'RBAC_FORBIDDEN_ROLE', 'Seul un administrateur peut consulter le brouillon institutionnel.');
+    }
+    this.assertInstitutionalPlatformOrgScope(actor);
+    const validSlug = this.assertValidInstitutionalSlug(slug);
+    await this.ensureInstitutionalSeededAsync();
+    const page = await TradeLinkPostgresManager.getPublicEditorialPageBySlug(validSlug, 'org-tradelink-hq');
+    if (!page || page.deletedAt) {
+      throw new AppError(404, 'EDITORIAL_PAGE_NOT_FOUND', `Page institutionnelle "${slug}" introuvable.`);
+    }
+    return page;
+  }
+
+  public async adminUpdateEditorialPageService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    slug: string,
+    body: unknown,
+    ctx: Pick<ServerRequestContext, 'correlationId' | 'ipAddress'>
+  ): Promise<PublicEditorialPageRecord> {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'RBAC_FORBIDDEN_ROLE', 'Seul un administrateur peut modifier une page institutionnelle.');
+    }
+    this.assertInstitutionalPlatformOrgScope(actor);
+    const validSlug = this.assertValidInstitutionalSlug(slug);
+    await this.ensureInstitutionalSeededAsync();
+
+    const existing = await TradeLinkPostgresManager.getPublicEditorialPageBySlug(validSlug, 'org-tradelink-hq');
+    if (!existing || existing.deletedAt) {
+      throw new AppError(404, 'EDITORIAL_PAGE_NOT_FOUND', `Page institutionnelle "${slug}" introuvable.`);
+    }
+
+    const validated = parseWithZod(
+      PublicEditorialPageUpdateZodSchema,
+      body,
+      'VALIDATION_EDITORIAL_PAGE'
+    );
+
+    const nowIso = new Date().toISOString();
+    const updatedRecord: PublicEditorialPageRecord = {
+      ...existing,
+      version: existing.version + 1,
+      title: validated.title,
+      subtitle: validated.subtitle,
+      badge: validated.badge,
+      seoTitle: validated.seoTitle,
+      seoDescription: validated.seoDescription,
+      sections: validated.sections.map((sec, idx) => ({
+        ...sec,
+        order: Number.isFinite(sec.order) ? sec.order : idx + 1,
+        icon: sec.icon as PublicEditorialPageRecord['sections'][number]['icon'],
+      })),
+      primaryCtaLabel: validated.primaryCtaLabel ?? null,
+      primaryCtaHref: validated.primaryCtaHref ?? null,
+      secondaryCtaLabel: validated.secondaryCtaLabel ?? null,
+      secondaryCtaHref: validated.secondaryCtaHref ?? null,
+      updatedById: actor.id,
+      updatedAt: nowIso,
+    };
+
+    const saved = await TradeLinkPostgresManager.upsertPublicEditorialPage(updatedRecord, false);
+
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-cms-upd-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: nowIso,
+        actorName: actor.email,
+        actorRole: actor.role,
+        actorId: actor.id,
+        actorType: 'ADMIN',
+        organizationId: 'org-tradelink-hq',
+        action: 'PUBLIC_EDITORIAL_PAGE_UPDATED',
+        targetType: 'PublicEditorialPage',
+        targetId: saved.id,
+        result: 'SUCCESS',
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress || 'NOT_COLLECTED',
+        category: 'PLATFORM',
+        severity: 'INFO',
+        details: `Page institutionnelle "${saved.slug}" mise à jour (version ${saved.version}) par ${actor.email}.`,
+        beforeState: { version: existing.version, status: existing.status, titleFr: existing.title.fr },
+        afterState: { version: saved.version, status: saved.status, titleFr: saved.title.fr },
+      });
+    });
+
+    return saved;
+  }
+
+  public async adminTransitionEditorialPageStatusService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    slug: string,
+    targetStatus: InstitutionalPageStatus,
+    ctx: Pick<ServerRequestContext, 'correlationId' | 'ipAddress'>
+  ): Promise<PublicEditorialPageRecord> {
+    if (actor.role !== 'ADMIN') {
+      throw new AppError(403, 'RBAC_FORBIDDEN_ROLE', 'Seul un administrateur peut publier ou archiver une page institutionnelle.');
+    }
+    this.assertInstitutionalPlatformOrgScope(actor);
+    const validSlug = this.assertValidInstitutionalSlug(slug);
+    await this.ensureInstitutionalSeededAsync();
+
+    const existing = await TradeLinkPostgresManager.getPublicEditorialPageBySlug(validSlug, 'org-tradelink-hq');
+    if (!existing || existing.deletedAt) {
+      throw new AppError(404, 'EDITORIAL_PAGE_NOT_FOUND', `Page institutionnelle "${slug}" introuvable.`);
+    }
+
+    if (validSlug === 'home' && targetStatus === 'ARCHIVED') {
+      throw new AppError(
+        409,
+        'INSTITUTIONAL_HOME_PROTECTED',
+        'La page d’accueil institutionnelle ("home") ne peut pas être archivée.'
+      );
+    }
+
+    if (existing.status === targetStatus && targetStatus === 'ARCHIVED') {
+      throw new AppError(
+        409,
+        'INVALID_PAGE_STATUS_TRANSITION',
+        `La page "${validSlug}" est déjà archivée.`
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedRecord: PublicEditorialPageRecord = {
+      ...existing,
+      status: targetStatus,
+      version: existing.version + 1,
+      updatedById: actor.id,
+      publishedById: targetStatus === 'PUBLISHED' ? actor.id : existing.publishedById ?? null,
+      publishedAt: targetStatus === 'PUBLISHED' ? nowIso : existing.publishedAt ?? null,
+      updatedAt: nowIso,
+    };
+
+    const saved = await TradeLinkPostgresManager.upsertPublicEditorialPage(updatedRecord, false);
+
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-cms-sts-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: nowIso,
+        actorName: actor.email,
+        actorRole: actor.role,
+        actorId: actor.id,
+        actorType: 'ADMIN',
+        organizationId: 'org-tradelink-hq',
+        action:
+          targetStatus === 'PUBLISHED'
+            ? 'PUBLIC_EDITORIAL_PAGE_PUBLISHED'
+            : targetStatus === 'ARCHIVED'
+              ? 'PUBLIC_EDITORIAL_PAGE_ARCHIVED'
+              : 'PUBLIC_EDITORIAL_PAGE_DRAFTED',
+        targetType: 'PublicEditorialPage',
+        targetId: saved.id,
+        result: 'SUCCESS',
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress || 'NOT_COLLECTED',
+        category: 'PLATFORM',
+        severity: targetStatus === 'ARCHIVED' ? 'WARNING' : 'INFO',
+        details: `Statut de la page "${saved.slug}" basculé de ${existing.status} vers ${targetStatus} par ${actor.email}.`,
+        beforeState: { status: existing.status, version: existing.version },
+        afterState: { status: saved.status, version: saved.version },
+      });
+    });
+
+    return saved;
+  }
+
+  public async adminListContactInquiriesService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    filters?: {
+      status?: string;
+      subject?: string;
+      assignedToUserId?: string;
+      search?: string;
+      page?: number;
+      limit?: number;
+    }
+  ): Promise<{
+    items: PublicContactInquiryRecord[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  }> {
+    if (actor.role !== 'ADMIN' && actor.role !== 'SUPPORT') {
+      throw new AppError(
+        403,
+        'RBAC_FORBIDDEN_ROLE',
+        'Seuls les rôles ADMIN et SUPPORT peuvent consulter les demandes de contact publiques.'
+      );
+    }
+    this.assertInstitutionalPlatformOrgScope(actor);
+
+    const status =
+      filters?.status && ['NEW', 'IN_REVIEW', 'RESPONDED', 'ARCHIVED'].includes(filters.status.toUpperCase())
+        ? (filters.status.toUpperCase() as PublicContactStatus)
+        : undefined;
+
+    const subject =
+      filters?.subject &&
+      ['GENERAL', 'COMMERCIAL', 'LOGISTICS', 'PARTNERSHIP', 'COMPLIANCE'].includes(filters.subject.toUpperCase())
+        ? (filters.subject.toUpperCase() as PublicContactSubject)
+        : undefined;
+
+    // Isolation ABAC / affectation : SUPPORT voit uniquement ses demandes assignées + file non assignée
+    if (actor.role === 'SUPPORT') {
+      return await TradeLinkPostgresManager.listPublicContactInquiries({
+        organizationId: 'org-tradelink-hq',
+        status,
+        subject,
+        assignedToUserId: actor.id,
+        includeUnassigned: true,
+        search: filters?.search,
+        page: filters?.page,
+        limit: filters?.limit,
+      });
+    }
+
+    return await TradeLinkPostgresManager.listPublicContactInquiries({
+      organizationId: 'org-tradelink-hq',
+      status,
+      subject,
+      assignedToUserId: filters?.assignedToUserId,
+      includeUnassigned: false,
+      search: filters?.search,
+      page: filters?.page,
+      limit: filters?.limit,
+    });
+  }
+
+  public async adminUpdateContactInquiryService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string,
+    body: unknown,
+    ctx: Pick<ServerRequestContext, 'correlationId' | 'ipAddress'>
+  ): Promise<PublicContactInquiryRecord> {
+    if (actor.role !== 'ADMIN' && actor.role !== 'SUPPORT') {
+      throw new AppError(
+        403,
+        'RBAC_FORBIDDEN_ROLE',
+        'Seuls les rôles ADMIN et SUPPORT peuvent traiter une demande de contact.'
+      );
+    }
+    this.assertInstitutionalPlatformOrgScope(actor);
+
+    const existing = await TradeLinkPostgresManager.getPublicContactInquiryById(id);
+    if (!existing || existing.deletedAt || existing.organizationId !== 'org-tradelink-hq') {
+      throw new AppError(404, 'CONTACT_INQUIRY_NOT_FOUND', `Demande de contact "${id}" introuvable.`);
+    }
+
+    const validated = parseWithZod(
+      PublicContactInquiryUpdateZodSchema,
+      body,
+      'VALIDATION_CONTACT_INQUIRY_UPDATE'
+    );
+
+    // Contrôle strict d'affectation pour SUPPORT (ABAC + Assignment)
+    if (actor.role === 'SUPPORT') {
+      if (existing.assignedToUserId && existing.assignedToUserId !== actor.id) {
+        throw new AppError(
+          403,
+          'CONTACT_INQUIRY_ASSIGNED_TO_OTHER',
+          'Cette demande est déjà prise en charge par un autre agent ou administrateur.'
+        );
+      }
+      if (
+        validated.assignedToUserId !== undefined &&
+        validated.assignedToUserId !== null &&
+        validated.assignedToUserId !== actor.id
+      ) {
+        throw new AppError(
+          403,
+          'SUPPORT_CANNOT_REASSIGN_TO_OTHERS',
+          'Un agent Support ne peut pas réaffecter une demande à un tiers : seul un Administrateur le peut.'
+        );
+      }
+    }
+
+    let nextAssignedTo = existing.assignedToUserId ?? null;
+    if (validated.claimSelf) {
+      nextAssignedTo = actor.id;
+    } else if (validated.assignedToUserId !== undefined) {
+      if (validated.assignedToUserId !== null) {
+        const assignee = this.findAccountByIdOrEmail(validated.assignedToUserId);
+        if (
+          !assignee ||
+          (assignee.role !== 'ADMIN' && assignee.role !== 'SUPPORT') ||
+          this.resolveAccountOrganizationId(assignee) !== 'org-tradelink-hq'
+        ) {
+          throw new AppError(
+            400,
+            'INVALID_INQUIRY_ASSIGNEE',
+            'Le destinataire désigné doit être un compte ADMIN ou SUPPORT actif de TradeLink HQ.'
+          );
+        }
+        nextAssignedTo = assignee.userId;
+      } else {
+        nextAssignedTo = null;
+      }
+    }
+
+    const nextStatus = (validated.status ?? existing.status) as PublicContactStatus;
+    if (existing.status === 'ARCHIVED' && nextStatus === 'NEW') {
+      throw new AppError(
+        409,
+        'INVALID_INQUIRY_STATUS_TRANSITION',
+        'Une demande archivée ne peut pas repasser au statut NEW.'
+      );
+    }
+
+    const nextResolutionNote =
+      validated.resolutionNote !== undefined
+        ? validated.resolutionNote
+        : existing.resolutionNote ?? null;
+
+    if (nextStatus === 'RESPONDED' && (!nextResolutionNote || nextResolutionNote.trim().length < 5)) {
+      throw new AppError(
+        400,
+        'RESOLUTION_NOTE_REQUIRED',
+        'Une note de réponse ou de résolution (min. 5 caractères) est obligatoire pour passer au statut RESPONDED.'
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated: PublicContactInquiryRecord = {
+      ...existing,
+      status: nextStatus,
+      assignedToUserId: nextAssignedTo,
+      resolutionNote: nextResolutionNote ? nextResolutionNote.trim() : null,
+      updatedAt: nowIso,
+      respondedAt:
+        nextStatus === 'RESPONDED'
+          ? existing.respondedAt || nowIso
+          : existing.respondedAt ?? null,
+    };
+
+    const saved = await TradeLinkPostgresManager.updatePublicContactInquiry(updated);
+
+    this.repo.executeTransaction((tx) => {
+      tx.auditLogs.unshift({
+        id: `aud-inq-upd-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: nowIso,
+        actorName: actor.email,
+        actorRole: actor.role,
+        actorId: actor.id,
+        actorType: actor.role === 'ADMIN' ? 'ADMIN' : 'USER',
+        organizationId: 'org-tradelink-hq',
+        action: 'PUBLIC_CONTACT_INQUIRY_UPDATED',
+        targetType: 'PublicContactInquiry',
+        targetId: saved.id,
+        result: 'SUCCESS',
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress || 'NOT_COLLECTED',
+        category: 'COMMUNICATION',
+        severity: 'INFO',
+        details: `Demande ${saved.referenceCode} mise à jour (${existing.status} -> ${saved.status}) par ${actor.email}.`,
+        beforeState: {
+          status: existing.status,
+          assignedToUserId: existing.assignedToUserId,
+        },
+        afterState: {
+          status: saved.status,
+          assignedToUserId: saved.assignedToUserId,
+          respondedAt: saved.respondedAt,
+        },
+      });
+    });
+
+    return saved;
+  }
+
+  // ============================================================================
+  // CENTRE BUSINESS INTELLIGENCE & ANALYSES PRÉDICTIVES (VOLUME 1)
+  // ============================================================================
+
+  private buildBiActorScope(actor: NonNullable<ServerRequestContext['user']>): BiActorScope {
+    return {
+      userId: actor.id,
+      role: actor.role as UserRoleCode,
+      organizationId: actor.organizationId,
+    };
+  }
+
+  public getBiOverviewService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    period: BiPeriod = '30D'
+  ): BiOverviewBundle {
+    const scope = this.buildBiActorScope(actor);
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    return BiAnalyticsEngine.getOverviewBundle(snapshot, scope, period);
+  }
+
+  public getBiCommercialService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const scope = this.buildBiActorScope(actor);
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    const filtered = BiAnalyticsEngine.filterDataForActor(snapshot, scope);
+    return BiAnalyticsEngine.calculateCommercialAnalysis(filtered);
+  }
+
+  public getBiInternationalService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const scope = this.buildBiActorScope(actor);
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    const filtered = BiAnalyticsEngine.filterDataForActor(snapshot, scope);
+    return BiAnalyticsEngine.calculateInternationalAnalysis(filtered);
+  }
+
+  public getBiMarginsService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const scope = this.buildBiActorScope(actor);
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    const filtered = BiAnalyticsEngine.filterDataForActor(snapshot, scope);
+    return BiAnalyticsEngine.calculateMarginAnalysis(filtered);
+  }
+
+  public getBiLogisticsService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const scope = this.buildBiActorScope(actor);
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    const filtered = BiAnalyticsEngine.filterDataForActor(snapshot, scope);
+    return BiAnalyticsEngine.calculateLogisticsPerformance(filtered);
+  }
+
+  public getBiForecastsService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ) {
+    const scope = this.buildBiActorScope(actor);
+    const snapshot = this.buildDatasetSnapshotForAnalytics(actor);
+    const filtered = BiAnalyticsEngine.filterDataForActor(snapshot, scope);
+    return BiAnalyticsEngine.calculatePredictiveForecasts(filtered);
+  }
+
+  public listBiCustomReportsService(
+    actor: NonNullable<ServerRequestContext['user']>
+  ): BiCustomReport[] {
+    const scope = this.buildBiActorScope(actor);
+    return BiAnalyticsEngine.listCustomReports(scope);
+  }
+
+  public createBiCustomReportService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    payload: Omit<BiCustomReport, 'id' | 'createdAt' | 'updatedAt' | 'createdByUserId'>
+  ): BiCustomReport {
+    const scope = this.buildBiActorScope(actor);
+    const report = BiAnalyticsEngine.createCustomReport(payload, scope);
+    this.recordAuditEntry(
+      actor.id,
+      'BI_CUSTOM_REPORT_CREATED',
+      'ANALYTICS',
+      report.id,
+      'SUCCESS',
+      { title: report.title, metricType: report.metricType }
+    );
+    return report;
+  }
+
+  public updateBiCustomReportService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string,
+    payload: Partial<Omit<BiCustomReport, 'id' | 'createdAt' | 'createdByUserId'>>
+  ): BiCustomReport {
+    const scope = this.buildBiActorScope(actor);
+    const report = BiAnalyticsEngine.updateCustomReport(id, payload, scope);
+    this.recordAuditEntry(
+      actor.id,
+      'BI_CUSTOM_REPORT_UPDATED',
+      'ANALYTICS',
+      id,
+      'SUCCESS',
+      { title: report.title }
+    );
+    return report;
+  }
+
+  public deleteBiCustomReportService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    id: string
+  ): boolean {
+    const scope = this.buildBiActorScope(actor);
+    const res = BiAnalyticsEngine.deleteCustomReport(id, scope);
+    this.recordAuditEntry(
+      actor.id,
+      'BI_CUSTOM_REPORT_DELETED',
+      'ANALYTICS',
+      id,
+      'SUCCESS',
+      {}
+    );
+    return res;
+  }
+
+  public exportBiDataService(
+    actor: NonNullable<ServerRequestContext['user']>,
+    format: 'CSV' | 'XLSX' | 'JSON' | 'PDF',
+    period: BiPeriod = '30D'
+  ) {
+    const overview = this.getBiOverviewService(actor, period);
+    const exported = BiAnalyticsEngine.exportBiData(overview, format);
+    this.recordAuditEntry(
+      actor.id,
+      'BI_DATA_EXPORTED',
+      'ANALYTICS',
+      period,
+      'SUCCESS',
+      { format, fileName: exported.fileName, sha256: exported.sha256 }
+    );
+    return exported;
   }
 }
 

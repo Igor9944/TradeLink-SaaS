@@ -67,6 +67,7 @@ import {
   SupportTicketPriority,
   SupportTicketCategory,
   UserRoleCode,
+  SupplierStorefrontRecord,
 } from '../../types';
 import { CentralCatalogEngine, defaultCatalogEngine, INITIAL_CATALOG_CATEGORIES } from '../../services/catalogEngine';
 import { defaultStockEngine } from '../../services/stockEngine';
@@ -155,6 +156,7 @@ export interface DatabaseStateSnapshot {
   companyProfiles?: CompanyB2BRecord[];
   catalogCategories?: ProductCategoryRecord[];
   catalogFavorites?: { userId: string; productId: string; createdAt: string }[];
+  supplierStorefronts?: SupplierStorefrontRecord[];
   products: (ProductItem & { deletedAt?: string | null; organizationId?: string })[];
   orders: (OrderRecord & { deletedAt?: string | null; organizationId?: string; supplierOrganizationId?: string })[];
   kycDossiers: (KYCDossier & { organizationId?: string })[];
@@ -240,16 +242,29 @@ export class TradeLinkRepositoryStore {
         : null;
     const sourceState = diskState ?? initialState;
 
+    const defaultFlatCategories = INITIAL_CATALOG_CATEGORIES.flatMap((category) => [
+      { ...category, subcategories: undefined },
+      ...(category.subcategories || []).map((subcategory) => ({ ...subcategory, subcategories: undefined })),
+    ]);
+    const defaultCatById = new Map(defaultFlatCategories.map((c) => [c.id, c]));
+    const resolvedCategories =
+      sourceState.catalogCategories && sourceState.catalogCategories.length > 0
+        ? sourceState.catalogCategories.map((cat) => {
+            const def = defaultCatById.get(cat.id);
+            if (!def) return cat;
+            return {
+              ...cat,
+              allowedProductTypes: cat.allowedProductTypes ?? def.allowedProductTypes,
+              attributes: cat.attributes ?? def.attributes,
+            };
+          })
+        : defaultFlatCategories;
+
     this.state = structuredClone({
       ...sourceState,
-      catalogCategories:
-        sourceState.catalogCategories && sourceState.catalogCategories.length > 0
-          ? sourceState.catalogCategories
-          : INITIAL_CATALOG_CATEGORIES.flatMap((category) => [
-              { ...category, subcategories: undefined },
-              ...(category.subcategories || []).map((subcategory) => ({ ...subcategory, subcategories: undefined })),
-            ]),
+      catalogCategories: resolvedCategories,
       catalogFavorites: sourceState.catalogFavorites ?? [],
+      supplierStorefronts: sourceState.supplierStorefronts ?? [],
       organizations:
         sourceState.organizations && sourceState.organizations.length > 0
           ? sourceState.organizations
@@ -1237,6 +1252,30 @@ export class TradeLinkRepositoryStore {
           (!product.expiresAt || Date.parse(product.expiresAt) > Date.now());
       })
       .map((product) => structuredClone(product));
+  }
+
+  public listSupplierStorefronts(): SupplierStorefrontRecord[] {
+    return (this.state.supplierStorefronts || []).map((s) => structuredClone(s));
+  }
+
+  public getSupplierStorefront(supplierId: string): SupplierStorefrontRecord | null {
+    const found = (this.state.supplierStorefronts || []).find(
+      (s) => s.supplierId === supplierId || s.slug === supplierId || s.organizationId === supplierId
+    );
+    return found ? structuredClone(found) : null;
+  }
+
+  public upsertSupplierStorefront(record: SupplierStorefrontRecord): SupplierStorefrontRecord {
+    this.executeTransaction((tx) => {
+      if (!tx.supplierStorefronts) tx.supplierStorefronts = [];
+      const idx = tx.supplierStorefronts.findIndex((s) => s.supplierId === record.supplierId);
+      if (idx >= 0) {
+        tx.supplierStorefronts[idx] = structuredClone(record);
+      } else {
+        tx.supplierStorefronts.push(structuredClone(record));
+      }
+    });
+    return structuredClone(record);
   }
 
   // ============================================================================

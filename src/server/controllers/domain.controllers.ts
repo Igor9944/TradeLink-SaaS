@@ -54,6 +54,7 @@ import {
   StockMovementLegacyZodSchema,
   StripeCheckoutSessionZodSchema,
   StripeWebhookZodSchema,
+  SupplierStorefrontUpdateZodSchema,
   TranslationDetectZodSchema,
   TranslationTextZodSchema,
   validateCalculationPayload,
@@ -266,14 +267,90 @@ function parseAuditLogFilters(query: Record<string, string | undefined>): AuditL
   };
 }
 
+export interface StateChangeEvent {
+  id: string;
+  timestamp: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  actorId?: string;
+  actorName?: string;
+  actorRole?: any;
+  correlationId: string;
+  ipAddress: string;
+  details: string;
+  result: 'SUCCESS' | 'DENIED' | 'WARNING' | 'FAILURE' | 'PARTIAL';
+}
+
+export class TradeLinkStateChangeSubscriber {
+  private listeners: ((event: StateChangeEvent) => void)[] = [];
+
+  public subscribe(listener: (event: StateChangeEvent) => void): () => void {
+    this.listeners.push(listener);
+    return () => {
+      this.listeners = this.listeners.filter((l) => l !== listener);
+    };
+  }
+
+  public notify(event: StateChangeEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        console.error('StateChangeSubscriber error:', err);
+      }
+    }
+  }
+}
+
 export class TradeLinkApiApplication {
   private readonly services: TradeLinkDomainServices;
+  private readonly stateChangeSubscriber = new TradeLinkStateChangeSubscriber();
 
   constructor(
     private readonly repo: TradeLinkRepositoryStore,
     messagingAttachmentObjectStore?: MessagingAttachmentObjectStore
   ) {
     this.services = new TradeLinkDomainServices(repo, messagingAttachmentObjectStore);
+
+    // Automated event subscriber capturing all successful state changes to the repository
+    // and piping them into the auditLogs array for full traceability.
+    this.stateChangeSubscriber.subscribe((event) => {
+      const logRecord: AuditLogRecord = {
+        id: event.id,
+        timestamp: event.timestamp,
+        actorName: event.actorName || 'System',
+        actorRole: event.actorRole || 'ADMIN',
+        action: event.action,
+        targetType: event.targetType,
+        targetId: event.targetId,
+        result: event.result,
+        correlationId: event.correlationId,
+        ipAddress: event.ipAddress,
+        details: event.details,
+        actorId: event.actorId,
+        category: 'PLATFORM',
+        severity: 'INFO',
+      };
+      try {
+        this.repo.addAuditLog(logRecord);
+      } catch {
+        try {
+          const snap = this.repo.getSnapshot?.();
+          if (snap && Array.isArray(snap.auditLogs)) {
+            snap.auditLogs.unshift(logRecord);
+          }
+        } catch (_) {}
+      }
+    });
+  }
+
+  public subscribeToStateChanges(listener: (event: StateChangeEvent) => void): () => void {
+    return this.stateChangeSubscriber.subscribe(listener);
+  }
+
+  public emitStateChange(event: StateChangeEvent): void {
+    this.stateChangeSubscriber.notify(event);
   }
 
   private sanitizeKycDossierForActor(
@@ -362,6 +439,23 @@ export class TradeLinkApiApplication {
 
       if (['POST', 'PUT'].includes(ctx.method) && idempotencyKey) {
         storeIdempotencyResult(ctx, idempotencyKey, response);
+      }
+
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(ctx.method) && response.statusCode >= 200 && response.statusCode < 400) {
+        this.emitStateChange({
+          id: `state_evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toISOString(),
+          action: `${ctx.method}_${ctx.path.replace(/\//g, '_').toUpperCase()}`,
+          targetType: ctx.path.split('/')[3] || 'GENERAL',
+          targetId: ctx.params?.id || ctx.body?.id || 'GLOBAL',
+          actorId: ctx.user?.id,
+          actorName: ctx.user?.name || ctx.user?.email || 'System User',
+          actorRole: ctx.user?.role || 'ADMIN',
+          correlationId: ctx.correlationId,
+          ipAddress: ctx.ip || '127.0.0.1',
+          details: `Successful state change operation ${ctx.method} ${ctx.path}`,
+          result: 'SUCCESS',
+        });
       }
 
       const durationMs = performance.now() - start;
@@ -453,6 +547,23 @@ export class TradeLinkApiApplication {
       if (ctx.path.startsWith('/api/v1/kyc/')) {
         response = redactKycResponse(response);
       }
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(ctx.method) && response.statusCode >= 200 && response.statusCode < 400) {
+        this.emitStateChange({
+          id: `state_evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toISOString(),
+          action: `${ctx.method}_${ctx.path.replace(/\//g, '_').toUpperCase()}`,
+          targetType: ctx.path.split('/')[3] || 'GENERAL',
+          targetId: ctx.params?.id || ctx.body?.id || 'GLOBAL',
+          actorId: ctx.user?.id,
+          actorName: ctx.user?.name || ctx.user?.email || 'System User',
+          actorRole: ctx.user?.role || 'ADMIN',
+          correlationId: ctx.correlationId,
+          ipAddress: ctx.ip || '127.0.0.1',
+          details: `Successful async state change operation ${ctx.method} ${ctx.path}`,
+          result: 'SUCCESS',
+        });
+      }
+
       const durationMs = performance.now() - start;
       APM_TELEMETRY.record(`${ctx.method} ${ctx.path}`, durationMs, true);
       observabilityMetrics.recordHttpRequest(ctx.method, ctx.path, response.statusCode, durationMs);
@@ -532,6 +643,186 @@ export class TradeLinkApiApplication {
 
   private async routeAsyncRequest(ctx: ServerRequestContext): Promise<ServerResponsePayload> {
     const { method, path } = ctx;
+
+    // ========================================================================
+    // MODULE 001 — SITE PUBLIC, CMS INSTITUTIONNEL & DEMANDES DE CONTACT
+    // ========================================================================
+    if (method === 'GET' && path === '/api/v1/public/institutional/pages') {
+      const result = await this.services.listPublicEditorialPagesService({
+        search: typeof ctx.query?.search === 'string' ? ctx.query.search : undefined,
+      });
+      return this.ok(ctx, result, 200);
+    }
+
+    if (method === 'GET' && /^\/api\/v1\/public\/institutional\/pages\/[^/]+$/.test(path)) {
+      const slug = decodeURIComponent(path.replace('/api/v1/public/institutional/pages/', ''));
+      const page = await this.services.getPublicEditorialPageService(slug);
+      return this.ok(ctx, { page }, 200);
+    }
+
+    if (method === 'POST' && path === '/api/v1/public/contact') {
+      const result = await this.services.submitPublicContactInquiryService(ctx.body, {
+        headers: ctx.headers,
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(
+        ctx,
+        {
+          inquiry: result.inquiry,
+          referenceCode: result.inquiry.referenceCode,
+          replayed: result.replayed,
+        },
+        result.replayed ? 200 : 201
+      );
+    }
+
+    // ========================================================================
+    // MODULE 006 — ANNUAIRE & VITRINES FOURNISSEURS PUBLICS / B2B
+    // ========================================================================
+    if (method === 'GET' && path === '/api/v1/public/suppliers') {
+      const pagination = validatePaginationAndFilters(ctx.query);
+      const res = this.services.listPublicSuppliersService({
+        search: typeof ctx.query?.search === 'string' ? ctx.query.search : undefined,
+        country: typeof ctx.query?.country === 'string' ? ctx.query.country : undefined,
+        sector: typeof ctx.query?.sector === 'string' ? ctx.query.sector : undefined,
+        verifiedOnly: ctx.query?.verifiedOnly === 'true',
+        page: pagination.page,
+        limit: pagination.limit,
+      });
+      return this.ok(ctx, res, 200);
+    }
+
+    if (method === 'GET' && /^\/api\/v1\/public\/suppliers\/[^/]+$/.test(path)) {
+      const idOrSlug = path.replace('/api/v1/public/suppliers/', '');
+      const detail = this.services.getPublicSupplierDetailService(idOrSlug);
+      return this.ok(ctx, detail, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/supplier/storefront') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['FOURNISSEUR', 'ADMIN']);
+      const targetSupplierId = typeof ctx.query?.supplierId === 'string' ? ctx.query.supplierId : undefined;
+      const storefront = this.services.getSupplierStorefrontService(user, targetSupplierId);
+      return this.ok(ctx, storefront, 200);
+    }
+
+    if (method === 'PUT' && path === '/api/v1/supplier/storefront') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['FOURNISSEUR', 'ADMIN']);
+      const payload = parseWithZod(SupplierStorefrontUpdateZodSchema, ctx.body, 'INVALID_SUPPLIER_STOREFRONT');
+      const targetSupplierId = typeof ctx.query?.supplierId === 'string' ? ctx.query.supplierId : undefined;
+      const storefront = this.services.updateSupplierStorefrontService(
+        user,
+        payload,
+        targetSupplierId,
+        ctx.correlationId,
+        ctx.ipAddress
+      );
+      return this.ok(ctx, storefront, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/supplier/dashboard-summary') {
+      const user = requireAuthenticatedSession(ctx);
+      enforceRBACAndOwnership(ctx, ['FOURNISSEUR', 'ADMIN']);
+      const targetSupplierId = typeof ctx.query?.supplierId === 'string' ? ctx.query.supplierId : undefined;
+      const summary = this.services.getSupplierDashboardSummaryService(user, targetSupplierId);
+      return this.ok(ctx, summary, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/admin/institutional/pages') {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const user = requireAuthenticatedSession(ctx);
+      const result = await this.services.adminListEditorialPagesService(user, {
+        status: typeof ctx.query?.status === 'string' ? ctx.query.status : undefined,
+        search: typeof ctx.query?.search === 'string' ? ctx.query.search : undefined,
+      });
+      return this.ok(ctx, result, 200);
+    }
+
+    if (method === 'GET' && /^\/api\/v1\/admin\/institutional\/pages\/[^/]+$/.test(path)) {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const user = requireAuthenticatedSession(ctx);
+      const slug = decodeURIComponent(path.replace('/api/v1/admin/institutional/pages/', ''));
+      const page = await this.services.adminGetEditorialPageService(user, slug);
+      return this.ok(ctx, { page }, 200);
+    }
+
+    if (method === 'PUT' && /^\/api\/v1\/admin\/institutional\/pages\/[^/]+$/.test(path)) {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const user = requireAuthenticatedSession(ctx);
+      const slug = decodeURIComponent(path.replace('/api/v1/admin/institutional/pages/', ''));
+      const page = await this.services.adminUpdateEditorialPageService(user, slug, ctx.body, {
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, { page }, 200);
+    }
+
+    if (method === 'POST' && /^\/api\/v1\/admin\/institutional\/pages\/[^/]+\/publish$/.test(path)) {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const user = requireAuthenticatedSession(ctx);
+      const slug = decodeURIComponent(
+        path.replace('/api/v1/admin/institutional/pages/', '').replace('/publish', '')
+      );
+      const page = await this.services.adminTransitionEditorialPageStatusService(user, slug, 'PUBLISHED', {
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, { page }, 200);
+    }
+
+    if (method === 'POST' && /^\/api\/v1\/admin\/institutional\/pages\/[^/]+\/archive$/.test(path)) {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const user = requireAuthenticatedSession(ctx);
+      const slug = decodeURIComponent(
+        path.replace('/api/v1/admin/institutional/pages/', '').replace('/archive', '')
+      );
+      const page = await this.services.adminTransitionEditorialPageStatusService(user, slug, 'ARCHIVED', {
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, { page }, 200);
+    }
+
+    if (method === 'POST' && /^\/api\/v1\/admin\/institutional\/pages\/[^/]+\/draft$/.test(path)) {
+      enforceRBACAndOwnership(ctx, ['ADMIN']);
+      const user = requireAuthenticatedSession(ctx);
+      const slug = decodeURIComponent(
+        path.replace('/api/v1/admin/institutional/pages/', '').replace('/draft', '')
+      );
+      const page = await this.services.adminTransitionEditorialPageStatusService(user, slug, 'DRAFT', {
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, { page }, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/admin/institutional/inquiries') {
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'SUPPORT']);
+      const user = requireAuthenticatedSession(ctx);
+      const result = await this.services.adminListContactInquiriesService(user, {
+        status: typeof ctx.query?.status === 'string' ? ctx.query.status : undefined,
+        subject: typeof ctx.query?.subject === 'string' ? ctx.query.subject : undefined,
+        assignedToUserId:
+          typeof ctx.query?.assignedToUserId === 'string' ? ctx.query.assignedToUserId : undefined,
+        search: typeof ctx.query?.search === 'string' ? ctx.query.search : undefined,
+        page: ctx.query?.page ? parseInt(ctx.query.page, 10) : 1,
+        limit: ctx.query?.limit ? parseInt(ctx.query.limit, 10) : 20,
+      });
+      return this.ok(ctx, result, 200);
+    }
+
+    if (method === 'PATCH' && /^\/api\/v1\/admin\/institutional\/inquiries\/[^/]+$/.test(path)) {
+      enforceRBACAndOwnership(ctx, ['ADMIN', 'SUPPORT']);
+      const user = requireAuthenticatedSession(ctx);
+      const id = decodeURIComponent(path.replace('/api/v1/admin/institutional/inquiries/', ''));
+      const inquiry = await this.services.adminUpdateContactInquiryService(user, id, ctx.body, {
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress,
+      });
+      return this.ok(ctx, { inquiry }, 200);
+    }
 
     if (method === 'GET' && path === '/api/v1/production/lines') {
       const user = requireAuthenticatedSession(ctx);
@@ -1425,6 +1716,11 @@ export class TradeLinkApiApplication {
         website,
         commercialDescription,
         requestedRole,
+        accountProfileType,
+        transportLicenseNumber,
+        fleetSize,
+        serviceZones,
+        vehicleTypes,
         termsAccepted,
         privacyAccepted,
       } = parsedBody;
@@ -1446,6 +1742,11 @@ export class TradeLinkApiApplication {
         website: website ? String(website) : undefined,
         commercialDescription: commercialDescription ? String(commercialDescription) : undefined,
         requestedRole: requestedRole ? String(requestedRole) : 'CLIENT',
+        accountProfileType,
+        transportLicenseNumber: transportLicenseNumber ? String(transportLicenseNumber) : undefined,
+        fleetSize: fleetSize !== undefined ? Number(fleetSize) : undefined,
+        serviceZones: Array.isArray(serviceZones) ? serviceZones : undefined,
+        vehicleTypes: Array.isArray(vehicleTypes) ? vehicleTypes : undefined,
         termsAccepted: termsAccepted !== undefined ? Boolean(termsAccepted) : undefined,
         privacyAccepted: privacyAccepted !== undefined ? Boolean(privacyAccepted) : undefined,
         correlationId: ctx.correlationId,
@@ -2444,6 +2745,13 @@ export class TradeLinkApiApplication {
       return this.ok(ctx, cat);
     }
 
+    if (method === 'GET' && path.startsWith('/api/v1/catalog/categories/') && path.endsWith('/history')) {
+      const user = requireAuthenticatedSession(ctx);
+      const categoryId = path.replace('/api/v1/catalog/categories/', '').replace('/history', '');
+      const history = this.services.getCatalogCategoryHistoryService(user, categoryId);
+      return this.ok(ctx, history);
+    }
+
     if (method === 'GET' && path.startsWith('/api/v1/catalog/categories/')) {
       const categoryId = path.replace('/api/v1/catalog/categories/', '');
       const cat = this.services.getCatalogCategoryDetailService(categoryId);
@@ -2604,6 +2912,24 @@ export class TradeLinkApiApplication {
       const productId = path.replace('/api/v1/catalog/products/', '').replace('/reactivate', '');
       const reactivated = this.services.reactivateCatalogProductService(user, productId, ctx.correlationId, ctx.ipAddress);
       return this.ok(ctx, reactivated);
+    }
+
+    if (method === 'PUT' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/renew')) {
+      const user = requireAuthenticatedSession(ctx);
+      const productId = path.replace('/api/v1/catalog/products/', '').replace('/renew', '');
+      const payload = parseWithZod(
+        z.object({ expiresAt: z.string().datetime({ offset: true }).optional() }).strict(),
+        ctx.body || {},
+        'INVALID_PRODUCT_RENEWAL'
+      );
+      const renewed = this.services.renewCatalogProductService(
+        user,
+        productId,
+        payload.expiresAt,
+        ctx.correlationId,
+        ctx.ipAddress
+      );
+      return this.ok(ctx, renewed);
     }
 
     if (method === 'POST' && path.startsWith('/api/v1/catalog/products/') && path.endsWith('/submit')) {
@@ -6524,6 +6850,80 @@ export class TradeLinkApiApplication {
         format,
         roleOverride: ctx.query?.roleOverride as any,
       });
+      return this.ok(ctx, exported, 200);
+    }
+
+    // ============================================================================
+    // 31. BUSINESS INTELLIGENCE & ANALYSES PRÉDICTIVES (VOLUME 1)
+    // ============================================================================
+    if (method === 'GET' && path === '/api/v1/analytics/bi/overview') {
+      const user = requireAuthenticatedSession(ctx);
+      const period = (ctx.query?.period as any) || '30D';
+      const bundle = this.services.getBiOverviewService(user, period);
+      return this.ok(ctx, bundle, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/analytics/bi/commercial') {
+      const user = requireAuthenticatedSession(ctx);
+      const res = this.services.getBiCommercialService(user);
+      return this.ok(ctx, res, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/analytics/bi/international') {
+      const user = requireAuthenticatedSession(ctx);
+      const res = this.services.getBiInternationalService(user);
+      return this.ok(ctx, res, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/analytics/bi/margins') {
+      const user = requireAuthenticatedSession(ctx);
+      const res = this.services.getBiMarginsService(user);
+      return this.ok(ctx, res, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/analytics/bi/logistics') {
+      const user = requireAuthenticatedSession(ctx);
+      const res = this.services.getBiLogisticsService(user);
+      return this.ok(ctx, res, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/analytics/bi/forecasts') {
+      const user = requireAuthenticatedSession(ctx);
+      const res = this.services.getBiForecastsService(user);
+      return this.ok(ctx, res, 200);
+    }
+
+    if (method === 'GET' && path === '/api/v1/analytics/bi/reports') {
+      const user = requireAuthenticatedSession(ctx);
+      const reports = this.services.listBiCustomReportsService(user);
+      return this.ok(ctx, reports, 200);
+    }
+
+    if (method === 'POST' && path === '/api/v1/analytics/bi/reports') {
+      const user = requireAuthenticatedSession(ctx);
+      const report = this.services.createBiCustomReportService(user, ctx.body || {});
+      return this.ok(ctx, report, 201);
+    }
+
+    if (method === 'PUT' && path.startsWith('/api/v1/analytics/bi/reports/')) {
+      const user = requireAuthenticatedSession(ctx);
+      const id = path.replace('/api/v1/analytics/bi/reports/', '');
+      const report = this.services.updateBiCustomReportService(user, id, ctx.body || {});
+      return this.ok(ctx, report, 200);
+    }
+
+    if (method === 'DELETE' && path.startsWith('/api/v1/analytics/bi/reports/')) {
+      const user = requireAuthenticatedSession(ctx);
+      const id = path.replace('/api/v1/analytics/bi/reports/', '');
+      const success = this.services.deleteBiCustomReportService(user, id);
+      return this.ok(ctx, { success }, 200);
+    }
+
+    if ((method === 'GET' || method === 'POST') && path === '/api/v1/analytics/bi/export') {
+      const user = requireAuthenticatedSession(ctx);
+      const format = ((ctx.query?.format || ctx.body?.format || 'CSV') as string).toUpperCase() as 'CSV' | 'XLSX' | 'JSON' | 'PDF';
+      const period = (ctx.query?.period || ctx.body?.period || '30D') as any;
+      const exported = this.services.exportBiDataService(user, format, period);
       return this.ok(ctx, exported, 200);
     }
 

@@ -4,8 +4,7 @@
 // Falls back to in-process Map when Redis is unavailable.
 // ============================================================================
 
-import type Redis from 'ioredis';
-import { TradeLinkRedisManager } from '../../server/database/redis.client';
+
 
 export interface CachedTranslation {
   translatedText: string;
@@ -43,16 +42,15 @@ export class RedisTranslationCache {
     return RedisTranslationCache.instance;
   }
 
-  private getRedisClient(): Redis | null {
-    // Access the private ioRedisClient — only used for cache operations, never for auth
-    return (TradeLinkRedisManager as unknown as Record<string, unknown>)['ioRedisClient'] as Redis | null;
+  private async getRedisClient(): Promise<any | null> {
+    return null;
   }
 
   public async get(cacheKey: string): Promise<CachedTranslation | null> {
     if (!isCacheEnabled()) return null;
 
     const redisKey = `${CACHE_KEY_PREFIX}${cacheKey}`;
-    const client = this.getRedisClient();
+    const client = await this.getRedisClient();
 
     if (client) {
       try {
@@ -88,7 +86,7 @@ export class RedisTranslationCache {
 
     const redisKey = `${CACHE_KEY_PREFIX}${cacheKey}`;
     const json = JSON.stringify(data);
-    const client = this.getRedisClient();
+    const client = await this.getRedisClient();
 
     if (client) {
       try {
@@ -107,7 +105,7 @@ export class RedisTranslationCache {
 
   public async invalidate(cacheKey: string): Promise<void> {
     const redisKey = `${CACHE_KEY_PREFIX}${cacheKey}`;
-    const client = this.getRedisClient();
+    const client = await this.getRedisClient();
 
     if (client) {
       try {

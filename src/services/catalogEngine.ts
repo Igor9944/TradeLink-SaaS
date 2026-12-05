@@ -16,6 +16,7 @@ import type {
   Icon3DName,
 } from '../types';
 import { getSecureRandomAlphanumeric } from './securityCrypto';
+import { isFuzzyMatch, normalizeSearchText } from './globalSearchAndAnalyticsEngine';
 
 Decimal.set({ precision: 34, rounding: Decimal.ROUND_HALF_UP });
 
@@ -31,6 +32,32 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
     imageUrl: '/images/categories/cold-chain.jpg',
     displayOrder: 1,
     isActive: true,
+    allowedProductTypes: ['PRODUCT', 'SERVICE'],
+    attributes: [
+      {
+        id: 'attr-cold-temp-range',
+        key: 'temperatureRange',
+        label: { fr: 'Plage thermique', en: 'Temperature range', ar: 'نطاق الحرارة', es: '' },
+        type: 'RANGE',
+        required: false,
+        unit: '°C',
+      },
+      {
+        id: 'attr-cold-atp',
+        key: 'atpCertified',
+        label: { fr: 'Certification ATP', en: 'ATP certified', ar: 'شهادة ATP', es: '' },
+        type: 'BOOLEAN',
+        required: false,
+      },
+      {
+        id: 'attr-cold-certifications',
+        key: 'certifications',
+        label: { fr: 'Normes qualité', en: 'Quality standards', ar: 'معايير الجودة', es: '' },
+        type: 'MULTI_SELECT',
+        required: false,
+        options: ['ISO 22000', 'HACCP', 'GLOBALG.A.P.', 'BIO_EU', 'HALAL'],
+      },
+    ],
     name: {
       fr: 'Chaîne du Froid & Agroalimentaire',
       en: 'Cold Chain & Agro-industry',
@@ -93,6 +120,33 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
     imageUrl: '/images/categories/machinery.jpg',
     displayOrder: 2,
     isActive: true,
+    allowedProductTypes: ['PRODUCT', 'SERVICE'],
+    attributes: [
+      {
+        id: 'attr-ind-power',
+        key: 'powerKw',
+        label: { fr: 'Puissance nominale', en: 'Rated power', ar: 'القدرة الاسمية', es: '' },
+        type: 'MEASUREMENT',
+        required: false,
+        unit: 'kW',
+      },
+      {
+        id: 'attr-ind-voltage',
+        key: 'voltage',
+        label: { fr: 'Tension électrique', en: 'Electrical voltage', ar: 'الجهد الكهربائي', es: '' },
+        type: 'SELECT',
+        required: false,
+        options: ['230V Monophasé', '400V Triphasé', '690V Industriel', 'Hybride / Solaire'],
+      },
+      {
+        id: 'attr-ind-warranty',
+        key: 'warrantyMonths',
+        label: { fr: 'Garantie constructeur', en: 'Manufacturer warranty', ar: 'ضمان المصنع', es: '' },
+        type: 'NUMBER',
+        required: false,
+        unit: 'mois',
+      },
+    ],
     name: {
       fr: 'Équipements Industriels & Machines',
       en: 'Industrial Equipment & Machinery',
@@ -135,6 +189,31 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
     imageUrl: '/images/categories/pharma.jpg',
     displayOrder: 3,
     isActive: true,
+    allowedProductTypes: ['PRODUCT', 'SERVICE'],
+    attributes: [
+      {
+        id: 'attr-pharma-grade',
+        key: 'complianceStandard',
+        label: { fr: 'Norme réglementaire', en: 'Regulatory standard', ar: 'المعيار التنظيمي', es: '' },
+        type: 'SELECT',
+        required: false,
+        options: ['CE Médical', 'ISO 13485', 'EU GDP', 'FDA 510(k)'],
+      },
+      {
+        id: 'attr-pharma-sterile',
+        key: 'sterileLot',
+        label: { fr: 'Lot stérile scellé', en: 'Sealed sterile batch', ar: 'دفعة معقمة مختومة', es: '' },
+        type: 'BOOLEAN',
+        required: false,
+      },
+      {
+        id: 'attr-pharma-expiry',
+        key: 'batchExpiryDate',
+        label: { fr: 'Date limite d’utilisation lot', en: 'Batch expiration date', ar: 'تاريخ انتهاء الصلاحية', es: '' },
+        type: 'DATE',
+        required: false,
+      },
+    ],
     name: {
       fr: 'Pharmaceutique & Dispositifs Médicaux',
       en: 'Pharmaceuticals & Medical Devices',
@@ -177,6 +256,31 @@ export const INITIAL_CATALOG_CATEGORIES: ProductCategoryRecord[] = [
     imageUrl: '/images/categories/textile.jpg',
     displayOrder: 4,
     isActive: true,
+    allowedProductTypes: ['PRODUCT', 'SERVICE'],
+    attributes: [
+      {
+        id: 'attr-textile-composition',
+        key: 'fiberComposition',
+        label: { fr: 'Composition fibre', en: 'Fiber composition', ar: 'تركيب الألياف', es: '' },
+        type: 'TEXT',
+        required: false,
+      },
+      {
+        id: 'attr-textile-grammage',
+        key: 'fabricWeightGsm',
+        label: { fr: 'Grammage tissu', en: 'Fabric weight', ar: 'وزن القماش', es: '' },
+        type: 'MEASUREMENT',
+        required: false,
+        unit: 'g/m²',
+      },
+      {
+        id: 'attr-textile-oeko',
+        key: 'oekoTexStandard100',
+        label: { fr: 'Certifié OEKO-TEX 100', en: 'OEKO-TEX 100 certified', ar: 'معتمد OEKO-TEX 100', es: '' },
+        type: 'BOOLEAN',
+        required: false,
+      },
+    ],
     name: {
       fr: 'Textile, Cuir & Matières Premières',
       en: 'Textiles, Leather & Raw Materials',
@@ -216,7 +320,7 @@ export interface CatalogFilterCriteria {
   updatedFrom?: string;
   updatedTo?: string;
   attributes?: Record<string, string>;
-  sortBy?: 'PRICE_ASC' | 'PRICE_DESC' | 'NEWEST' | 'NAME_ASC' | 'AVAILABILITY_DESC';
+  sortBy?: 'RELEVANCE' | 'PRICE_ASC' | 'PRICE_DESC' | 'NEWEST' | 'NAME_ASC' | 'AVAILABILITY_DESC';
   page?: number;
   limit?: number;
 }
@@ -229,6 +333,8 @@ export interface CatalogSearchResult {
   facets: {
     categoriesCount: Record<string, number>;
     countriesCount: Record<string, number>;
+    statusesCount?: Record<string, number>;
+    productTypesCount?: Record<string, number>;
     minPriceDetected: string;
     maxPriceDetected: string;
   };
@@ -623,6 +729,12 @@ export class CentralCatalogEngine {
       throw err;
     }
 
+    // 2bis. Validation stricte des valeurs d'attributs typés fournies
+    const targetCategory = params.categoryId ? this.categories.get(params.categoryId) : undefined;
+    if (targetCategory && params.attributes && Object.keys(params.attributes).length > 0) {
+      this.validateProvidedAttributes(targetCategory, params.attributes);
+    }
+
     const id = `prod-${Date.now()}-${getSecureRandomAlphanumeric(5)}`;
     const now = new Date().toISOString();
 
@@ -679,6 +791,52 @@ export class CentralCatalogEngine {
 
     this.products.set(id, productRecord);
     return structuredClone(productRecord);
+  }
+
+  private validateProvidedAttributes(
+    category: ProductCategoryRecord,
+    attributes: Record<string, string | number | boolean | string[]>
+  ): void {
+    if (!category.attributes || category.attributes.length === 0) return;
+    const byKey = new Map(category.attributes.map((attr) => [attr.key, attr]));
+    for (const [key, value] of Object.entries(attributes)) {
+      const def = byKey.get(key);
+      if (!def || value === undefined || value === null || value === '') continue;
+      const valid = this.isAttributeValueValid(def, value);
+      if (!valid) {
+        const err = new Error(`INVALID_PRODUCT_ATTRIBUTE_VALUE:${key}`);
+        (err as any).statusCode = 400;
+        throw err;
+      }
+    }
+  }
+
+  private isAttributeValueValid(
+    definition: ProductCategoryAttribute,
+    value: string | number | boolean | string[]
+  ): boolean {
+    if (definition.type === 'NUMBER' || definition.type === 'MEASUREMENT') {
+      return typeof value !== 'boolean' && !Array.isArray(value) && Number.isFinite(Number(value));
+    }
+    if (definition.type === 'SELECT') {
+      return !definition.options?.length || definition.options.includes(String(value));
+    }
+    if (definition.type === 'MULTI_SELECT') {
+      return Array.isArray(value) && value.every((option) => !definition.options?.length || definition.options.includes(option));
+    }
+    if (definition.type === 'BOOLEAN') {
+      return typeof value === 'boolean';
+    }
+    if (definition.type === 'TEXT') {
+      return typeof value === 'string' && value.trim().length > 0;
+    }
+    if (definition.type === 'RANGE') {
+      return typeof value === 'string' && /^\s*-?\d+(?:\.\d+)?\s*(?:-|–|to)\s*-?\d+(?:\.\d+)?\s*$/i.test(value);
+    }
+    if (definition.type === 'DATE') {
+      return !Number.isNaN(Date.parse(String(value)));
+    }
+    return true;
   }
 
   public updateProduct(
@@ -744,6 +902,12 @@ export class CentralCatalogEngine {
       nextStatus = 'DRAFT';
     } else if (actorRole === 'FOURNISSEUR' && ['REJECTED', 'INCOMPLETE'].includes(currentStatus)) {
       nextStatus = 'DRAFT';
+    }
+
+    const targetCategoryId = safeUpdates.categoryId || existing.categoryId;
+    const targetCategory = targetCategoryId ? this.categories.get(targetCategoryId) : undefined;
+    if (targetCategory && safeUpdates.attributes) {
+      this.validateProvidedAttributes(targetCategory, safeUpdates.attributes);
     }
 
     const updated: ProductItem = {
@@ -1103,15 +1267,121 @@ export class CentralCatalogEngine {
     return structuredClone(existing);
   }
 
+  public syncExpiredProducts(nowMs = Date.now()): ProductItem[] {
+    const expiredNow: ProductItem[] = [];
+    for (const [id, prod] of this.products.entries()) {
+      const st = prod.status || (prod.isPublished ? 'PUBLISHED' : 'DRAFT');
+      if (st === 'PUBLISHED' && prod.expiresAt) {
+        const exp = Date.parse(prod.expiresAt);
+        if (Number.isFinite(exp) && exp <= nowMs) {
+          prod.status = 'EXPIRED';
+          prod.isPublished = false;
+          prod.updatedAt = new Date(nowMs).toISOString();
+          this.products.set(id, prod);
+          expiredNow.push(structuredClone(prod));
+        }
+      }
+    }
+    return expiredNow;
+  }
+
+  public renewProduct(
+    id: string,
+    actorId: string,
+    actorRole: string,
+    newExpiresAt?: string
+  ): ProductItem {
+    const existing = this.products.get(id);
+    if (!existing) {
+      const err = new Error('PRODUCT_NOT_FOUND');
+      (err as any).statusCode = 404;
+      throw err;
+    }
+    if (actorRole !== 'ADMIN' && existing.supplierId !== actorId) {
+      const err = new Error('FORBIDDEN_IDOR_PRODUCT_OWNERSHIP');
+      (err as any).statusCode = 403;
+      throw err;
+    }
+    const currentStatus = existing.status || (existing.isPublished ? 'PUBLISHED' : 'DRAFT');
+    if (currentStatus !== 'EXPIRED') {
+      const err = new Error('INVALID_PRODUCT_RENEWAL_TRANSITION');
+      (err as any).statusCode = 409;
+      throw err;
+    }
+    const resolvedExpiresAt =
+      newExpiresAt || new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString();
+    const parsedExp = Date.parse(resolvedExpiresAt);
+    if (!Number.isFinite(parsedExp) || parsedExp <= Date.now()) {
+      const err = new Error('INVALID_FUTURE_EXPIRATION_DATE');
+      (err as any).statusCode = 400;
+      throw err;
+    }
+
+    const issues = this.getProductSubmissionIssues(existing);
+    existing.expiresAt = new Date(parsedExp).toISOString();
+    if (actorRole === 'ADMIN' && issues.length === 0) {
+      existing.status = 'PUBLISHED';
+      existing.isPublished = true;
+      existing.publishedAt = new Date().toISOString();
+    } else {
+      existing.status = issues.length > 0 ? 'INCOMPLETE' : 'PENDING_REVIEW';
+      existing.isPublished = false;
+    }
+    existing.updatedAt = new Date().toISOString();
+    this.products.set(id, existing);
+    return structuredClone(existing);
+  }
+
   // ==========================================================================
   // 4. MOTEUR DE RECHERCHE & FILTRES CLIENT / B2B
   // ==========================================================================
+
+  private computeSearchRelevance(p: ProductItem, rawQuery: string): number {
+    const q = normalizeSearchText(rawQuery);
+    if (!q) return 0;
+
+    const skuNorm = normalizeSearchText(p.sku);
+    if (skuNorm === q) return 100;
+    if (skuNorm.includes(q)) return 85;
+
+    const names = [p.name.fr, p.name.en, p.name.ar].filter(Boolean) as string[];
+    const descs = [
+      p.shortDescription?.fr, p.shortDescription?.en, p.shortDescription?.ar,
+      p.description.fr, p.description.en, p.description.ar,
+    ].filter(Boolean) as string[];
+
+    for (const n of names) {
+      const normN = normalizeSearchText(n);
+      if (normN.startsWith(q)) return 80;
+      if (normN.includes(q)) return 65;
+    }
+
+    const secondaryFields = [
+      ...descs,
+      p.supplierName,
+      p.brand || '',
+      p.manufacturer || '',
+      ...(p.tags || []),
+      ...(p.specifications?.map((s) => `${s.key} ${s.value}`) || []),
+      ...Object.values(p.attributes || {}).map((v) => (Array.isArray(v) ? v.join(' ') : String(v))),
+    ];
+    for (const field of secondaryFields) {
+      if (normalizeSearchText(field).includes(q)) return 50;
+    }
+
+    const fuzzyTargets = [...names, p.sku, p.supplierName, ...(p.tags || [])];
+    if (fuzzyTargets.some((target) => isFuzzyMatch(rawQuery, target))) {
+      return 25;
+    }
+    return 0;
+  }
 
   public searchProducts(
     criteria: CatalogFilterCriteria,
     userRole = 'CLIENT',
     userId?: string
   ): CatalogSearchResult {
+    this.syncExpiredProducts();
     let list = Array.from(this.products.values());
     const now = Date.now();
     const statusOf = (product: ProductItem): ProductStatus =>
@@ -1141,26 +1411,17 @@ export class CentralCatalogEngine {
       list = list.filter((product) => (product.visibility || 'PUBLIC') === criteria.visibility);
     }
 
-    // 2. Recherche Textuelle
+    // 2. Recherche Textuelle + Tolérance aux fautes de frappe (Levenshtein) & Score de Pertinence
+    const relevanceById = new Map<string, number>();
     if (criteria.search?.trim()) {
-      const q = criteria.search.toLowerCase().trim();
+      const rawQuery = criteria.search.trim();
       list = list.filter((p) => {
-        const skuMatch = p.sku.toLowerCase().includes(q);
-        const nameFr = p.name.fr?.toLowerCase().includes(q) ?? false;
-        const nameEn = p.name.en?.toLowerCase().includes(q) ?? false;
-        const nameAr = p.name.ar?.toLowerCase().includes(q) ?? false;
-        const descFr = p.description.fr?.toLowerCase().includes(q) ?? false;
-        const descEn = p.description.en?.toLowerCase().includes(q) ?? false;
-        const descAr = p.description.ar?.toLowerCase().includes(q) ?? false;
-        const suppMatch = p.supplierName.toLowerCase().includes(q);
-        const specMatch = p.specifications?.some((s) => s.value.toLowerCase().includes(q)) ?? false;
-        const attributeMatch = Object.values(p.attributes || {}).some((value) =>
-          Array.isArray(value)
-            ? value.some((entry) => entry.toLowerCase().includes(q))
-            : String(value).toLowerCase().includes(q)
-        );
-        const tagMatch = p.tags?.some((tag) => tag.toLowerCase().includes(q)) ?? false;
-        return skuMatch || nameFr || nameEn || nameAr || descFr || descEn || descAr || suppMatch || specMatch || attributeMatch || tagMatch;
+        const score = this.computeSearchRelevance(p, rawQuery);
+        if (score > 0) {
+          relevanceById.set(p.id, score);
+          return true;
+        }
+        return false;
       });
     }
 
@@ -1212,9 +1473,6 @@ export class CentralCatalogEngine {
     if (criteria.supplierId) {
       list = list.filter((p) => p.supplierId === criteria.supplierId);
     }
-    if (criteria.productType) {
-      list = list.filter((p) => (p.productType || 'PRODUCT') === criteria.productType);
-    }
 
     // 10. Filtre Statut spécifique
     if (criteria.status) {
@@ -1250,18 +1508,31 @@ export class CentralCatalogEngine {
     // Calcul des Facettes sur les résultats filtrés
     const categoriesCount: Record<string, number> = {};
     const countriesCount: Record<string, number> = {};
+    const statusesCount: Record<string, number> = {};
+    const productTypesCount: Record<string, number> = {};
     let minPriceVal = list.length > 0 ? list[0].unitPrice : '0.00';
     let maxPriceVal = list.length > 0 ? list[0].unitPrice : '0.00';
 
     for (const p of list) {
       categoriesCount[p.category] = (categoriesCount[p.category] || 0) + 1;
       countriesCount[p.originCountry] = (countriesCount[p.originCountry] || 0) + 1;
+      const st = statusOf(p);
+      statusesCount[st] = (statusesCount[st] || 0) + 1;
+      const pt = p.productType || 'PRODUCT';
+      productTypesCount[pt] = (productTypesCount[pt] || 0) + 1;
       if (new Decimal(p.unitPrice).lt(minPriceVal)) minPriceVal = p.unitPrice;
       if (new Decimal(p.unitPrice).gt(maxPriceVal)) maxPriceVal = p.unitPrice;
     }
 
     // 11. Tri
     switch (criteria.sortBy) {
+      case 'RELEVANCE':
+        list.sort((a, b) => {
+          const scoreDiff = (relevanceById.get(b.id) || 0) - (relevanceById.get(a.id) || 0);
+          if (scoreDiff !== 0) return scoreDiff;
+          return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+        });
+        break;
       case 'PRICE_ASC':
         list.sort((a, b) => new Decimal(a.unitPrice).minus(b.unitPrice).toNumber());
         break;
@@ -1296,6 +1567,8 @@ export class CentralCatalogEngine {
       facets: {
         categoriesCount,
         countriesCount,
+        statusesCount,
+        productTypesCount,
         minPriceDetected: minPriceVal,
         maxPriceDetected: maxPriceVal,
       },

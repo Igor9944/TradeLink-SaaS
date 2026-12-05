@@ -1,4 +1,4 @@
-﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — ESPACE ADMINISTRATEUR COMPLET & SOUVERAIN (PAGES 11 À 22)
 // 10 PILIERS : Dashboard, Utilisateurs, KYC J+7, Commercial, Finance (Decimal.js),
@@ -43,6 +43,7 @@ import { SUPPORTED_AI_MODELS } from '../services/aiIntelligenceEngine';
 import { TranslationGlossaryAdminView } from '../components/translation/TranslationGlossaryAdminView';
 import { CommercialDocumentViewerModal } from '../components/CommercialDocumentViewerModal';
 import { AdminAuditActivity, AdminAuditWorkspace, AdminSecurityAlertSummary } from '../components/admin/AdminAuditWorkspace';
+import { AdminInstitutionalWorkspace } from '../components/admin/AdminInstitutionalWorkspace';
 import {
   ImportExportFormat,
   EnvelopeCipherResult,
@@ -500,7 +501,7 @@ export const AdminWorkspacePage: React.FC<{
   const [newRoomKnocking, setNewRoomKnocking] = useState(true);
 
   // États Section 10 (Paramètres Généraux)
-  const [settingsTab, setSettingsTab] = useState<'general' | 'notifications' | 'fiscal' | 'rbac' | 'payments' | 'admins'>('general');
+  const [settingsTab, setSettingsTab] = useState<'general' | 'notifications' | 'fiscal' | 'rbac' | 'payments' | 'admins' | 'institutional'>('general');
   const [platformName, setPlatformName] = useState('TradeLink Global SaaS');
   const [defaultTimezone, setDefaultTimezone] = useState('UTC+1 (Casablanca / Paris)');
   const [maintenanceMode, setMaintenanceMode] = useState(false);
@@ -4265,6 +4266,7 @@ export const AdminWorkspacePage: React.FC<{
                   { id: 'rbac', label: 'Matrice RBAC' },
                   { id: 'payments', label: 'Paiements & Séquestre' },
                   { id: 'admins', label: 'Administrateurs' },
+                  { id: 'institutional', label: 'Site Public & CMS' },
                 ].map((tab) => (
                   <Button
                     key={tab.id}
@@ -4582,6 +4584,11 @@ export const AdminWorkspacePage: React.FC<{
                   </div>
                 )}
               </div>
+            )}
+
+            {/* ONGLET 7 : SITE PUBLIC, CMS INSTITUTIONNEL & DEMANDES DE CONTACT */}
+            {settingsTab === 'institutional' && (
+              <AdminInstitutionalWorkspace mode="admin" />
             )}
           </Card>
         </div>

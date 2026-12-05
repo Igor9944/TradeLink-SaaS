@@ -90,6 +90,8 @@ model Organization {
   translationGlossaries   TranslationGlossary[]
   // Room Live Google Meet
   liveRooms               LiveRoom[]
+  publicEditorialPages    PublicEditorialPage[]
+  publicContactInquiries  PublicContactInquiry[]
 
   @@index([type, status])
 }
@@ -2242,3 +2244,60 @@ model MessageAttachmentObject {
 
   @@index([conversationId, createdAt])
 }
+
+model PublicEditorialPage {
+  id                  String    @id
+  organizationId      String    @default("org-tradelink-hq")
+  slug                String    @unique
+  status              String    @default("PUBLISHED")
+  version             Int       @default(1)
+  titleJson           Json
+  subtitleJson        Json
+  badgeJson           Json
+  seoTitleJson        Json
+  seoDescriptionJson  Json
+  sectionsJson        Json
+  primaryCtaLabelJson Json?
+  primaryCtaHref      String?
+  secondaryCtaLabelJson Json?
+  secondaryCtaHref    String?
+  updatedById         String?
+  publishedById       String?
+  publishedAt         DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+  deletedAt           DateTime?
+
+  organization        Organization @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId, status])
+}
+
+model PublicContactInquiry {
+  id                 String    @id
+  referenceCode      String    @unique
+  organizationId     String    @default("org-tradelink-hq")
+  fullName           String
+  companyName        String
+  registrationNumber String
+  email              String
+  phone              String
+  locale             String    @default("fr")
+  subject            String    @default("GENERAL")
+  message            String    @db.Text
+  status             String    @default("NEW")
+  assignedToUserId   String?
+  resolutionNote     String?   @db.Text
+  idempotencyKey     String?   @unique
+  correlationId      String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  respondedAt        DateTime?
+  deletedAt          DateTime?
+
+  organization       Organization @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId, status, createdAt])
+  @@index([assignedToUserId, status])
+}
+

@@ -2851,6 +2851,190 @@ export interface RoleSpecificAnalytics {
   cached: boolean;
 }
 
+// ============================================================================
+// MODULE 001 — SITE PUBLIC, CONTENUS INSTITUTIONNELS & DEMANDES DE CONTACT
+// ============================================================================
 
+export type OfficialLocale = 'fr' | 'en' | 'ar';
+export type LocalizedText = Record<OfficialLocale, string>;
+
+export type InstitutionalPageSlug =
+  | 'home'
+  | 'about'
+  | 'services'
+  | 'how-it-works'
+  | 'faq'
+  | 'blog'
+  | 'contact'
+  | 'legal'
+  | 'privacy'
+  | 'cookies';
+
+export type InstitutionalPageStatus = 'DRAFT' | 'PUBLISHED' | 'ARCHIVED';
+
+export type InstitutionalSectionKind =
+  | 'SERVICE'
+  | 'STEP'
+  | 'METRIC'
+  | 'FAQ_ITEM'
+  | 'ARTICLE'
+  | 'OFFICE'
+  | 'POLICY'
+  | 'HIGHLIGHT';
+
+export interface InstitutionalSectionRecord {
+  id: string;
+  kind: InstitutionalSectionKind;
+  order: number;
+  heading: LocalizedText;
+  body: LocalizedText;
+  meta?: LocalizedText;
+  badge?: LocalizedText;
+  icon?: Icon3DName;
+  image?: string;
+  ctaLabel?: LocalizedText;
+  ctaHref?: string;
+}
+
+export interface PublicEditorialPageRecord {
+  id: string;
+  organizationId: string;
+  slug: InstitutionalPageSlug;
+  status: InstitutionalPageStatus;
+  version: number;
+  title: LocalizedText;
+  subtitle: LocalizedText;
+  badge: LocalizedText;
+  seoTitle: LocalizedText;
+  seoDescription: LocalizedText;
+  sections: InstitutionalSectionRecord[];
+  primaryCtaLabel?: LocalizedText | null;
+  primaryCtaHref?: string | null;
+  secondaryCtaLabel?: LocalizedText | null;
+  secondaryCtaHref?: string | null;
+  updatedById?: string | null;
+  publishedById?: string | null;
+  publishedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt?: string | null;
+}
+
+export type PublicContactSubject =
+  | 'GENERAL'
+  | 'COMMERCIAL'
+  | 'LOGISTICS'
+  | 'PARTNERSHIP'
+  | 'COMPLIANCE';
+
+export type PublicContactStatus = 'NEW' | 'IN_REVIEW' | 'RESPONDED' | 'ARCHIVED';
+
+export interface PublicContactInquiryRecord {
+  id: string;
+  referenceCode: string;
+  organizationId: string;
+  fullName: string;
+  companyName: string;
+  registrationNumber: string;
+  email: string;
+  phone: string;
+  locale: OfficialLocale;
+  subject: PublicContactSubject;
+  message: string;
+  status: PublicContactStatus;
+  assignedToUserId?: string | null;
+  resolutionNote?: string | null;
+  idempotencyKey?: string | null;
+  correlationId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  respondedAt?: string | null;
+  deletedAt?: string | null;
+}
+
+export interface SupplierStorefrontRecord {
+  supplierId: string;
+  organizationId?: string;
+  companyName: string;
+  slug: string;
+  country: string;
+  city?: string;
+  sector?: string;
+  website?: string;
+  headline: LocalizedText;
+  description: LocalizedText;
+  certifications: string[];
+  defaultIncoterms: string[];
+  paymentTerms?: string;
+  minOrderAmount?: string;
+  leadTimeRangeDays?: string;
+  languages: string[];
+  updatedAt: string;
+  updatedByUserId?: string;
+}
+
+export interface SupplierPublicProfileSummary {
+  supplierId: string;
+  organizationId?: string;
+  companyName: string;
+  slug: string;
+  country: string;
+  city?: string;
+  sector?: string;
+  website?: string;
+  verifiedKyc: boolean;
+  headline: LocalizedText;
+  description: LocalizedText;
+  certifications: string[];
+  defaultIncoterms: string[];
+  paymentTerms?: string;
+  minOrderAmount?: string;
+  leadTimeRangeDays?: string;
+  languages: string[];
+  publishedOffersCount: number;
+  productTypes: CatalogProductType[];
+  categories: string[];
+  updatedAt?: string;
+}
+
+export interface SupplierDashboardSummary {
+  supplierId: string;
+  companyName: string;
+  verifiedKyc: boolean;
+  catalogCounts: Record<ProductStatus, number> & { total: number; lowStock: number };
+  commercialCounts: {
+    quotesTotal: number;
+    quotesPending: number;
+    ordersTotal: number;
+    ordersActive: number;
+    shipmentsActive: number;
+    documentsTotal: number;
+  };
+  recentActivity: {
+    id: string;
+    type: 'ORDER' | 'QUOTE' | 'SHIPMENT' | 'CATALOG' | 'KYC';
+    reference: string;
+    title: string;
+    status: string;
+    timestamp: string;
+    href?: string;
+  }[];
+}
+
+// ============================================================================
+// TYPES BUSINESS INTELLIGENCE & ANALYTICS (VOLUME 1)
+// ============================================================================
+export type {
+  BiPeriod,
+  BiActorScope,
+  BiKpiMetric,
+  BiCommercialAnalysis,
+  BiInternationalAnalysis,
+  BiMarginAnalysis,
+  BiLogisticsPerformance,
+  BiPredictiveForecast,
+  BiCustomReport,
+  BiOverviewBundle,
+} from '../services/biAnalyticsEngine';
 
 

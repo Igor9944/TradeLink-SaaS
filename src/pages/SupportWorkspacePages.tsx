@@ -1,4 +1,4 @@
-﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — ESPACE SUPPORT & CENTRE D'ASSISTANCE CLIENTÈLE (PAGES 69 À 73)
 // 8 PILIERS COMPLETS DU CAHIER DES CHARGES :
@@ -48,6 +48,7 @@ import {
   SearchBar,
 } from '../components/ui/DesignSystem';
 import { VoiceDictationButton } from '../components/voice/VoiceDictationButton';
+import { AdminInstitutionalWorkspace } from '../components/admin/AdminInstitutionalWorkspace';
 import { ThemeMode } from '../types';
 import {
   SupportEngine,
@@ -727,6 +728,7 @@ export const SupportWorkspacePage: React.FC<{
       {/* 2. GESTION DES TICKETS (/support/tickets)                             */}
       {/* ===================================================================== */}
       {section === 'tickets' && (
+        <div className="space-y-6">
         <Card
           title="Registre Global des Tickets d'Assistance & SLA"
           subtitle="Suivi, filtrage multicritères, réattribution et pilotage des délais de prise en charge."
@@ -872,6 +874,9 @@ export const SupportWorkspacePage: React.FC<{
             ]}
           />
         </Card>
+
+        <AdminInstitutionalWorkspace mode="support" />
+        </div>
       )}
 
       {/* ===================================================================== */}

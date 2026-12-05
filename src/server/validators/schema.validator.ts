@@ -271,12 +271,26 @@ export const CatalogProductSearchQueryZodSchema = z.object({
   productType: z.enum(['PRODUCT', 'SERVICE']).optional(),
   visibility: z.enum(['PUBLIC', 'PRIVATE']).optional(),
   status: z.enum(['DRAFT', 'INCOMPLETE', 'PENDING_REVIEW', 'PUBLISHED', 'REJECTED', 'ARCHIVED', 'SUSPENDED', 'EXPIRED']).optional(),
-  sortBy: z.enum(['PRICE_ASC', 'PRICE_DESC', 'NEWEST', 'NAME_ASC', 'AVAILABILITY_DESC']).optional(),
+  sortBy: z.enum(['RELEVANCE', 'PRICE_ASC', 'PRICE_DESC', 'NEWEST', 'NAME_ASC', 'AVAILABILITY_DESC']).optional(),
   createdFrom: z.string().datetime({ offset: true }).optional(),
   createdTo: z.string().datetime({ offset: true }).optional(),
   updatedFrom: z.string().datetime({ offset: true }).optional(),
   updatedTo: z.string().datetime({ offset: true }).optional(),
 }).passthrough();
+
+export const SupplierStorefrontUpdateZodSchema = z.object({
+  city: z.string().trim().max(150).optional(),
+  sector: z.string().trim().max(150).optional(),
+  website: z.string().trim().max(255).optional(),
+  headline: CatalogLocalizedTextZodSchema.optional(),
+  description: CatalogLocalizedTextZodSchema.optional(),
+  certifications: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+  defaultIncoterms: z.array(z.string().trim().min(1).max(20)).max(15).optional(),
+  paymentTerms: z.string().trim().max(200).optional(),
+  minOrderAmount: z.string().trim().max(80).optional(),
+  leadTimeRangeDays: z.string().trim().max(60).optional(),
+  languages: z.array(z.string().trim().min(2).max(10)).max(10).optional(),
+}).strict();
 
 // Auth & Identity Zod Schemas
 export const AuthRegisterZodSchema = z.object({
@@ -296,6 +310,11 @@ export const AuthRegisterZodSchema = z.object({
   website: z.string().trim().optional(),
   commercialDescription: z.string().trim().optional(),
   requestedRole: z.string().trim().optional(),
+  accountProfileType: z.enum(['B2B', 'INDIVIDUAL']).optional(),
+  transportLicenseNumber: z.string().trim().max(120).optional(),
+  fleetSize: z.union([z.number().int().min(1), z.string().regex(/^\d+$/)]).optional(),
+  serviceZones: z.array(z.string().trim().min(1).max(80)).max(25).optional(),
+  vehicleTypes: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
   termsAccepted: z.boolean().optional(),
   privacyAccepted: z.boolean().optional(),
 }).passthrough();
@@ -722,3 +741,94 @@ export function validateCalculationPayload(body: Record<string, any>): {
 }
 
 // (TranslationTextZodSchema et TranslationDetectZodSchema sont déclarés plus haut — V6.2 : validations renforcées sur les schemas existants)
+
+// ============================================================================
+// MODULE 001 — SCHÉMAS ZOD SITE PUBLIC, CMS INSTITUTIONNEL & CONTACT
+// ============================================================================
+
+export const OfficialLocaleZodSchema = z.enum(['fr', 'en', 'ar']);
+
+export const LocalizedTextZodSchema = z.object({
+  fr: z.string().trim().min(1, 'Version française requise.').max(4000),
+  en: z.string().trim().min(1, 'Version anglaise requise.').max(4000),
+  ar: z.string().trim().min(1, 'Version arabe requise.').max(4000),
+});
+
+const safeRelativeHrefSchema = z
+  .string()
+  .trim()
+  .max(300)
+  .refine(
+    (val) => val.startsWith('/') && !val.startsWith('//'),
+    'Le lien CTA doit être un chemin interne sécurisé commençant par /.'
+  );
+
+export const InstitutionalSectionZodSchema = z.object({
+  id: z.string().trim().min(2).max(120),
+  kind: z.enum([
+    'SERVICE',
+    'STEP',
+    'METRIC',
+    'FAQ_ITEM',
+    'ARTICLE',
+    'OFFICE',
+    'POLICY',
+    'HIGHLIGHT',
+  ]),
+  order: z.number().int().min(1).max(100),
+  heading: LocalizedTextZodSchema,
+  body: LocalizedTextZodSchema,
+  meta: LocalizedTextZodSchema.optional(),
+  badge: LocalizedTextZodSchema.optional(),
+  icon: z.string().trim().min(1).max(60).optional(),
+  image: z.string().trim().min(1).max(300).optional(),
+  ctaLabel: LocalizedTextZodSchema.optional(),
+  ctaHref: safeRelativeHrefSchema.optional(),
+});
+
+export const PublicEditorialPageUpdateZodSchema = z.object({
+  title: LocalizedTextZodSchema,
+  subtitle: LocalizedTextZodSchema,
+  badge: LocalizedTextZodSchema,
+  seoTitle: LocalizedTextZodSchema,
+  seoDescription: LocalizedTextZodSchema,
+  sections: z.array(InstitutionalSectionZodSchema).max(30),
+  primaryCtaLabel: LocalizedTextZodSchema.nullable().optional(),
+  primaryCtaHref: safeRelativeHrefSchema.nullable().optional(),
+  secondaryCtaLabel: LocalizedTextZodSchema.nullable().optional(),
+  secondaryCtaHref: safeRelativeHrefSchema.nullable().optional(),
+});
+
+export const PublicContactSubjectZodSchema = z.enum([
+  'GENERAL',
+  'COMMERCIAL',
+  'LOGISTICS',
+  'PARTNERSHIP',
+  'COMPLIANCE',
+]);
+
+export const PublicContactStatusZodSchema = z.enum([
+  'NEW',
+  'IN_REVIEW',
+  'RESPONDED',
+  'ARCHIVED',
+]);
+
+export const PublicContactInquiryCreateZodSchema = z.object({
+  fullName: z.string().trim().min(2, 'Nom complet requis (min. 2 caractères).').max(140),
+  companyName: z.string().trim().min(2, 'Raison sociale requise (min. 2 caractères).').max(180),
+  registrationNumber: z.string().trim().min(2, 'Identifiant légal requis (RC/ICE/SIREN).').max(80),
+  email: z.string().trim().email('Adresse email professionnelle invalide.').max(180),
+  phone: z.string().trim().min(6, 'Numéro de téléphone professionnel requis.').max(40),
+  locale: OfficialLocaleZodSchema.default('fr'),
+  subject: PublicContactSubjectZodSchema.default('GENERAL'),
+  message: z.string().trim().min(15, 'Le message doit comporter au moins 15 caractères.').max(4000),
+});
+
+export const PublicContactInquiryUpdateZodSchema = z.object({
+  status: PublicContactStatusZodSchema.optional(),
+  assignedToUserId: z.string().trim().min(2).max(120).nullable().optional(),
+  resolutionNote: z.string().trim().max(2000).nullable().optional(),
+  claimSelf: z.boolean().optional(),
+});
+

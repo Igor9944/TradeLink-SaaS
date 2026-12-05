@@ -5,7 +5,7 @@
 // ============================================================================
 
 import crypto from 'node:crypto';
-import { GoogleMeetService } from '../googleMeetService';
+import { GoogleMeetService as _GoogleMeetService } from '../googleMeetService';
 import { getServiceHmacSecret } from '../securityCrypto';
 
 // ============================================================================

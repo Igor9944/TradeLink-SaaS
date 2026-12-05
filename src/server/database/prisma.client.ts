@@ -17,7 +17,16 @@ import type { EncryptedAuthState } from '../../services/securityCrypto';
 import type {
   ConversationMessageRecord,
   ConversationRecord,
+  InstitutionalPageSlug,
+  InstitutionalPageStatus,
+  InstitutionalSectionRecord,
+  LocalizedText,
   MessageAttachment,
+  OfficialLocale,
+  PublicContactInquiryRecord,
+  PublicContactStatus,
+  PublicContactSubject,
+  PublicEditorialPageRecord,
 } from '../../types';
 
 function decodeMessagingJson<T>(value: unknown): T {
@@ -663,13 +672,19 @@ export class TradeLinkPostgresManager {
             [suppId, prodOrgId, suppId, `SUP-${suppId.toUpperCase()}`]
           );
         }
+        const isProdPublished =
+          (prod.status ? prod.status === 'PUBLISHED' : prod.isPublished !== false) &&
+          prod.isPublished !== false &&
+          !prod.deletedAt;
         await pg.query(
           `INSERT INTO "Product" ("id", "organizationId", "supplierId", "sku", "category", "unitPrice", "currency", "stockAvailable", "minStockAlert", "isPublished", "updatedAt", "deletedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, CURRENT_TIMESTAMP, $10)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP, $11)
            ON CONFLICT ("id") DO UPDATE SET
              "organizationId" = EXCLUDED."organizationId",
+             "category" = EXCLUDED."category",
              "unitPrice" = EXCLUDED."unitPrice",
              "stockAvailable" = EXCLUDED."stockAvailable",
+             "isPublished" = EXCLUDED."isPublished",
              "deletedAt" = EXCLUDED."deletedAt",
              "updatedAt" = CURRENT_TIMESTAMP;`,
           [
@@ -682,6 +697,7 @@ export class TradeLinkPostgresManager {
             prod.currency || 'EUR',
             prod.stockAvailable ?? 0,
             prod.minStockAlert ?? 5,
+            isProdPublished,
             prod.deletedAt ? new Date(prod.deletedAt).toISOString() : null,
           ]
         );
@@ -910,5 +926,436 @@ export class TradeLinkPostgresManager {
       this.pgliteInstance = null;
       this.isSchemaMigrated = false;
     }
+  }
+
+  private static mapEditorialPageRow(row: Record<string, any>): PublicEditorialPageRecord {
+    const decodeLocalized = (v: unknown): LocalizedText => {
+      const parsed = decodeMessagingJson<Partial<LocalizedText>>(v);
+      return {
+        fr: String(parsed.fr ?? ''),
+        en: String(parsed.en ?? ''),
+        ar: String(parsed.ar ?? ''),
+      };
+    };
+    const decodeOptionalLocalized = (v: unknown): LocalizedText | null => {
+      if (v === null || v === undefined) return null;
+      return decodeLocalized(v);
+    };
+    return {
+      id: String(row.id),
+      organizationId: String(row.organizationId || 'org-tradelink-hq'),
+      slug: String(row.slug) as InstitutionalPageSlug,
+      status: String(row.status) as InstitutionalPageStatus,
+      version: Number(row.version ?? 1),
+      title: decodeLocalized(row.titleJson),
+      subtitle: decodeLocalized(row.subtitleJson),
+      badge: decodeLocalized(row.badgeJson),
+      seoTitle: decodeLocalized(row.seoTitleJson),
+      seoDescription: decodeLocalized(row.seoDescriptionJson),
+      sections: decodeMessagingJson<InstitutionalSectionRecord[]>(row.sectionsJson),
+      primaryCtaLabel: decodeOptionalLocalized(row.primaryCtaLabelJson),
+      primaryCtaHref: row.primaryCtaHref ? String(row.primaryCtaHref) : null,
+      secondaryCtaLabel: decodeOptionalLocalized(row.secondaryCtaLabelJson),
+      secondaryCtaHref: row.secondaryCtaHref ? String(row.secondaryCtaHref) : null,
+      updatedById: row.updatedById ? String(row.updatedById) : null,
+      publishedById: row.publishedById ? String(row.publishedById) : null,
+      publishedAt: row.publishedAt ? new Date(row.publishedAt).toISOString() : null,
+      createdAt: new Date(row.createdAt).toISOString(),
+      updatedAt: new Date(row.updatedAt).toISOString(),
+      deletedAt: row.deletedAt ? new Date(row.deletedAt).toISOString() : null,
+    };
+  }
+
+  private static mapContactInquiryRow(row: Record<string, any>): PublicContactInquiryRecord {
+    return {
+      id: String(row.id),
+      referenceCode: String(row.referenceCode),
+      organizationId: String(row.organizationId || 'org-tradelink-hq'),
+      fullName: String(row.fullName),
+      companyName: String(row.companyName),
+      registrationNumber: String(row.registrationNumber),
+      email: String(row.email),
+      phone: String(row.phone),
+      locale: String(row.locale || 'fr') as OfficialLocale,
+      subject: String(row.subject || 'GENERAL') as PublicContactSubject,
+      message: String(row.message),
+      status: String(row.status || 'NEW') as PublicContactStatus,
+      assignedToUserId: row.assignedToUserId ? String(row.assignedToUserId) : null,
+      resolutionNote: row.resolutionNote ? String(row.resolutionNote) : null,
+      idempotencyKey: row.idempotencyKey ? String(row.idempotencyKey) : null,
+      correlationId: row.correlationId ? String(row.correlationId) : null,
+      createdAt: new Date(row.createdAt).toISOString(),
+      updatedAt: new Date(row.updatedAt).toISOString(),
+      respondedAt: row.respondedAt ? new Date(row.respondedAt).toISOString() : null,
+      deletedAt: row.deletedAt ? new Date(row.deletedAt).toISOString() : null,
+    };
+  }
+
+  private static async executeInstitutionalSql<T = Record<string, any>>(
+    sql: string,
+    params: unknown[] = []
+  ): Promise<T[]> {
+    this.assertDatabaseAvailable();
+    if (this.externalPostgresConnected && this.prismaInstance) {
+      return await this.prismaInstance.$queryRawUnsafe<T[]>(sql, ...params);
+    }
+    const pg = await this.getOrInitPostgres16Engine();
+    const res = await pg.query<T>(sql, params);
+    return res.rows;
+  }
+
+  private static async ensureDefaultPlatformOrgExists(): Promise<void> {
+    const sql = `
+      INSERT INTO "Organization" ("id", "name", "slug", "type", "status", "country", "updatedAt")
+      VALUES ('org-tradelink-hq', 'TradeLink Platform HQ', 'tradelink-hq', 'PLATFORM', 'ACTIVE', 'MA', CURRENT_TIMESTAMP)
+      ON CONFLICT ("id") DO NOTHING;
+    `;
+    await this.executeInstitutionalSql(sql, []);
+  }
+
+  public static async ensureInstitutionalPagesSeeded(
+    defaultPages: PublicEditorialPageRecord[]
+  ): Promise<void> {
+    this.assertDatabaseAvailable();
+    await this.ensureDefaultPlatformOrgExists();
+    const countRows = await this.executeInstitutionalSql<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM "PublicEditorialPage" WHERE "deletedAt" IS NULL;`
+    );
+    const existingCount = Number(countRows[0]?.cnt ?? 0);
+    if (existingCount > 0) {
+      return;
+    }
+
+    for (const page of defaultPages) {
+      await this.upsertPublicEditorialPage(page, true);
+    }
+  }
+
+  public static async listPublicEditorialPages(filters?: {
+    organizationId?: string;
+    status?: InstitutionalPageStatus;
+    search?: string;
+  }): Promise<PublicEditorialPageRecord[]> {
+    this.assertDatabaseAvailable();
+    const orgId = filters?.organizationId || 'org-tradelink-hq';
+    const clauses: string[] = [`"deletedAt" IS NULL`, `"organizationId" = $1`];
+    const params: unknown[] = [orgId];
+
+    if (filters?.status) {
+      params.push(filters.status);
+      clauses.push(`"status" = $${params.length}`);
+    }
+    if (filters?.search && filters.search.trim()) {
+      params.push(`%${filters.search.trim().toLowerCase()}%`);
+      const pIdx = `$${params.length}`;
+      clauses.push(
+        `(LOWER("slug") LIKE ${pIdx} OR LOWER("titleJson"::text) LIKE ${pIdx} OR LOWER("subtitleJson"::text) LIKE ${pIdx})`
+      );
+    }
+
+    const rows = await this.executeInstitutionalSql(
+      `SELECT * FROM "PublicEditorialPage"
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY CASE "slug"
+         WHEN 'home' THEN 1
+         WHEN 'about' THEN 2
+         WHEN 'services' THEN 3
+         WHEN 'how-it-works' THEN 4
+         WHEN 'faq' THEN 5
+         WHEN 'blog' THEN 6
+         WHEN 'contact' THEN 7
+         WHEN 'legal' THEN 8
+         WHEN 'privacy' THEN 9
+         WHEN 'cookies' THEN 10
+         ELSE 99
+       END, "slug" ASC;`,
+      params
+    );
+    return rows.map((r) => this.mapEditorialPageRow(r));
+  }
+
+  public static async getPublicEditorialPageBySlug(
+    slug: string,
+    organizationId = 'org-tradelink-hq'
+  ): Promise<PublicEditorialPageRecord | null> {
+    this.assertDatabaseAvailable();
+    const rows = await this.executeInstitutionalSql(
+      `SELECT * FROM "PublicEditorialPage"
+       WHERE "slug" = $1 AND "organizationId" = $2 AND "deletedAt" IS NULL
+       LIMIT 1;`,
+      [slug, organizationId]
+    );
+    return rows.length > 0 ? this.mapEditorialPageRow(rows[0]) : null;
+  }
+
+  public static async upsertPublicEditorialPage(
+    page: PublicEditorialPageRecord,
+    insertOnly = false
+  ): Promise<PublicEditorialPageRecord> {
+    this.assertDatabaseAvailable();
+    await this.ensureDefaultPlatformOrgExists();
+
+    const conflictClause = insertOnly
+      ? `ON CONFLICT ("slug") DO NOTHING`
+      : `ON CONFLICT ("slug") DO UPDATE SET
+          "status" = EXCLUDED."status",
+          "version" = EXCLUDED."version",
+          "titleJson" = EXCLUDED."titleJson",
+          "subtitleJson" = EXCLUDED."subtitleJson",
+          "badgeJson" = EXCLUDED."badgeJson",
+          "seoTitleJson" = EXCLUDED."seoTitleJson",
+          "seoDescriptionJson" = EXCLUDED."seoDescriptionJson",
+          "sectionsJson" = EXCLUDED."sectionsJson",
+          "primaryCtaLabelJson" = EXCLUDED."primaryCtaLabelJson",
+          "primaryCtaHref" = EXCLUDED."primaryCtaHref",
+          "secondaryCtaLabelJson" = EXCLUDED."secondaryCtaLabelJson",
+          "secondaryCtaHref" = EXCLUDED."secondaryCtaHref",
+          "updatedById" = EXCLUDED."updatedById",
+          "publishedById" = EXCLUDED."publishedById",
+          "publishedAt" = EXCLUDED."publishedAt",
+          "updatedAt" = EXCLUDED."updatedAt"`;
+
+    const sql = `
+      INSERT INTO "PublicEditorialPage" (
+        "id", "organizationId", "slug", "status", "version",
+        "titleJson", "subtitleJson", "badgeJson", "seoTitleJson", "seoDescriptionJson",
+        "sectionsJson", "primaryCtaLabelJson", "primaryCtaHref", "secondaryCtaLabelJson", "secondaryCtaHref",
+        "updatedById", "publishedById", "publishedAt", "createdAt", "updatedAt", "deletedAt"
+      )
+      VALUES (
+        $1, $2, $3, $4, $5,
+        $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10::jsonb,
+        $11::jsonb, $12::jsonb, $13, $14::jsonb, $15,
+        $16, $17, $18::timestamptz, $19::timestamptz, $20::timestamptz, $21::timestamptz
+      )
+      ${conflictClause};
+    `;
+
+    const params = [
+      page.id,
+      page.organizationId || 'org-tradelink-hq',
+      page.slug,
+      page.status,
+      page.version,
+      JSON.stringify(page.title),
+      JSON.stringify(page.subtitle),
+      JSON.stringify(page.badge),
+      JSON.stringify(page.seoTitle),
+      JSON.stringify(page.seoDescription),
+      JSON.stringify(page.sections),
+      page.primaryCtaLabel ? JSON.stringify(page.primaryCtaLabel) : null,
+      page.primaryCtaHref ?? null,
+      page.secondaryCtaLabel ? JSON.stringify(page.secondaryCtaLabel) : null,
+      page.secondaryCtaHref ?? null,
+      page.updatedById ?? null,
+      page.publishedById ?? null,
+      page.publishedAt ?? null,
+      page.createdAt,
+      page.updatedAt,
+      page.deletedAt ?? null,
+    ];
+
+    await this.executeInstitutionalSql(sql, params);
+    const saved = await this.getPublicEditorialPageBySlug(page.slug, page.organizationId || 'org-tradelink-hq');
+    if (!saved) {
+      throw new Error('PUBLIC_EDITORIAL_PAGE_PERSISTENCE_ERROR');
+    }
+    return saved;
+  }
+
+  public static async findPublicContactInquiryByIdempotencyKey(
+    idempotencyKey: string
+  ): Promise<PublicContactInquiryRecord | null> {
+    this.assertDatabaseAvailable();
+    const rows = await this.executeInstitutionalSql(
+      `SELECT * FROM "PublicContactInquiry"
+       WHERE "idempotencyKey" = $1 AND "deletedAt" IS NULL
+       LIMIT 1;`,
+      [idempotencyKey]
+    );
+    return rows.length > 0 ? this.mapContactInquiryRow(rows[0]) : null;
+  }
+
+  public static async createPublicContactInquiry(
+    inquiry: PublicContactInquiryRecord
+  ): Promise<{ inquiry: PublicContactInquiryRecord; replayed: boolean }> {
+    this.assertDatabaseAvailable();
+    await this.ensureDefaultPlatformOrgExists();
+
+    if (inquiry.idempotencyKey) {
+      const existing = await this.findPublicContactInquiryByIdempotencyKey(inquiry.idempotencyKey);
+      if (existing) {
+        return { inquiry: existing, replayed: true };
+      }
+    }
+
+    const sql = `
+      INSERT INTO "PublicContactInquiry" (
+        "id", "referenceCode", "organizationId", "fullName", "companyName",
+        "registrationNumber", "email", "phone", "locale", "subject",
+        "message", "status", "assignedToUserId", "resolutionNote",
+        "idempotencyKey", "correlationId", "createdAt", "updatedAt", "respondedAt", "deletedAt"
+      )
+      VALUES (
+        $1, $2, $3, $4, $5,
+        $6, $7, $8, $9, $10,
+        $11, $12, $13, $14,
+        $15, $16, $17::timestamptz, $18::timestamptz, $19::timestamptz, $20::timestamptz
+      )
+      ON CONFLICT ("idempotencyKey") DO NOTHING;
+    `;
+
+    await this.executeInstitutionalSql(sql, [
+      inquiry.id,
+      inquiry.referenceCode,
+      inquiry.organizationId || 'org-tradelink-hq',
+      inquiry.fullName,
+      inquiry.companyName,
+      inquiry.registrationNumber,
+      inquiry.email,
+      inquiry.phone,
+      inquiry.locale,
+      inquiry.subject,
+      inquiry.message,
+      inquiry.status,
+      inquiry.assignedToUserId ?? null,
+      inquiry.resolutionNote ?? null,
+      inquiry.idempotencyKey ?? null,
+      inquiry.correlationId ?? null,
+      inquiry.createdAt,
+      inquiry.updatedAt,
+      inquiry.respondedAt ?? null,
+      inquiry.deletedAt ?? null,
+    ]);
+
+    if (inquiry.idempotencyKey) {
+      const savedByIdem = await this.findPublicContactInquiryByIdempotencyKey(inquiry.idempotencyKey);
+      if (savedByIdem) {
+        return { inquiry: savedByIdem, replayed: savedByIdem.id !== inquiry.id };
+      }
+    }
+
+    const saved = await this.getPublicContactInquiryById(inquiry.id);
+    if (!saved) {
+      throw new Error('PUBLIC_CONTACT_INQUIRY_PERSISTENCE_ERROR');
+    }
+    return { inquiry: saved, replayed: false };
+  }
+
+  public static async getPublicContactInquiryById(
+    id: string
+  ): Promise<PublicContactInquiryRecord | null> {
+    this.assertDatabaseAvailable();
+    const rows = await this.executeInstitutionalSql(
+      `SELECT * FROM "PublicContactInquiry"
+       WHERE "id" = $1 AND "deletedAt" IS NULL
+       LIMIT 1;`,
+      [id]
+    );
+    return rows.length > 0 ? this.mapContactInquiryRow(rows[0]) : null;
+  }
+
+  public static async listPublicContactInquiries(filters: {
+    organizationId?: string;
+    status?: PublicContactStatus;
+    subject?: PublicContactSubject;
+    assignedToUserId?: string;
+    includeUnassigned?: boolean;
+    search?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<{
+    items: PublicContactInquiryRecord[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  }> {
+    this.assertDatabaseAvailable();
+    const orgId = filters.organizationId || 'org-tradelink-hq';
+    const page = Math.max(1, Number(filters.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(filters.limit || 20)));
+    const offset = (page - 1) * limit;
+
+    const clauses: string[] = [`"deletedAt" IS NULL`, `"organizationId" = $1`];
+    const params: unknown[] = [orgId];
+
+    if (filters.status) {
+      params.push(filters.status);
+      clauses.push(`"status" = $${params.length}`);
+    }
+    if (filters.subject) {
+      params.push(filters.subject);
+      clauses.push(`"subject" = $${params.length}`);
+    }
+    if (filters.assignedToUserId) {
+      params.push(filters.assignedToUserId);
+      const pIdx = `$${params.length}`;
+      if (filters.includeUnassigned) {
+        clauses.push(`("assignedToUserId" = ${pIdx} OR "assignedToUserId" IS NULL)`);
+      } else {
+        clauses.push(`"assignedToUserId" = ${pIdx}`);
+      }
+    }
+    if (filters.search && filters.search.trim()) {
+      params.push(`%${filters.search.trim().toLowerCase()}%`);
+      const pIdx = `$${params.length}`;
+      clauses.push(
+        `(LOWER("referenceCode") LIKE ${pIdx} OR LOWER("fullName") LIKE ${pIdx} OR LOWER("companyName") LIKE ${pIdx} OR LOWER("email") LIKE ${pIdx} OR LOWER("message") LIKE ${pIdx})`
+      );
+    }
+
+    const whereSql = clauses.join(' AND ');
+    const countRows = await this.executeInstitutionalSql<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM "PublicContactInquiry" WHERE ${whereSql};`,
+      params
+    );
+    const total = Number(countRows[0]?.cnt ?? 0);
+
+    const listParams = [...params, limit, offset];
+    const rows = await this.executeInstitutionalSql(
+      `SELECT * FROM "PublicContactInquiry"
+       WHERE ${whereSql}
+       ORDER BY "createdAt" DESC
+       LIMIT $${listParams.length - 1} OFFSET $${listParams.length};`,
+      listParams
+    );
+
+    return {
+      items: rows.map((r) => this.mapContactInquiryRow(r)),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
+  }
+
+  public static async updatePublicContactInquiry(
+    inquiry: PublicContactInquiryRecord
+  ): Promise<PublicContactInquiryRecord> {
+    this.assertDatabaseAvailable();
+    const sql = `
+      UPDATE "PublicContactInquiry"
+      SET
+        "status" = $2,
+        "assignedToUserId" = $3,
+        "resolutionNote" = $4,
+        "updatedAt" = $5::timestamptz,
+        "respondedAt" = $6::timestamptz
+      WHERE "id" = $1 AND "deletedAt" IS NULL;
+    `;
+    await this.executeInstitutionalSql(sql, [
+      inquiry.id,
+      inquiry.status,
+      inquiry.assignedToUserId ?? null,
+      inquiry.resolutionNote ?? null,
+      inquiry.updatedAt,
+      inquiry.respondedAt ?? null,
+    ]);
+    const saved = await this.getPublicContactInquiryById(inquiry.id);
+    if (!saved) {
+      throw new Error('PUBLIC_CONTACT_INQUIRY_NOT_FOUND_AFTER_UPDATE');
+    }
+    return saved;
   }
 }

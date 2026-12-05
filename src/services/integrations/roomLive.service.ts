@@ -8,10 +8,11 @@
 import crypto from 'node:crypto';
 import {
   googleOAuthService,
-  MEET_CREATION_SCOPES,
-  GoogleCapability,
+  MEET_CREATION_SCOPES as _MEET_CREATION_SCOPES,
+  GoogleCapability as _GoogleCapability,
 } from './googleOAuth.service';
-import { googleMeetApiService, GoogleMeetApiError } from './googleMeet.service';
+import { googleMeetApiService, GoogleMeetApiError as _GoogleMeetApiError } from './googleMeet.service';
+import { TradeLinkPostgresManager } from '../../server/database/prisma.client';
 
 // ============================================================================
 // TYPES MÉTIER ROOM LIVE V2
@@ -206,7 +207,6 @@ export class RoomLiveService {
 
   private getPrisma() {
     try {
-      const { TradeLinkPostgresManager } = require('../../server/database/prisma.client');
       return TradeLinkPostgresManager.getPrismaClient();
     } catch { return null; }
   }

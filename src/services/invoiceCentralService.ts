@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // TRADELINK V6.2 — SERVICE CENTRAL DE FACTURATION
 // Orchestre le cycle complet : éligibilité → génération → numérotation →
 // PDF → QR Code → stockage → intégrité SHA-256 → notification → audit.
@@ -15,6 +15,8 @@
 import crypto from 'node:crypto';
 import Decimal from 'decimal.js';
 import { generateSha256Hash, getSecureRandomAlphanumeric } from './securityCrypto';
+import { TradeLinkPostgresManager } from '../server/database/prisma.client';
+import { InvoicePdfTemplateEngine } from './invoicePdfTemplate';
 
 // ============================================================================
 // TYPES
@@ -185,7 +187,6 @@ export class InvoiceCentralService {
 
   private async loadInvoiceCentralRecords(): Promise<void> {
     try {
-      const { TradeLinkPostgresManager } = require('../server/database/prisma.client');
       const prisma = TradeLinkPostgresManager.getPrismaClient();
       if (!prisma?.invoiceCentralRecord) return;
       const records = await prisma.invoiceCentralRecord.findMany({
@@ -517,7 +518,6 @@ export class InvoiceCentralService {
   private renderInvoicePdf(invoice: InvoiceRecord, locale: 'fr' | 'en' | 'ar'): Buffer {
     // Délègue au template graphique officiel TradeLink (invoicePdfTemplate.ts)
     // Toute modification visuelle se fait dans ce fichier uniquement.
-    const { InvoicePdfTemplateEngine } = require('./invoicePdfTemplate');
     const base = process.env.APP_BASE_URL || 'https://app.tradelink.ma';
     const qrUrl = `${base}/verify/invoice/${invoice.qrVerificationToken}`;
     const data = InvoicePdfTemplateEngine.fromInvoiceRecord({
@@ -630,7 +630,7 @@ export class InvoiceCentralService {
   // ANNULATION ET REMPLACEMENT
   // --------------------------------------------------------------------------
 
-  public cancelInvoice(invoiceId: string, reason: string): InvoiceRecord {
+  public cancelInvoice(invoiceId: string, _reason: string): InvoiceRecord {
     const invoice = this.getInvoiceOrThrow(invoiceId);
     if (invoice.status === 'CANCELLED') throw new Error('INVOICE_ALREADY_CANCELLED');
 
@@ -765,7 +765,6 @@ export class InvoiceCentralService {
   // --------------------------------------------------------------------------
 
   public async persistInvoiceAsync(invoice: InvoiceRecord): Promise<void> {
-    const { TradeLinkPostgresManager } = require('../server/database/prisma.client');
     const prisma = TradeLinkPostgresManager.getPrismaClient();
     if (!prisma?.invoiceCentralRecord) {
       throw new Error('INVOICE_PERSISTENCE_UNAVAILABLE');

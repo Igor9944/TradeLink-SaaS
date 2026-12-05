@@ -6,7 +6,7 @@
 
 export interface ApiEndpointSpec {
   group: string;
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   path: string;
   rolesAllowed: string[];
   ownershipCheck: boolean;
@@ -139,6 +139,20 @@ export const TRADELINK_API_INVENTORY: ApiEndpointSpec[] = [
   { group: 'Analytics', method: 'GET', path: '/api/v1/analytics/dashboard', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: false },
   { group: 'Analytics', method: 'GET', path: '/api/v1/analytics/export', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: true },
 
+  // Volume 1 : Centre Business Intelligence & Analyses Prédictives
+  { group: 'BusinessIntelligence', method: 'GET', path: '/api/v1/analytics/bi/overview', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'BusinessIntelligence', method: 'GET', path: '/api/v1/analytics/bi/commercial', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'BusinessIntelligence', method: 'GET', path: '/api/v1/analytics/bi/international', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'BusinessIntelligence', method: 'GET', path: '/api/v1/analytics/bi/margins', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'BusinessIntelligence', method: 'GET', path: '/api/v1/analytics/bi/logistics', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'BusinessIntelligence', method: 'GET', path: '/api/v1/analytics/bi/forecasts', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'BusinessIntelligence', method: 'GET', path: '/api/v1/analytics/bi/reports', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: false },
+  { group: 'BusinessIntelligence', method: 'POST', path: '/api/v1/analytics/bi/reports', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: true },
+  { group: 'BusinessIntelligence', method: 'PUT', path: '/api/v1/analytics/bi/reports/:id', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: true },
+  { group: 'BusinessIntelligence', method: 'DELETE', path: '/api/v1/analytics/bi/reports/:id', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: true },
+  { group: 'BusinessIntelligence', method: 'GET', path: '/api/v1/analytics/bi/export', rolesAllowed: ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'], ownershipCheck: false, audited: true },
+
+
   // Lot 3 : Authentification étendue, Utilisateurs, Acteurs, Entreprises B2B & Espaces
   { group: 'Users', method: 'PUT', path: '/api/v1/users/:id/profile', rolesAllowed: ['ADMIN', 'SELF'], ownershipCheck: true, audited: true },
   { group: 'Users', method: 'POST', path: '/api/v1/users/:id/deactivate', rolesAllowed: ['ADMIN', 'SELF'], ownershipCheck: true, audited: true },
@@ -237,4 +251,16 @@ export const TRADELINK_API_INVENTORY: ApiEndpointSpec[] = [
   { group: 'Production', method: 'POST', path: '/api/v1/production/orders', rolesAllowed: ['FOURNISSEUR', 'ADMIN'], ownershipCheck: true, audited: true },
   { group: 'Production', method: 'PUT', path: '/api/v1/production/orders/:id/status', rolesAllowed: ['FOURNISSEUR', 'ADMIN'], ownershipCheck: true, audited: true },
   { group: 'Production', method: 'POST', path: '/api/v1/production/orders/:id/updates', rolesAllowed: ['FOURNISSEUR', 'ADMIN'], ownershipCheck: true, audited: true },
+  // Module 001 : Site public, contenus institutionnels & demandes de contact
+  { group: 'PublicInstitutional', method: 'GET', path: '/api/v1/public/institutional/pages', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: false },
+  { group: 'PublicInstitutional', method: 'GET', path: '/api/v1/public/institutional/pages/:slug', rolesAllowed: ['PUBLIC'], ownershipCheck: false, audited: false },
+  { group: 'PublicInstitutional', method: 'POST', path: '/api/v1/public/contact', rolesAllowed: ['PUBLIC'], ownershipCheck: false, idempotent: true, audited: true },
+  { group: 'AdminInstitutional', method: 'GET', path: '/api/v1/admin/institutional/pages', rolesAllowed: ['ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'AdminInstitutional', method: 'GET', path: '/api/v1/admin/institutional/pages/:slug', rolesAllowed: ['ADMIN'], ownershipCheck: true, audited: false },
+  { group: 'AdminInstitutional', method: 'PUT', path: '/api/v1/admin/institutional/pages/:slug', rolesAllowed: ['ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'AdminInstitutional', method: 'POST', path: '/api/v1/admin/institutional/pages/:slug/publish', rolesAllowed: ['ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'AdminInstitutional', method: 'POST', path: '/api/v1/admin/institutional/pages/:slug/archive', rolesAllowed: ['ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'AdminInstitutional', method: 'POST', path: '/api/v1/admin/institutional/pages/:slug/draft', rolesAllowed: ['ADMIN'], ownershipCheck: true, audited: true },
+  { group: 'AdminInstitutional', method: 'GET', path: '/api/v1/admin/institutional/inquiries', rolesAllowed: ['ADMIN', 'SUPPORT'], ownershipCheck: true, audited: false },
+  { group: 'AdminInstitutional', method: 'PATCH', path: '/api/v1/admin/institutional/inquiries/:id', rolesAllowed: ['ADMIN', 'SUPPORT'], ownershipCheck: true, audited: true },
 ];

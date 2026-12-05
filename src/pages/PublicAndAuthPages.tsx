@@ -1,4 +1,4 @@
-﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — ZONE PUBLIQUE & VISITEUR (PAGES 1 À 10 & INSTITUTIONNELLES)
 // CONFORME AU PROMPT ESPACE PUBLIC ET VISITEUR :
@@ -11,8 +11,9 @@
 // 7. Performance & SEO (Sémantique HTML5, images optimisées, bandeau cookies RGPD)
 // ============================================================================
 
-import React, { useEffect, useRef, useState, useMemo } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 import QRCode from 'qrcode';
 import {
   ArrowRight,
@@ -24,9 +25,19 @@ import {
   Smartphone,
   Lock,
   ChevronRight,
+  ChevronDown,
   Building2,
   ShoppingBag,
   Truck,
+  Menu,
+  X,
+  AlertCircle,
+  CheckCircle2,
+  RefreshCw,
+  Search,
+  MapPin,
+  Mail,
+  Phone,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { BrandLogo } from '../components/layout/AppLayout';
@@ -38,17 +49,52 @@ import {
 } from '../services/securityCrypto';
 import { imgWebp } from '../utils/imgWebp';
 import { formatCurrency } from '../i18n/translations';
-import { ProductItem } from '../types';
-import { catalogApi } from '../services/catalogApi';
+import {
+  InstitutionalSectionRecord,
+  LocalizedText,
+  OfficialLocale,
+  ProductItem,
+  PublicContactSubject,
+  PublicEditorialPageRecord,
+} from '../types';
+import { catalogApi, CatalogApiError } from '../services/catalogApi';
+import { generateContactIdempotencyKey, institutionalApi } from '../services/institutionalApi';
+
+function toOfficialLocale(locale: string): OfficialLocale {
+  return locale === 'en' || locale === 'ar' ? locale : 'fr';
+}
+
+function pickText(text: LocalizedText | null | undefined, locale: OfficialLocale): string {
+  if (!text) return '';
+  return text[locale] || text.fr || text.en || text.ar || '';
+}
+
+function useSeoMetadata(title?: string, description?: string) {
+  useEffect(() => {
+    if (title) {
+      document.title = title;
+    }
+    if (description) {
+      let meta = document.querySelector('meta[name="description"]');
+      if (!meta) {
+        meta = document.createElement('meta');
+        meta.setAttribute('name', 'description');
+        document.head.appendChild(meta);
+      }
+      meta.setAttribute('content', description);
+    }
+  }, [title, description]);
+}
 
 // ============================================================================
 // BANDEAU DE CONSENTEMENT COOKIES RGPD (COMPLIANCE CNIL / EU)
 // ============================================================================
 
 export const CookieConsentBanner: React.FC = () => {
+  const { t } = useTranslation();
   const [consentGiven, setConsentGiven] = useState(() => {
     if (typeof window !== 'undefined') {
-      return localStorage.getItem('tradelink_cookie_consent') === 'true';
+      return Boolean(localStorage.getItem('tradelink_cookie_consent'));
     }
     return false;
   });
@@ -58,34 +104,26 @@ export const CookieConsentBanner: React.FC = () => {
     setConsentGiven(true);
   };
 
-  const handleAcceptEssentialOnly = () => {
-    localStorage.setItem('tradelink_cookie_consent', 'essential_only');
-    setConsentGiven(true);
-  };
-
   if (consentGiven) return null;
 
   return (
-    <div className="fixed bottom-0 inset-x-0 z-50 p-4 bg-white/95 dark:bg-[#071E22]/95 backdrop-blur-md border-t border-slate-200 dark:border-teal-800 shadow-2xl animate-fadeIn">
+    <div
+      role="region"
+      aria-label={t('public_site.cookies_banner.learn_more')}
+      className="fixed bottom-0 inset-x-0 z-50 p-4 bg-white/95 dark:bg-[#071E22]/95 backdrop-blur-md border-t border-slate-200 dark:border-teal-800 shadow-2xl animate-fadeIn"
+    >
       <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4 text-xs">
-        <div className="space-y-1">
-          <strong className="text-slate-900 dark:text-white flex items-center gap-2">
-            <Lock className="w-4 h-4 text-[#E85D22]" /> Respect de Votre Vie Privée & Cookies de Session
-          </strong>
-          <p className="text-slate-600 dark:text-slate-300">
-            TRADELINK utilise exclusivement des cookies techniques nécessaires à l’authentification sécurisée (session unique Redis), à la mémorisation de vos préférences linguistiques (FR/EN/AR) et au thème d'affichage. Aucun traceur publicitaire tiers n'est utilisé.
-          </p>
+        <div className="flex items-start gap-2.5 text-slate-600 dark:text-slate-300">
+          <Lock className="w-4 h-4 text-[#E85D22] shrink-0 mt-0.5" aria-hidden="true" />
+          <p>{t('public_site.cookies_banner.text')}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <Link to="/cookies" className="text-[#E85D22] hover:underline font-semibold px-2">
-            En savoir plus
+            {t('public_site.cookies_banner.learn_more')}
           </Link>
-          <Button size="sm" variant="secondary" onClick={handleAcceptEssentialOnly}>
-            Essentiels Uniquement
-          </Button>
           <Button size="sm" variant="primary" onClick={handleAcceptAll}>
-            Tout Accepter
+            {t('public_site.cookies_banner.accept')}
           </Button>
         </div>
       </div>
@@ -94,55 +132,79 @@ export const CookieConsentBanner: React.FC = () => {
 };
 
 // ============================================================================
-// BARRE DE NAVIGATION PUBLIQUE (PUBLIC NAVBAR)
+// BARRE DE NAVIGATION PUBLIQUE (PUBLIC NAVBAR) & FOOTER PARTAGÉ
 // ============================================================================
 
 export const PublicNavbar: React.FC = () => {
-  const { locale, setLocale, t, resolvedDark, toggleQuickTheme, toastMessage } = useApp();
+  const { locale, setLocale, resolvedDark, toggleQuickTheme, toastMessage } = useApp();
+  const { t } = useTranslation();
+  const { pathname } = useLocation();
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setMobileMenuOpen(false);
+  }, [pathname]);
+
+  const navLinks = [
+    { to: '/', label: t('public_site.nav.home') },
+    { to: '/catalogue', label: t('public_site.nav.catalog') },
+    { to: '/services', label: t('public_site.nav.services') },
+    { to: '/how-it-works', label: t('public_site.nav.how_it_works') },
+    { to: '/about', label: t('public_site.nav.about') },
+    { to: '/faq', label: t('public_site.nav.faq') },
+    { to: '/blog', label: t('public_site.nav.blog') },
+    { to: '/contact', label: t('public_site.nav.contact') },
+  ];
+
   return (
     <>
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:start-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-xl focus:bg-[#E85D22] focus:text-white focus:font-bold focus:shadow-lg"
+      >
+        {t('public_site.skip_to_content')}
+      </a>
       <ToastNotification toast={toastMessage} />
       <header className="sticky top-0 z-40 bg-white/95 dark:bg-[#082225]/95 backdrop-blur-md border-b border-slate-200 dark:border-teal-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-20 flex items-center justify-between gap-4">
-          <Link to="/" className="flex items-center gap-3">
-            <BrandLogo variant="horizontal" className="h-12" />
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-20 flex items-center justify-between gap-3">
+          <Link to="/" className="flex items-center gap-3 shrink-0">
+            <BrandLogo variant="horizontal" className="h-11 sm:h-12" />
           </Link>
 
-          <nav className="hidden lg:flex items-center gap-6 text-sm font-semibold text-slate-700 dark:text-slate-200">
-            <Link to="/" className="hover:text-[#E85D22] transition-colors">
-              {t('nav.home')}
-            </Link>
-            <Link to="/catalogue" className="hover:text-[#E85D22] transition-colors">
-              {t('nav.catalogue')}
-            </Link>
-            <Link to="/services" className="hover:text-[#E85D22] transition-colors">
-              {t('nav.services')}
-            </Link>
-            <Link to="/how-it-works" className="hover:text-[#E85D22] transition-colors">
-              {t('nav.how_it_works')}
-            </Link>
-            <Link to="/about" className="hover:text-[#E85D22] transition-colors">
-              {t('nav.about')}
-            </Link>
-            <Link to="/faq" className="hover:text-[#E85D22] transition-colors">
-              FAQ
-            </Link>
-            <Link to="/contact" className="hover:text-[#E85D22] transition-colors">
-              {t('nav.contact')}
-            </Link>
+          <nav aria-label="Main navigation" className="hidden xl:flex items-center gap-5 text-sm font-semibold text-slate-700 dark:text-slate-200">
+            {navLinks.map((item) => {
+              const active = pathname === item.to || (item.to !== '/' && pathname.startsWith(`${item.to}/`));
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  aria-current={active ? 'page' : undefined}
+                  className={`transition-colors whitespace-nowrap ${
+                    active ? 'text-[#E85D22]' : 'hover:text-[#E85D22]'
+                  }`}
+                >
+                  {item.label}
+                </Link>
+              );
+            })}
           </nav>
 
-          <div className="flex items-center gap-2.5">
-            <div className="inline-flex rounded-xl border border-slate-300 dark:border-teal-700 bg-slate-100 dark:bg-[#062023] p-0.5 text-xs font-bold">
+          <div className="flex items-center gap-2 shrink-0">
+            <div
+              role="group"
+              aria-label={t('public_site.nav.language_switcher')}
+              className="inline-flex rounded-xl border border-slate-300 dark:border-teal-700 bg-slate-100 dark:bg-[#062023] p-0.5 text-xs font-bold"
+            >
               {(['fr', 'en', 'ar'] as const).map((loc) => (
                 <button
                   key={loc}
                   type="button"
+                  aria-pressed={locale === loc}
                   onClick={() => setLocale(loc)}
-                  className={`px-2.5 py-1 rounded-lg transition-colors ${
+                  className={`px-2 py-1 rounded-lg transition-colors ${
                     locale === loc
                       ? 'bg-[#E85D22] text-white'
-                      : 'text-slate-600 dark:text-slate-300'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {loc === 'ar' ? 'عربي' : loc.toUpperCase()}
@@ -153,37 +215,140 @@ export const PublicNavbar: React.FC = () => {
             <button
               type="button"
               onClick={toggleQuickTheme}
-              aria-label="Basculer entre le thème blanc et le thème noir"
-              title={resolvedDark ? 'Passer en Mode Clair (Blanc)' : 'Passer en Mode Sombre (Nuit)'}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#0B3438] hover:border-[#E85D22] text-xs font-semibold text-slate-700 dark:text-slate-200 transition-all shadow-xs"
+              aria-label={t('public_site.nav.theme_toggle')}
+              title={t('public_site.nav.theme_toggle')}
+              className="inline-flex items-center justify-center p-2 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#0B3438] hover:border-[#E85D22] text-xs font-semibold text-slate-700 dark:text-slate-200 transition-all shadow-xs"
             >
               {resolvedDark ? (
-                <>
-                  <Sun className="w-4 h-4 text-amber-400" />
-                  <span className="hidden sm:inline">Mode Blanc</span>
-                </>
+                <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
               ) : (
-                <>
-                  <Moon className="w-4 h-4 text-[#0B3438]" />
-                  <span className="hidden sm:inline">Mode Sombre</span>
-                </>
+                <Moon className="w-4 h-4 text-[#0B3438]" aria-hidden="true" />
               )}
             </button>
 
-            <Link to="/login">
-              <Button variant="secondary" size="sm">
-                {t('nav.login')}
-              </Button>
-            </Link>
-            <Link to="/register">
-              <Button variant="primary" size="sm">
-                S'inscrire (KYC J+7)
-              </Button>
-            </Link>
+            <div className="hidden sm:flex items-center gap-2">
+              <Link to="/login">
+                <Button variant="secondary" size="sm">
+                  {t('public_site.nav.login')}
+                </Button>
+              </Link>
+              <Link to="/register">
+                <Button variant="primary" size="sm">
+                  {t('public_site.nav.register')}
+                </Button>
+              </Link>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-expanded={mobileMenuOpen}
+              aria-label={mobileMenuOpen ? t('public_site.nav.close_menu') : t('public_site.nav.open_menu')}
+              className="xl:hidden inline-flex items-center justify-center p-2 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#0B3438] text-slate-700 dark:text-slate-200"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
           </div>
         </div>
+
+        {mobileMenuOpen && (
+          <div className="xl:hidden border-t border-slate-200 dark:border-teal-800 bg-white dark:bg-[#082225] px-4 py-4 space-y-3 shadow-lg">
+            <nav aria-label="Mobile navigation" className="grid grid-cols-2 gap-2 text-sm font-semibold">
+              {navLinks.map((item) => {
+                const active = pathname === item.to;
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    aria-current={active ? 'page' : undefined}
+                    className={`px-3 py-2 rounded-xl border transition-colors ${
+                      active
+                        ? 'border-[#E85D22] bg-orange-500/10 text-[#E85D22]'
+                        : 'border-slate-200 dark:border-teal-800 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    {item.label}
+                  </Link>
+                );
+              })}
+            </nav>
+            <div className="flex sm:hidden gap-2 pt-2 border-t border-slate-200 dark:border-teal-800">
+              <Link to="/login" className="flex-1">
+                <Button variant="secondary" size="sm" className="w-full">
+                  {t('public_site.nav.login')}
+                </Button>
+              </Link>
+              <Link to="/register" className="flex-1">
+                <Button variant="primary" size="sm" className="w-full">
+                  {t('public_site.nav.register')}
+                </Button>
+              </Link>
+            </div>
+          </div>
+        )}
       </header>
     </>
+  );
+};
+
+export const PublicFooter: React.FC = () => {
+  const { t } = useTranslation();
+  const year = new Date().getFullYear();
+
+  return (
+    <footer className="mt-auto bg-[#062023] text-slate-300 border-t border-teal-800 py-14">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid sm:grid-cols-2 lg:grid-cols-4 gap-8 text-xs">
+        <div className="space-y-3">
+          <img
+            src="/logos/logo-dark-horizontal.png"
+            alt="TradeLink"
+            className="h-10 w-auto rounded-lg"
+          />
+          <p className="text-slate-400 leading-relaxed">{t('public_site.footer.tagline')}</p>
+          <div className="pt-2 flex flex-wrap gap-2 text-[10px]">
+            <Badge variant="neutral">ISO 27001</Badge>
+            <Badge variant="neutral">RGPD / CNDP</Badge>
+            <Badge variant="neutral">TLS 1.3</Badge>
+            <Badge variant="neutral">Argon2id</Badge>
+          </div>
+        </div>
+
+        <div>
+          <h3 className="font-bold text-white uppercase mb-3">{t('public_site.footer.platform_col')}</h3>
+          <ul className="space-y-2">
+            <li><Link to="/catalogue" className="hover:text-orange-400">{t('public_site.nav.catalog')}</Link></li>
+            <li><Link to="/services" className="hover:text-orange-400">{t('public_site.nav.services')}</Link></li>
+            <li><Link to="/how-it-works" className="hover:text-orange-400">{t('public_site.nav.how_it_works')}</Link></li>
+            <li><Link to="/register" className="hover:text-orange-400">{t('public_site.nav.register')}</Link></li>
+            <li><Link to="/login" className="hover:text-orange-400">{t('public_site.nav.login')}</Link></li>
+          </ul>
+        </div>
+
+        <div>
+          <h3 className="font-bold text-white uppercase mb-3">{t('public_site.footer.institutional_col')}</h3>
+          <ul className="space-y-2">
+            <li><Link to="/about" className="hover:text-orange-400">{t('public_site.nav.about')}</Link></li>
+            <li><Link to="/faq" className="hover:text-orange-400">{t('public_site.nav.faq')}</Link></li>
+            <li><Link to="/blog" className="hover:text-orange-400">{t('public_site.nav.blog')}</Link></li>
+            <li><Link to="/contact" className="hover:text-orange-400">{t('public_site.nav.contact')}</Link></li>
+          </ul>
+        </div>
+
+        <div>
+          <h3 className="font-bold text-white uppercase mb-3">{t('public_site.footer.legal_col')}</h3>
+          <ul className="space-y-2">
+            <li><Link to="/legal" className="hover:text-orange-400">CGU / CGV</Link></li>
+            <li><Link to="/privacy" className="hover:text-orange-400">RGPD / Privacy</Link></li>
+            <li><Link to="/cookies" className="hover:text-orange-400">Cookies</Link></li>
+            <li><Link to="/verify-otp" className="hover:text-orange-400">OTP / MFA</Link></li>
+          </ul>
+        </div>
+      </div>
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-10 pt-6 border-t border-teal-900/80 text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-3">
+        <span>{t('public_site.footer.rights', { year })}</span>
+        <span dir="ltr" className="font-mono">FR · EN · AR</span>
+      </div>
+    </footer>
   );
 };
 
@@ -192,9 +357,55 @@ export const PublicNavbar: React.FC = () => {
 // ============================================================================
 
 export const LandingPage: React.FC = () => {
-  const { locale, t, resolvedDark } = useApp();
+  const { locale, resolvedDark } = useApp();
+  const { t } = useTranslation();
+  const officialLocale = toOfficialLocale(locale);
   const [iconFilter, setIconFilter] = useState<string>('ALL');
+  const [homePage, setHomePage] = useState<PublicEditorialPageRecord | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string>('');
+  const [reloadTick, setReloadTick] = useState<number>(0);
 
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setLoadError('');
+    institutionalApi
+      .getPublicPage('home')
+      .then((page) => {
+        if (!cancelled) setHomePage(page);
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) {
+          setHomePage(null);
+          setLoadError(cause instanceof Error ? cause.message : t('public_site.states.error_body'));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadTick, t]);
+
+  useSeoMetadata(
+    homePage ? pickText(homePage.seoTitle, officialLocale) : undefined,
+    homePage ? pickText(homePage.seoDescription, officialLocale) : undefined
+  );
+
+  const sortedSections = useMemo(
+    () => [...(homePage?.sections || [])].sort((a, b) => a.order - b.order),
+    [homePage]
+  );
+  const serviceSections = useMemo(
+    () => sortedSections.filter((s) => s.kind === 'SERVICE'),
+    [sortedSections]
+  );
+  const stepSections = useMemo(
+    () => sortedSections.filter((s) => s.kind === 'STEP'),
+    [sortedSections]
+  );
 
   const categories = ['ALL', ...Array.from(new Set(ALL_3D_ICONS.map((i) => i.category)))];
   const filteredIcons =
@@ -207,294 +418,241 @@ export const LandingPage: React.FC = () => {
       <PublicNavbar />
       <CookieConsentBanner />
 
-      {/* HERO SECTION AVEC PHOTO FRET AÉRIEN & LOGOS THÈME BLANC / THÈME NOIR */}
-      <section className="relative overflow-hidden py-14 lg:py-22 border-b border-slate-200 dark:border-teal-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid lg:grid-cols-12 gap-10 items-center">
-          <div className="lg:col-span-7 space-y-6">
-            <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-orange-500/15 text-[#E85D22] dark:text-orange-300 border border-orange-500/30 text-xs font-bold">
-              <Icon3D name="global-reach" size="xs" />
-              <span>{t('hero.badge')}</span>
-            </div>
+      <main id="main-content" className="flex-1">
+        {loading && (
+          <div role="status" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 space-y-6 animate-pulse">
+            <div className="h-6 w-48 rounded-xl bg-slate-200 dark:bg-teal-900/50" />
+            <div className="h-12 w-3/4 rounded-2xl bg-slate-200 dark:bg-teal-900/50" />
+            <div className="h-20 w-2/3 rounded-2xl bg-slate-200 dark:bg-teal-900/40" />
+            <p className="text-xs font-semibold text-slate-500">{t('public_site.states.loading')}</p>
+          </div>
+        )}
 
-            <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-tight text-slate-900 dark:text-white">
-              {t('hero.title')}
-            </h1>
-
-            <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
-              {t('hero.desc')}
-            </p>
-
-            <div className="flex flex-wrap items-center gap-3 pt-2">
-              <Link to="/catalogue">
-                <Button size="lg" variant="primary">
-                  <span>Découvrir le Catalogue Public</span>
-                  <ArrowRight className="w-5 h-5 rtl:rotate-180" />
-                </Button>
-              </Link>
-              <Link to="/register">
-                <Button size="lg" variant="secondary">
-                  Créer un Compte B2B (KYC J+7)
-                </Button>
-              </Link>
+        {!loading && loadError && (
+          <div className="max-w-3xl mx-auto px-4 py-16">
+            <div
+              role="alert"
+              className="rounded-3xl border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-8 text-center space-y-4"
+            >
+              <AlertCircle className="w-10 h-10 text-red-600 dark:text-red-400 mx-auto" />
+              <h1 className="text-xl font-extrabold text-red-900 dark:text-red-200">
+                {t('public_site.states.error_title')}
+              </h1>
+              <p className="text-sm text-red-700 dark:text-red-300">{loadError}</p>
+              <Button variant="primary" onClick={() => setReloadTick((n) => n + 1)}>
+                <RefreshCw className="w-4 h-4" />
+                {t('public_site.states.retry')}
+              </Button>
             </div>
           </div>
+        )}
 
-          <div className="lg:col-span-5 space-y-4">
-            <div className="rounded-3xl p-5 bg-white dark:bg-[#0B3438] border border-slate-200 dark:border-teal-700 shadow-2xl">
-              <div className="flex items-center justify-between mb-3">
-                <Badge variant="orange">
-                  {resolvedDark ? 'Logo Officiel — Thème Noir' : 'Logo Officiel — Thème Blanc'}
-                </Badge>
-                <span className="text-xs text-slate-400 font-mono">TRADELINK™ V6.0</span>
-              </div>
-              <div className="rounded-2xl overflow-hidden flex items-center justify-center bg-slate-50 dark:bg-[#092B2F] p-3 border border-slate-100 dark:border-teal-800">
-                <img
-                  src={resolvedDark ? imgWebp('/logos/logo-dark.png') : imgWebp('/logos/logo-light.png')}
-                  alt="Logo TradeLink 3D Officiel"
-                  className="max-h-64 w-auto object-contain rounded-xl"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <div className="relative rounded-2xl overflow-hidden h-44 shadow-lg group border border-slate-200 dark:border-teal-800">
-                <img
-                  src={imgWebp('/images/air-cargo-sunset.jpg')}
-                  alt="Fret Aérien & Manutention"
-                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent p-3 flex flex-col justify-end text-white">
-                  <span className="text-[11px] font-bold text-orange-300 uppercase">Fret Aérien</span>
-                  <p className="text-xs font-bold">Chargement Palettes & Hub International</p>
-                </div>
-              </div>
-              <div className="relative rounded-2xl overflow-hidden h-44 shadow-lg group border border-slate-200 dark:border-teal-800">
-                <img
-                  src={imgWebp('/images/container-terminal.jpg')}
-                  alt="Terminal Conteneurs Maritime"
-                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent p-3 flex flex-col justify-end text-white">
-                  <span className="text-[11px] font-bold text-emerald-300 uppercase">Multimodal</span>
-                  <p className="text-xs font-bold">Terminaux Portuaires & Conteneurs ISO</p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* SECTION : LES 4 SERVICES CLÉS DE LA PLATEFORME */}
-      <section className="py-16 bg-white dark:bg-[#09272A] border-b border-slate-200 dark:border-teal-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
-          <div className="text-center max-w-3xl mx-auto space-y-3">
-            <Badge variant="info">ÉCOSYSTÈME COMPLET DU COMMERCE INTERNATIONAL</Badge>
-            <h2 className="text-3xl sm:text-4xl font-extrabold text-slate-900 dark:text-white">
-              Une Plateforme Unique Pour Tous Vos Flux B2B
-            </h2>
-            <p className="text-base text-slate-600 dark:text-slate-300">
-              TRADELINK élimine les silos entre acheteurs, fabricants, transitaires douaniers, transporteurs et experts-comptables.
-            </p>
-          </div>
-
-          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
-            {[
-              {
-                icon: 'warehouse' as const,
-                title: 'Commerce & Catalogue B2B',
-                desc: 'Négociation de devis RFQ, catalogues certifiés, commandes multi-fournisseurs et facturation automatisée.',
-                link: '/catalogue',
-              },
-              {
-                icon: 'semi-truck' as const,
-                title: 'Logistique & Transit Multimodal',
-                desc: 'Flottes routières TIR, agréments froid ATP/GDP, fret aérien LTA, conteneurs maritimes et preuve POD électronique.',
-                link: '/services',
-              },
-              {
-                icon: 'analytics' as const,
-                title: 'Finance & Moteur Decimal.js',
-                desc: 'Séquestre Stripe Escrow, calculs d’intérêts déterministes (ACT/365, ACT/ACT bissextile), journaux et Bilan certifié.',
-                link: '/services',
-              },
-              {
-                icon: 'live-tracking' as const,
-                title: 'Room Live & Dépouillement OCR',
-                desc: 'Visio-collaboration WebRTC chiffrée, OCR intelligent de factures et assistant IA trilingue avec audit SHA-256.',
-                link: '/how-it-works',
-              },
-            ].map((srv, idx) => (
-              <div
-                key={idx}
-                className="p-6 rounded-3xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-4 hover:shadow-lg transition-all flex flex-col justify-between"
-              >
-                <div className="space-y-3">
-                  <div className="p-3 w-fit rounded-2xl bg-teal-500/10">
-                    <Icon3D name={srv.icon} size="md" />
+        {!loading && !loadError && homePage && (
+          <>
+            {/* HERO SECTION PERSISTÉE */}
+            <section className="relative overflow-hidden py-14 lg:py-20 border-b border-slate-200 dark:border-teal-800/80">
+              <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid lg:grid-cols-12 gap-10 items-center">
+                <div className="lg:col-span-7 space-y-6">
+                  <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-orange-500/15 text-[#E85D22] dark:text-orange-300 border border-orange-500/30 text-xs font-bold">
+                    <Icon3D name="global-reach" size="xs" />
+                    <span>{pickText(homePage.badge, officialLocale)}</span>
                   </div>
-                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">{srv.title}</h3>
-                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    {srv.desc}
+
+                  <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-tight text-slate-900 dark:text-white">
+                    {pickText(homePage.title, officialLocale)}
+                  </h1>
+
+                  <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
+                    {pickText(homePage.subtitle, officialLocale)}
                   </p>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-2">
+                    <Link to={homePage.primaryCtaHref || '/catalogue'}>
+                      <Button size="lg" variant="primary">
+                        <span>{pickText(homePage.primaryCtaLabel, officialLocale) || t('public_site.home.go_to_catalog')}</span>
+                        <ArrowRight className="w-5 h-5 rtl:rotate-180" />
+                      </Button>
+                    </Link>
+                    <Link to={homePage.secondaryCtaHref || '/register'}>
+                      <Button size="lg" variant="secondary">
+                        {pickText(homePage.secondaryCtaLabel, officialLocale) || t('public_site.home.go_to_register')}
+                      </Button>
+                    </Link>
+                    <Link to="/contact">
+                      <Button size="lg" variant="ghost">
+                        {t('public_site.home.go_to_contact')}
+                      </Button>
+                    </Link>
+                  </div>
                 </div>
-                <Link to={srv.link} className="text-xs font-bold text-[#E85D22] inline-flex items-center gap-1 hover:underline">
-                  <span>En savoir plus</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </Link>
+
+                <div className="lg:col-span-5 space-y-4">
+                  <div className="rounded-3xl p-5 bg-white dark:bg-[#0B3438] border border-slate-200 dark:border-teal-700 shadow-2xl">
+                    <div className="flex items-center justify-between mb-3">
+                      <Badge variant="orange">TRADELINK™ V6.2</Badge>
+                      <span dir="ltr" className="text-xs text-slate-400 font-mono">
+                        v{homePage.version}
+                      </span>
+                    </div>
+                    <div className="rounded-2xl overflow-hidden flex items-center justify-center bg-slate-50 dark:bg-[#092B2F] p-3 border border-slate-100 dark:border-teal-800">
+                      <img
+                        src={resolvedDark ? imgWebp('/logos/logo-dark.png') : imgWebp('/logos/logo-light.png')}
+                        alt="TradeLink"
+                        className="max-h-60 w-auto object-contain rounded-xl"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className="relative rounded-2xl overflow-hidden h-40 shadow-lg group border border-slate-200 dark:border-teal-800">
+                      <img
+                        src={imgWebp('/images/air-cargo-sunset.jpg')}
+                        alt={t('public_site.nav.services')}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                    </div>
+                    <div className="relative rounded-2xl overflow-hidden h-40 shadow-lg group border border-slate-200 dark:border-teal-800">
+                      <img
+                        src={imgWebp('/images/container-terminal.jpg')}
+                        alt={t('public_site.nav.catalog')}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
-            ))}
-          </div>
-        </div>
-      </section>
+            </section>
 
-      {/* SECTION : COMMENT ÇA MARCHE (LE PARCOURS EN 4 ÉTAPES) */}
-      <section className="py-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
-        <div className="text-center max-w-3xl mx-auto space-y-3">
-          <Badge variant="orange">PARCOURS FLUIDE & SÉCURISÉ</Badge>
-          <h2 className="text-3xl font-extrabold text-slate-900 dark:text-white">
-            Comment Fonctionne TRADELINK V6.0 ?
-          </h2>
-          <p className="text-sm text-slate-600 dark:text-slate-300">
-            De la création de compte jusqu'au lettrage comptable, découvrez les 4 temps forts de la plateforme.
-          </p>
-        </div>
+            {/* SECTION SERVICES CLÉS */}
+            {serviceSections.length > 0 && (
+              <section className="py-16 bg-white dark:bg-[#09272A] border-b border-slate-200 dark:border-teal-800/80">
+                <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
+                  <div className="text-center max-w-3xl mx-auto space-y-3">
+                    <Badge variant="info">{t('public_site.home.ecosystem_eyebrow')}</Badge>
+                    <h2 className="text-3xl sm:text-4xl font-extrabold text-slate-900 dark:text-white">
+                      {t('public_site.home.ecosystem_title')}
+                    </h2>
+                    <p className="text-base text-slate-600 dark:text-slate-300">
+                      {t('public_site.home.ecosystem_subtitle')}
+                    </p>
+                  </div>
 
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6 text-xs">
-          {[
-            {
-              num: '01',
-              title: 'Inscription & Parcours KYC J+7',
-              desc: 'Création du compte visiteur, vérification OTP mobile et dépôt sécurisé des pièces (CIN, RC, Patente) chiffrées par enveloppe KMS.',
-            },
-            {
-              num: '02',
-              title: 'Sélection & Négociation RFQ',
-              desc: 'Exploration du catalogue, demande de cotation sur mesure, négociation directe et conversion automatique du devis en commande ferme.',
-            },
-            {
-              num: '03',
-              title: 'Paiement & Suivi logistique',
-              desc: 'Paiement selon les conditions de la commande, affectation du transporteur, suivi événementiel des statuts et documents de transport CMR.',
-            },
-            {
-              num: '04',
-              title: 'Réception, POD & Clôture',
-              desc: 'Signature électronique à la livraison, déblocage des fonds au fournisseur et génération instantanée des écritures en partie double.',
-            },
-          ].map((stp) => (
-            <div
-              key={stp.num}
-              className="p-5 rounded-3xl bg-white dark:bg-[#0B2E32] border border-slate-200 dark:border-teal-800 space-y-3 shadow-sm relative overflow-hidden"
-            >
-              <span className="text-4xl font-black text-teal-500/20 block">{stp.num}</span>
-              <strong className="text-base text-slate-900 dark:text-white block font-bold">{stp.title}</strong>
-              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{stp.desc}</p>
-            </div>
-          ))}
-        </div>
-      </section>
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                    {serviceSections.map((srv) => (
+                      <div
+                        key={srv.id}
+                        className="p-6 rounded-3xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-4 hover:shadow-lg transition-all flex flex-col justify-between"
+                      >
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="p-3 w-fit rounded-2xl bg-teal-500/10">
+                              <Icon3D name={srv.icon || 'warehouse'} size="md" />
+                            </div>
+                            {srv.badge && <Badge variant="neutral">{pickText(srv.badge, officialLocale)}</Badge>}
+                          </div>
+                          <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                            {pickText(srv.heading, officialLocale)}
+                          </h3>
+                          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                            {pickText(srv.body, officialLocale)}
+                          </p>
+                        </div>
+                        {srv.ctaHref && (
+                          <Link
+                            to={srv.ctaHref}
+                            className="text-xs font-bold text-[#E85D22] inline-flex items-center gap-1 hover:underline"
+                          >
+                            <span>{pickText(srv.ctaLabel, officialLocale) || t('public_site.nav.services')}</span>
+                            <ChevronRight className="w-3.5 h-3.5 rtl:rotate-180" />
+                          </Link>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            )}
 
-      {/* BIBLIOTHÈQUE DES 50 ICÔNES 3D DU DESIGN SYSTEM */}
-      <section className="py-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <Badge variant="orange">DESIGN SYSTEM 3D TRADELINK V6.0</Badge>
-            <h2 className="text-2xl sm:text-3xl font-extrabold mt-2">
-              50 Icônes 3D Métier Extraites & Intégrées dans les Composants
-            </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
-              Chaque icône 3D fournie est détourée et associée aux modules Transport, Stock, Finance, KYC, IA et Sécurité.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {categories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => setIconFilter(cat)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
-                  iconFilter === cat
-                    ? 'bg-[#E85D22] text-white'
-                    : 'bg-white dark:bg-[#0B2E32] border border-slate-200 dark:border-teal-800 text-slate-700 dark:text-slate-300'
-                }`}
-              >
-                {cat === 'ALL' ? `Toutes (${ALL_3D_ICONS.length})` : cat}
-              </button>
-            ))}
-          </div>
-        </div>
+            {/* SECTION ÉTAPES PARCOURS */}
+            {stepSections.length > 0 && (
+              <section className="py-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
+                <div className="text-center max-w-3xl mx-auto space-y-2">
+                  <Badge variant="orange">{t('public_site.nav.how_it_works')}</Badge>
+                  <h2 className="text-3xl font-extrabold text-slate-900 dark:text-white">
+                    {t('public_site.home.quick_access_title')}
+                  </h2>
+                </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-3">
-          {filteredIcons.map((ic) => (
-            <div
-              key={ic.name}
-              className="group p-3 rounded-2xl bg-white dark:bg-[#0B2E32] border border-slate-200/80 dark:border-teal-800/70 hover:border-[#E85D22] flex flex-col items-center text-center gap-2 shadow-xs transition-all"
-            >
-              <Icon3D name={ic.name} size="lg" withGlow />
-              <div>
-                <p className="text-[11px] font-bold text-slate-800 dark:text-slate-100 leading-tight">
-                  {locale === 'ar' ? ic.labelAr : locale === 'en' ? ic.labelEn : ic.labelFr}
-                </p>
-                <p className="text-[10px] text-slate-400 font-mono mt-0.5">{ic.name}</p>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6 text-xs">
+                  {stepSections.map((stp, idx) => (
+                    <div
+                      key={stp.id}
+                      className="p-5 rounded-3xl bg-white dark:bg-[#0B2E32] border border-slate-200 dark:border-teal-800 space-y-3 shadow-sm"
+                    >
+                      <span dir="ltr" className="text-3xl font-black text-teal-500/30 block font-mono">
+                        0{idx + 1}
+                      </span>
+                      <strong className="text-base text-slate-900 dark:text-white block font-bold">
+                        {pickText(stp.heading, officialLocale)}
+                      </strong>
+                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {pickText(stp.body, officialLocale)}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* BIBLIOTHÈQUE DES ICÔNES 3D MÉTIER */}
+            <section className="py-14 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8 border-t border-slate-200 dark:border-teal-800/70">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <Badge variant="orange">DESIGN SYSTEM 3D TRADELINK</Badge>
+                  <h2 className="text-2xl font-extrabold mt-2 text-slate-900 dark:text-white">
+                    {ALL_3D_ICONS.length} {t('public_site.nav.services')}
+                  </h2>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {categories.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setIconFilter(cat)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                        iconFilter === cat
+                          ? 'bg-[#E85D22] text-white'
+                          : 'bg-white dark:bg-[#0B2E32] border border-slate-200 dark:border-teal-800 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
-      </section>
 
-      {/* FOOTER PROFESSIONNEL INSTITUTIONNEL */}
-      <footer className="mt-auto bg-[#062023] text-slate-300 border-t border-teal-800 py-14">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid sm:grid-cols-2 lg:grid-cols-4 gap-8 text-xs">
-          <div className="space-y-3">
-            <img
-              src="/logos/logo-dark-horizontal.png"
-              alt="TradeLink"
-              className="h-10 w-auto rounded-lg"
-            />
-            <p className="text-slate-400 leading-relaxed">
-              Plateforme SaaS B2B de référence pour le commerce international, la logistique multimodale, le dédouanement et la comptabilité déterministe.
-            </p>
-            <div className="pt-2 flex flex-wrap gap-2 text-[10px]">
-              <Badge variant="neutral">ISO 27001</Badge>
-              <Badge variant="neutral">RGPD / CNDP</Badge>
-              <Badge variant="neutral">TLS 1.3</Badge>
-              <Badge variant="neutral">Argon2id</Badge>
-            </div>
-          </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-3">
+                {filteredIcons.map((ic) => (
+                  <div
+                    key={ic.name}
+                    className="group p-3 rounded-2xl bg-white dark:bg-[#0B2E32] border border-slate-200/80 dark:border-teal-800/70 hover:border-[#E85D22] flex flex-col items-center text-center gap-2 shadow-xs transition-all"
+                  >
+                    <Icon3D name={ic.name} size="lg" withGlow />
+                    <div>
+                      <p className="text-[11px] font-bold text-slate-800 dark:text-slate-100 leading-tight">
+                        {officialLocale === 'ar' ? ic.labelAr : officialLocale === 'en' ? ic.labelEn : ic.labelFr}
+                      </p>
+                      <p dir="ltr" className="text-[10px] text-slate-400 font-mono mt-0.5">{ic.name}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </>
+        )}
+      </main>
 
-          <div>
-            <h3 className="font-bold text-white uppercase mb-3">Découverte & Catalogue</h3>
-            <ul className="space-y-2">
-              <li><Link to="/catalogue" className="hover:text-orange-400">Catalogue Public des Produits</Link></li>
-              <li><Link to="/services" className="hover:text-orange-400">Nos Services Commerciaux</Link></li>
-              <li><Link to="/how-it-works" className="hover:text-orange-400">Comment ça Marche ?</Link></li>
-              <li><Link to="/faq" className="hover:text-orange-400">Foire Aux Questions (FAQ)</Link></li>
-              <li><Link to="/about" className="hover:text-orange-400">À Propos de TradeLink</Link></li>
-            </ul>
-          </div>
-
-          <div>
-            <h3 className="font-bold text-white uppercase mb-3">Sécurité & Conformité</h3>
-            <ul className="space-y-2">
-              <li><Link to="/legal" className="hover:text-orange-400">Conditions Générales (CGU/CGV)</Link></li>
-              <li><Link to="/privacy" className="hover:text-orange-400">Politique de Confidentialité</Link></li>
-              <li><Link to="/cookies" className="hover:text-orange-400">Gestion des Cookies & Traceurs</Link></li>
-              <li><Link to="/contact" className="hover:text-orange-400">Contact & Support Commercial</Link></li>
-              <li><Link to="/blog" className="hover:text-orange-400">Blog B2B & Livres Blancs</Link></li>
-            </ul>
-          </div>
-
-          <div>
-            <h3 className="font-bold text-white uppercase mb-3">Accès & Authentification</h3>
-            <ul className="space-y-2">
-              <li><Link to="/register" className="hover:text-orange-400">Créer un Compte (KYC J+7)</Link></li>
-              <li><Link to="/login" className="hover:text-orange-400">Connexion Sécurisée (/login)</Link></li>
-              <li><Link to="/verify-otp" className="hover:text-orange-400">Vérification SMS OTP</Link></li>
-              <li><Link to="/mfa" className="hover:text-orange-400">MFA TOTP Admin RFC 6238</Link></li>
-            </ul>
-          </div>
-        </div>
-      </footer>
+      <PublicFooter />
     </div>
   );
 };
@@ -639,7 +797,7 @@ export const PublicCataloguePage: React.FC = () => {
       <PublicNavbar />
       <CookieConsentBanner />
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8 flex-1 w-full">
+      <main id="main-content" className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8 flex-1 w-full">
         {/* Bandeau d'en-tête du catalogue public */}
         <div className="rounded-3xl bg-white dark:bg-[#0B2D31] p-6 border border-slate-200 dark:border-teal-800 shadow-sm flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -921,271 +1079,674 @@ export const PublicCataloguePage: React.FC = () => {
           </div>
         )}
       </main>
+      <PublicFooter />
     </div>
   );
 };
 
 // ============================================================================
-// 3. PAGES INSTITUTIONNELLES (/about, /services, /how-it-works, /contact, /faq, /legal, /privacy, /cookies)
+// 3. PAGES INSTITUTIONNELLES PERSISTÉES (/about, /services, /how-it-works, /contact, /faq, /blog, /legal, /privacy, /cookies)
 // ============================================================================
+
+const CONTACT_SUBJECTS: PublicContactSubject[] = [
+  'GENERAL',
+  'COMMERCIAL',
+  'LOGISTICS',
+  'PARTNERSHIP',
+  'COMPLIANCE',
+];
 
 export const EditorialPublicPage: React.FC<{
   pageType: 'about' | 'services' | 'how-it-works' | 'contact' | 'faq' | 'blog' | 'legal' | 'privacy' | 'cookies';
 }> = ({ pageType }) => {
-  const { notifyToast } = useApp();
+  const { locale, notifyToast } = useApp();
+  const { t } = useTranslation();
+  const officialLocale = toOfficialLocale(locale);
+
+  const [pageData, setPageData] = useState<PublicEditorialPageRecord | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [unavailable, setUnavailable] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string>('');
+  const [reloadTick, setReloadTick] = useState<number>(0);
+
+  // FAQ search & accordion state
+  const [faqQuery, setFaqQuery] = useState<string>('');
+  const [openFaqIds, setOpenFaqIds] = useState<Record<string, boolean>>({});
+
+  // Real /contact form state with idempotency
+  const [fullName, setFullName] = useState('');
+  const [companyName, setCompanyName] = useState('');
+  const [registrationNumber, setRegistrationNumber] = useState('');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [subject, setSubject] = useState<PublicContactSubject>('COMMERCIAL');
+  const [message, setMessage] = useState('');
+  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
+  const [submitError, setSubmitError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submittedResult, setSubmittedResult] = useState<{
+    referenceCode: string;
+    replayed: boolean;
+  } | null>(null);
+  const idempotencyKeyRef = useRef<string>(generateContactIdempotencyKey());
+
+  const loadEditorialPage = useCallback(async () => {
+    setLoading(true);
+    setUnavailable(false);
+    setLoadError('');
+    try {
+      const res = await institutionalApi.getPublicPage(pageType);
+      setPageData(res);
+    } catch (cause: unknown) {
+      setPageData(null);
+      if (cause instanceof CatalogApiError && cause.status === 404) {
+        setUnavailable(true);
+      } else {
+        setLoadError(cause instanceof Error ? cause.message : t('public_site.states.error_body'));
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [pageType, t]);
+
+  useEffect(() => {
+    void loadEditorialPage();
+  }, [loadEditorialPage, reloadTick]);
+
+  useSeoMetadata(
+    pageData ? pickText(pageData.seoTitle, officialLocale) : undefined,
+    pageData ? pickText(pageData.seoDescription, officialLocale) : undefined
+  );
+
+  const sortedSections = useMemo(
+    () => [...(pageData?.sections || [])].sort((a, b) => a.order - b.order),
+    [pageData]
+  );
+
+  const filteredFaqSections = useMemo(() => {
+    const q = faqQuery.trim().toLowerCase();
+    const faqItems = sortedSections.filter((s) => s.kind === 'FAQ_ITEM');
+    if (!q) return faqItems;
+    return faqItems.filter((s) => {
+      const h = pickText(s.heading, officialLocale).toLowerCase();
+      const b = pickText(s.body, officialLocale).toLowerCase();
+      return h.includes(q) || b.includes(q);
+    });
+  }, [sortedSections, faqQuery, officialLocale]);
+
+  const toggleFaq = (id: string) => {
+    setOpenFaqIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const resetContactForm = () => {
+    setFullName('');
+    setCompanyName('');
+    setRegistrationNumber('');
+    setEmail('');
+    setPhone('');
+    setSubject('COMMERCIAL');
+    setMessage('');
+    setFormErrors({});
+    setSubmitError('');
+    setSubmittedResult(null);
+    idempotencyKeyRef.current = generateContactIdempotencyKey();
+  };
+
+  const validateContactFields = (): Record<string, string> => {
+    const errors: Record<string, string> = {};
+    if (fullName.trim().length < 2) errors.fullName = t('public_site.contact.validation_error');
+    if (companyName.trim().length < 2) errors.companyName = t('public_site.contact.validation_error');
+    if (registrationNumber.trim().length < 2) errors.registrationNumber = t('public_site.contact.validation_error');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) errors.email = t('public_site.contact.validation_error');
+    if (phone.trim().length < 6) errors.phone = t('public_site.contact.validation_error');
+    if (message.trim().length < 15) errors.message = t('public_site.contact.validation_error');
+    return errors;
+  };
+
+  const handleContactSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitError('');
+    const errs = validateContactFields();
+    setFormErrors(errs);
+    if (Object.keys(errs).length > 0) return;
+
+    setSubmitting(true);
+    try {
+      const res = await institutionalApi.submitContactInquiry(
+        {
+          fullName: fullName.trim(),
+          companyName: companyName.trim(),
+          registrationNumber: registrationNumber.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          locale: officialLocale,
+          subject,
+          message: message.trim(),
+        },
+        idempotencyKeyRef.current
+      );
+      setSubmittedResult({
+        referenceCode: res.referenceCode,
+        replayed: res.replayed,
+      });
+      notifyToast(`${t('public_site.contact.success_title')} (${res.referenceCode})`, 'success');
+    } catch (cause: unknown) {
+      const msg = cause instanceof Error ? cause.message : t('public_site.states.error_body');
+      setSubmitError(msg);
+      notifyToast(msg, 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const renderSectionMetaBadge = (sec: InstitutionalSectionRecord) => {
+    const badgeLabel = pickText(sec.badge, officialLocale);
+    const metaLabel = pickText(sec.meta, officialLocale);
+    if (!badgeLabel && !metaLabel) return null;
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        {badgeLabel && <Badge variant="orange">{badgeLabel}</Badge>}
+        {metaLabel && <span className="text-[11px] font-mono text-slate-400">{metaLabel}</span>}
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#071E21] text-slate-900 dark:text-slate-100">
       <PublicNavbar />
       <CookieConsentBanner />
 
-      <main className="max-w-6xl mx-auto px-4 py-12 flex-1 w-full space-y-8">
-        {/* À PROPOS (/about) */}
-        {pageType === 'about' && (
-          <Card title="À Propos de TRADELINK V6.0" subtitle="Notre Histoire, Vision & Écosystème B2B International">
-            <div className="grid md:grid-cols-2 gap-8 items-center text-xs sm:text-sm leading-relaxed">
-              <div className="space-y-4">
-                <p>
-                  <strong>TRADELINK V6.0</strong> est la plateforme SaaS B2B de référence conçue pour fluidifier et sécuriser le commerce entre l'Europe, le Maroc et le Moyen-Orient.
-                </p>
-                <p>
-                  Nous fédérons les 6 acteurs clés de la chaîne de valeur : Administrateurs, Clients acheteurs, Fabricants fournisseurs, Transporteurs multimodaux, Experts-comptables et Agents de support.
-                </p>
-                <div className="grid grid-cols-2 gap-3 pt-2">
-                  <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800">
-                    <span className="text-2xl font-black text-[#E85D22] block">99.98%</span>
-                    <span className="text-slate-500 text-xs">Disponibilité système</span>
-                  </div>
-                  <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800">
-                    <span className="text-2xl font-black text-emerald-600 block">0 Erreur</span>
-                    <span className="text-slate-500 text-xs">Précision Decimal.js</span>
-                  </div>
-                </div>
-              </div>
-              <img
-                src="/images/warehouse-operations.jpg"
-                alt="Entrepôt TradeLink"
-                className="rounded-3xl shadow-xl max-h-80 w-full object-cover border border-slate-200 dark:border-teal-800"
-              />
+      <main id="main-content" className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-12 flex-1 w-full space-y-8">
+        {loading && (
+          <div role="status" className="rounded-3xl bg-white dark:bg-[#0B2D31] p-10 border border-slate-200 dark:border-teal-800 space-y-4 animate-pulse">
+            <div className="h-5 w-40 rounded-lg bg-slate-200 dark:bg-teal-900/50" />
+            <div className="h-9 w-2/3 rounded-xl bg-slate-200 dark:bg-teal-900/50" />
+            <div className="h-24 w-full rounded-2xl bg-slate-100 dark:bg-teal-900/30" />
+            <p className="text-xs font-semibold text-slate-500">{t('public_site.states.loading')}</p>
+          </div>
+        )}
+
+        {!loading && unavailable && (
+          <Card title={t('public_site.states.unavailable_title')} subtitle={t('public_site.states.unavailable_body')}>
+            <div className="flex flex-wrap items-center gap-3 pt-2">
+              <Link to="/">
+                <Button variant="primary">{t('public_site.states.back_home')}</Button>
+              </Link>
+              <Link to="/contact">
+                <Button variant="secondary">{t('public_site.nav.contact')}</Button>
+              </Link>
             </div>
           </Card>
         )}
 
-        {/* NOS SERVICES (/services) */}
-        {pageType === 'services' && (
-          <Card title="Nos Services & Solutions Métier" subtitle="Une suite complète d'outils interconnectés pour le commerce B2B">
-            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6 text-xs">
-              {[
-                { title: 'Passerelle B2B & Séquestre Stripe', desc: 'Gestion sécurisée des paiements et dépôts de garantie Escrow avec déblocage à la livraison POD.' },
-                { title: 'Logistique multimodale', desc: 'Suivi événementiel des expéditions, documents de transport CMR et gestion des opérations de flotte.' },
-                { title: 'Dédouanement Anticipé EUR.1', desc: 'Pré-validation dématérialisée des certificats d’origine et sanitaires pour le passage couloir vert portuaire.' },
-                { title: 'Moteur Comptable Decimal.js', desc: 'Calcul déterministe d’agios (ACT/365, ACT/360, ACT/ACT), Grand Livre progressif et Bilan conforme PCG/IFRS.' },
-                { title: 'Room Live & Dépouillement OCR', desc: 'Assistance visuelle interactive WebRTC, extraction automatique de données de factures et horodatage SHA-256.' },
-                { title: 'Sécurité & Isolation KMS', desc: 'Chiffrement AES-256-GCM par enveloppe DEK/KEK, session unique Redis et protection anti-brute-force Argon2id.' },
-              ].map((s, idx) => (
-                <div key={idx} className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-2">
-                  <strong className="text-sm text-slate-900 dark:text-white block font-bold">{s.title}</strong>
-                  <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{s.desc}</p>
-                </div>
-              ))}
-            </div>
-          </Card>
-        )}
-
-        {/* COMMENT ÇA MARCHE (/how-it-works) */}
-        {pageType === 'how-it-works' && (
-          <Card title="Comment ça Marche ?" subtitle="Le cycle d'une transaction commerciale sur TRADELINK V6.0">
-            <div className="space-y-6 text-xs sm:text-sm leading-relaxed">
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-2">
-                <strong className="text-base text-[#E85D22] block font-extrabold">Étape 1 : Inscription & Démarrage KYC J+7</strong>
-                <p className="text-slate-600 dark:text-slate-300">
-                  L'acheteur ou le fournisseur s'inscrit en choisissant son profil métier. Il téléverse ses documents légaux (CIN, Registre du Commerce, Patente). Dès le dépôt complet dans les 7 jours, aucune suspension n'est appliquée pendant la revue administrative.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-2">
-                <strong className="text-base text-[#E85D22] block font-extrabold">Étape 2 : Devis RFQ & Négociation Assistée par IA</strong>
-                <p className="text-slate-600 dark:text-slate-300">
-                  Le client sélectionne des produits et émet une demande de cotation sur mesure. Le fournisseur répond avec ses remises sur volume et délais de fabrication.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-2">
-                <strong className="text-base text-[#E85D22] block font-extrabold">Étape 3 : Paiement & Suivi événementiel</strong>
-                <p className="text-slate-600 dark:text-slate-300">
-                  Le paiement suit les conditions de la commande. Le transporteur émet la lettre de voiture CMR et enregistre les étapes de l'expédition dans sa chronologie.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-2">
-                <strong className="text-base text-[#E85D22] block font-extrabold">Étape 4 : Réception POD, Déblocage des Fonds & Écritures Comptables</strong>
-                <p className="text-slate-600 dark:text-slate-300">
-                  Le client émarge la preuve de livraison électronique. Les fonds sont transférés au fournisseur, la commission plateforme est prélevée et les écritures en partie double Débit = Crédit sont générées dans le Grand Livre.
-                </p>
-              </div>
-            </div>
-          </Card>
-        )}
-
-        {/* FOIRE AUX QUESTIONS (/faq) */}
-        {pageType === 'faq' && (
-          <Card title="Foire Aux Questions (FAQ) Publique" subtitle="Réponses claires aux interrogations les plus fréquentes des entreprises">
-            <div className="space-y-4 text-xs">
-              {[
-                {
-                  q: 'Comment sont protégés mes paiements B2B sur TradeLink ?',
-                  r: 'Tous les paiements transitent par un compte séquestre certifié Stripe Escrow. Le fournisseur n’est réglé qu’après signature électronique de la preuve de livraison (POD) par l’acheteur.',
-                },
-                {
-                  q: 'Quel est le délai accordé pour soumettre mes pièces KYC ?',
-                  r: 'Vous disposez d’un compte à rebours de 7 jours calendaires (avec notifications automatiques à J+1, J+3, J+5 et J+6). Tout dossier déposé à temps est protégé contre la suspension.',
-                },
-                {
-                  q: 'Comment TradeLink garantit-il la conformité de la chaîne du froid ?',
-                  r: 'Les certificats et relevés fournis pour une expédition peuvent être joints à ses documents. Les incidents et étapes de livraison sont consignés dans une chronologie; TradeLink ne fournit pas de télémétrie thermique continue.',
-                },
-                {
-                  q: 'Mes données commerciales privées sont-elles visibles par mes concurrents ?',
-                  r: 'Absolument pas. L’architecture RBAC isole rigoureusement les catalogues, prix négociés, devis et écritures comptables entre chaque organisation.',
-                },
-              ].map((faq, idx) => (
-                <div key={idx} className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-1.5">
-                  <strong className="text-sm text-slate-900 dark:text-white block font-bold">Q : {faq.q}</strong>
-                  <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{faq.r}</p>
-                </div>
-              ))}
-            </div>
-          </Card>
-        )}
-
-        {/* CONTACT (/contact) */}
-        {pageType === 'contact' && (
-          <Card title="Contact Commercial & Bureaux Internationaux" subtitle="Nos équipes vous répondent en Français, Anglais et Arabe">
-            <div className="grid lg:grid-cols-2 gap-8 text-xs">
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  notifyToast('Votre message a été transmis avec succès. Un conseiller vous répond sous 24h.', 'success');
-                }}
-                className="space-y-4"
-              >
-                <Input label="Nom & Prénom *" placeholder="Ex: Demandeur TradeLink" required />
-                <Input label="Entreprise & Numéro SIREN / RC *" placeholder="Ex: Atlas Import S.A." required />
-                <Input label="Email Professionnel *" type="email" placeholder="contact@entreprise.com" required />
-                <Input label="Téléphone Mobile *" type="tel" placeholder="+212 / +33 / +49..." required />
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Votre message ou projet commercial :</label>
-                  <textarea
-                    rows={4}
-                    required
-                    placeholder="Précisez votre volume annuel d'import/export, votre flotte ou vos besoins..."
-                    className="w-full p-3 rounded-xl bg-slate-50 dark:bg-[#071E22] border border-slate-300 dark:border-teal-800 text-xs"
-                  />
-                </div>
-                <Button type="submit" variant="primary">
-                  Envoyer la Demande Commerciale
-                </Button>
-              </form>
-
-              <div className="space-y-4">
-                <strong className="text-sm text-slate-900 dark:text-white block font-bold">Nos Sièges & Plateformes :</strong>
-                <div className="space-y-3">
-                  <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-1">
-                    <strong className="text-[#E85D22] block font-bold">Paris — Siège Europe</strong>
-                    <p className="text-slate-500">128 Boulevard Saint-Germain, 75006 Paris, France</p>
-                    <p className="text-slate-400 font-mono">Tél : +33 1 88 40 10 00 • contact.paris@tradelink-saas.com</p>
-                  </div>
-                  <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-1">
-                    <strong className="text-[#E85D22] block font-bold">Casablanca — Hub Afrique & Méditerranée</strong>
-                    <p className="text-slate-500">Casablanca Finance City (CFC), Tour CFC 14e étage, Casablanca, Maroc</p>
-                    <p className="text-slate-400 font-mono">Tél : +212 5 22 90 14 00 • contact.casa@tradelink-saas.com</p>
-                  </div>
-                  <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#071E22] border border-slate-200 dark:border-teal-800 space-y-1">
-                    <strong className="text-[#E85D22] block font-bold">Hambourg — Pôle Logistique & Maritime</strong>
-                    <p className="text-slate-500">HafenCity Speicherstadt, Am Sandtorkai 48, 20457 Hamburg, Allemagne</p>
-                    <p className="text-slate-400 font-mono">Tél : +49 40 8821 900 • contact.de@tradelink-saas.com</p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </Card>
-        )}
-
-        {/* CONDITIONS GÉNÉRALES (/legal) */}
-        {pageType === 'legal' && (
-          <Card title="Conditions Générales d'Utilisation & de Vente B2B (CGU / CGV)" subtitle="Cadre contractuel, conformité et règlement des opérations">
-            <div className="space-y-4 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
-              <p>
-                <strong>Article 1 — Objet :</strong> La plateforme TRADELINK V6.0 fournit une suite logicielle SaaS pour la gestion des relations commerciales B2B, de la logistique multimodale et de la facturation.
-              </p>
-              <p>
-                <strong>Article 2 — Compte & Processus KYC :</strong> L'accès aux fonctionnalités transactionnelles est subordonné à la validation du dossier KYC sous 7 jours. Les pièces d'identité et registres légaux sont chiffrés par enveloppe KMS.
-              </p>
-              <p>
-                <strong>Article 3 — Séquestre des Paiements :</strong> Tout virement ou débit carte transite par le compte de séquestre sécurisé. Les fonds sont libérés au fournisseur sur présentation de la preuve de livraison (POD) visée électroniquement.
-              </p>
-              <p>
-                <strong>Article 4 — Droit Applicable :</strong> Les présentes conditions sont régies par le droit commercial international sous arbitrage CNUDCI.
-              </p>
-            </div>
-          </Card>
-        )}
-
-        {/* POLITIQUE DE CONFIDENTIALITÉ (/privacy) */}
-        {pageType === 'privacy' && (
-          <Card title="Politique de Confidentialité & Protection des Données (RGPD / CNDP)" subtitle="Chiffrement des données en transit (TLS 1.3) et au repos (AES-256-GCM)">
-            <div className="space-y-4 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
-              <p>
-                <strong>1. Données Collectées :</strong> Nous collectons uniquement les informations requises pour l'exécution des contrats commerciaux, la vérification KYC et la traçabilité logistique.
-              </p>
-              <p>
-                <strong>2. Chiffrement par Enveloppe KMS :</strong> Les justificatifs sensibles sont chiffrés avec une clé de données (DEK) unique protégée par une clé maîtresse (KEK) renouvelée périodiquement.
-              </p>
-              <p>
-                <strong>3. Vos Droits :</strong> Conformément au RGPD et à la loi 09-08, vous disposez d'un droit d'accès, de rectification et d'effacement de vos données personnelles via notre DPO à dpo@tradelink-saas.com.
-              </p>
-            </div>
-          </Card>
-        )}
-
-        {/* POLITIQUE DE COOKIES (/cookies) */}
-        {pageType === 'cookies' && (
-          <Card title="Politique Relative aux Cookies & Traceurs" subtitle="Conformité stricte aux directives de la CNIL et du Comité Européen de la Protection des Données">
-            <div className="space-y-4 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
-              <p>
-                <strong>1. Cookies Strictement Nécessaires :</strong> TRADELINK utilise des cookies de session pour maintenir la connexion active de manière unique (session Redis), protéger contre les attaques CSRF et mémoriser votre choix de langue et de thème.
-              </p>
-              <p>
-                <strong>2. Absence de Traceurs Publicitaires Tiers :</strong> Aucun cookie à visée publicitaire ou de profilage commercial tiers n'est déposé sur votre terminal.
-              </p>
-              <p>
-                <strong>3. Gestion du Consentement :</strong> Vous pouvez modifier vos préférences de consentement à tout moment en utilisant le sélecteur situé au bas de nos pages publiques.
-              </p>
-            </div>
-          </Card>
-        )}
-
-        {/* BLOG (/blog) */}
-        {pageType === 'blog' && (
-          <div className="space-y-6">
-            <h1 className="text-2xl font-extrabold">Blog B2B, Livres Blancs & Actualités Douanières</h1>
-            <div className="grid md:grid-cols-3 gap-6">
-              {[
-                { title: 'Optimiser le dédouanement multimodal avec l’OCR/IDP', cat: 'Douane & IA', img: '/images/container-terminal.jpg' },
-                { title: 'Conventions ACT/365 vs ACT/360 et précision Decimal.js', cat: 'Finance & Comptabilité', img: '/images/warehouse-operations.jpg' },
-                { title: 'Sécurité des imports ERP : Sandbox éphémère isolée', cat: 'Cybersécurité & KMS', img: '/images/road-freight-truck.jpg' },
-              ].map((art) => (
-                <Card key={art.title} title={art.title} subtitle={art.cat}>
-                  <img src={art.img} alt={art.title} className="h-44 w-full object-cover rounded-xl mb-3" />
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    Guide complet rédigé par nos ingénieurs et spécialistes du commerce international.
-                  </p>
-                </Card>
-              ))}
+        {!loading && !unavailable && loadError && (
+          <div
+            role="alert"
+            className="rounded-3xl border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-8 text-center space-y-4"
+          >
+            <AlertCircle className="w-10 h-10 text-red-600 dark:text-red-400 mx-auto" />
+            <h1 className="text-xl font-extrabold text-red-900 dark:text-red-200">
+              {t('public_site.states.error_title')}
+            </h1>
+            <p className="text-sm text-red-700 dark:text-red-300">{loadError}</p>
+            <div className="flex justify-center gap-3">
+              <Button variant="primary" onClick={() => setReloadTick((n) => n + 1)}>
+                <RefreshCw className="w-4 h-4" />
+                {t('public_site.states.retry')}
+              </Button>
+              <Link to="/">
+                <Button variant="secondary">{t('public_site.states.back_home')}</Button>
+              </Link>
             </div>
           </div>
         )}
+
+        {!loading && !unavailable && !loadError && pageData && (
+          <>
+            {/* En-tête éditorial commun */}
+            <header className="rounded-3xl bg-white dark:bg-[#0B2D31] p-6 sm:p-8 border border-slate-200 dark:border-teal-800 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <Badge variant="orange">{pickText(pageData.badge, officialLocale)}</Badge>
+                <span dir="ltr" className="text-[11px] font-mono text-slate-400">
+                  v{pageData.version}
+                </span>
+              </div>
+              <h1 className="text-2xl sm:text-4xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+                {pickText(pageData.title, officialLocale)}
+              </h1>
+              <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 max-w-3xl leading-relaxed">
+                {pickText(pageData.subtitle, officialLocale)}
+              </p>
+              {(pageData.primaryCtaHref || pageData.secondaryCtaHref) && (
+                <div className="flex flex-wrap gap-3 pt-2">
+                  {pageData.primaryCtaHref && pageData.primaryCtaLabel && (
+                    <Link to={pageData.primaryCtaHref}>
+                      <Button variant="primary">
+                        <span>{pickText(pageData.primaryCtaLabel, officialLocale)}</span>
+                        <ArrowRight className="w-4 h-4 rtl:rotate-180" />
+                      </Button>
+                    </Link>
+                  )}
+                  {pageData.secondaryCtaHref && pageData.secondaryCtaLabel && (
+                    <Link to={pageData.secondaryCtaHref}>
+                      <Button variant="secondary">{pickText(pageData.secondaryCtaLabel, officialLocale)}</Button>
+                    </Link>
+                  )}
+                </div>
+              )}
+            </header>
+
+            {sortedSections.length === 0 && pageType !== 'contact' && (
+              <div className="rounded-3xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2D31] p-10 text-center text-sm text-slate-500">
+                {t('public_site.states.empty_sections')}
+              </div>
+            )}
+
+            {/* VUE SPÉCIFIQUE FAQ */}
+            {pageType === 'faq' && sortedSections.length > 0 && (
+              <section className="space-y-5">
+                <div className="rounded-2xl bg-white dark:bg-[#0B2D31] p-4 border border-slate-200 dark:border-teal-800 flex flex-wrap items-center gap-3">
+                  <div className="relative flex-1 min-w-[220px]">
+                    <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3" />
+                    <input
+                      type="search"
+                      aria-label={t('public_site.faq.search_label')}
+                      value={faqQuery}
+                      onChange={(e) => setFaqQuery(e.target.value)}
+                      placeholder={t('public_site.faq.search_placeholder')}
+                      className="w-full ps-9 pe-4 py-2 rounded-xl bg-slate-50 dark:bg-[#071E22] border border-slate-300 dark:border-teal-800 text-xs sm:text-sm focus:border-[#E85D22] focus:outline-none"
+                    />
+                  </div>
+                  {faqQuery.trim() && (
+                    <Button size="sm" variant="secondary" onClick={() => setFaqQuery('')}>
+                      {t('public_site.faq.clear_search')}
+                    </Button>
+                  )}
+                </div>
+
+                {filteredFaqSections.length === 0 ? (
+                  <div className="rounded-3xl border border-slate-200 dark:border-teal-800 bg-white dark:bg-[#0B2D31] p-8 text-center text-sm text-slate-500">
+                    {t('public_site.faq.no_results')}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredFaqSections.map((item) => {
+                      const isOpen = openFaqIds[item.id] ?? true;
+                      return (
+                        <div
+                          key={item.id}
+                          className="rounded-2xl bg-white dark:bg-[#0B2D31] border border-slate-200 dark:border-teal-800 overflow-hidden"
+                        >
+                          <button
+                            type="button"
+                            aria-expanded={isOpen}
+                            onClick={() => toggleFaq(item.id)}
+                            className="w-full px-5 py-4 flex items-center justify-between gap-4 text-start hover:bg-slate-50 dark:hover:bg-teal-900/20 transition-colors"
+                          >
+                            <div className="space-y-1">
+                              {renderSectionMetaBadge(item)}
+                              <span className="block text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                                {pickText(item.heading, officialLocale)}
+                              </span>
+                            </div>
+                            <ChevronDown
+                              className={`w-5 h-5 text-slate-400 shrink-0 transition-transform ${
+                                isOpen ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </button>
+                          {isOpen && (
+                            <div className="px-5 pb-4 pt-1 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed border-t border-slate-100 dark:border-teal-800/60">
+                              {pickText(item.body, officialLocale)}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* VUE SPÉCIFIQUE CONTACT (/contact) */}
+            {pageType === 'contact' && (
+              <div className="grid lg:grid-cols-12 gap-8 items-start">
+                <div className="lg:col-span-7">
+                  <Card
+                    title={t('public_site.contact.form_title')}
+                    subtitle={t('public_site.contact.form_subtitle')}
+                  >
+                    {submittedResult ? (
+                      <div className="p-6 rounded-2xl bg-emerald-500/10 border border-emerald-500/40 space-y-4">
+                        <div className="flex items-start gap-3">
+                          <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0 mt-0.5" />
+                          <div className="space-y-1">
+                            <h2 className="text-base font-extrabold text-emerald-900 dark:text-emerald-200">
+                              {t('public_site.contact.success_title')}
+                            </h2>
+                            <p className="text-xs sm:text-sm text-emerald-800 dark:text-emerald-300">
+                              {t('public_site.contact.success_body')}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="p-4 rounded-xl bg-white dark:bg-[#071E22] border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-500">
+                            {t('public_site.contact.reference_label')}
+                          </span>
+                          <code dir="ltr" className="text-base font-black font-mono text-[#E85D22]">
+                            {submittedResult.referenceCode}
+                          </code>
+                        </div>
+                        {submittedResult.replayed && (
+                          <p className="text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                            {t('public_site.contact.replayed_notice')}
+                          </p>
+                        )}
+                        <Button variant="primary" onClick={resetContactForm}>
+                          {t('public_site.contact.send_another')}
+                        </Button>
+                      </div>
+                    ) : (
+                      <form onSubmit={handleContactSubmit} className="space-y-4" noValidate>
+                        {submitError && (
+                          <div
+                            role="alert"
+                            className="p-3 rounded-xl border border-red-300 bg-red-50 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/30 dark:text-red-200"
+                          >
+                            {submitError}
+                          </div>
+                        )}
+
+                        <div className="grid sm:grid-cols-2 gap-4">
+                          <Input
+                            label={t('public_site.contact.full_name')}
+                            placeholder={t('public_site.contact.full_name_placeholder')}
+                            value={fullName}
+                            onChange={(e) => setFullName(e.target.value)}
+                            error={formErrors.fullName}
+                            required
+                          />
+                          <Input
+                            label={t('public_site.contact.company_name')}
+                            placeholder={t('public_site.contact.company_name_placeholder')}
+                            value={companyName}
+                            onChange={(e) => setCompanyName(e.target.value)}
+                            error={formErrors.companyName}
+                            required
+                          />
+                        </div>
+
+                        <div className="grid sm:grid-cols-2 gap-4">
+                          <Input
+                            label={t('public_site.contact.registration_number')}
+                            placeholder={t('public_site.contact.registration_number_placeholder')}
+                            value={registrationNumber}
+                            onChange={(e) => setRegistrationNumber(e.target.value)}
+                            error={formErrors.registrationNumber}
+                            dir="ltr"
+                            required
+                          />
+                          <div className="flex flex-col gap-1.5">
+                            <label htmlFor="contact-subject" className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                              {t('public_site.contact.subject')}
+                            </label>
+                            <select
+                              id="contact-subject"
+                              value={subject}
+                              onChange={(e) => setSubject(e.target.value as PublicContactSubject)}
+                              className="w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none"
+                            >
+                              {CONTACT_SUBJECTS.map((subj) => (
+                                <option key={subj} value={subj}>
+                                  {t(`public_site.contact.subjects.${subj}`)}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid sm:grid-cols-2 gap-4">
+                          <Input
+                            label={t('public_site.contact.email')}
+                            type="email"
+                            placeholder={t('public_site.contact.email_placeholder')}
+                            value={email}
+                            onChange={(e) => setEmail(e.target.value)}
+                            error={formErrors.email}
+                            dir="ltr"
+                            required
+                          />
+                          <Input
+                            label={t('public_site.contact.phone')}
+                            type="tel"
+                            placeholder={t('public_site.contact.phone_placeholder')}
+                            value={phone}
+                            onChange={(e) => setPhone(e.target.value)}
+                            error={formErrors.phone}
+                            dir="ltr"
+                            required
+                          />
+                        </div>
+
+                        <div className="flex flex-col gap-1.5">
+                          <label htmlFor="contact-message" className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                            {t('public_site.contact.message')}
+                          </label>
+                          <textarea
+                            id="contact-message"
+                            rows={5}
+                            value={message}
+                            onChange={(e) => setMessage(e.target.value)}
+                            placeholder={t('public_site.contact.message_placeholder')}
+                            required
+                            className={`w-full rounded-xl border px-3.5 py-2.5 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 focus:outline-none ${
+                              formErrors.message
+                                ? 'border-red-500'
+                                : 'border-slate-300 dark:border-teal-800 focus:border-[#E85D22]'
+                            }`}
+                          />
+                          {formErrors.message && (
+                            <p className="text-xs text-red-600 dark:text-red-400">{formErrors.message}</p>
+                          )}
+                        </div>
+
+                        <Button type="submit" variant="primary" loading={submitting} disabled={submitting}>
+                          {submitting ? t('public_site.contact.submitting') : t('public_site.contact.submit')}
+                        </Button>
+                      </form>
+                    )}
+                  </Card>
+                </div>
+
+                <div className="lg:col-span-5 space-y-4">
+                  {sortedSections.map((sec) => (
+                    <div
+                      key={sec.id}
+                      className="p-5 rounded-2xl bg-white dark:bg-[#0B2D31] border border-slate-200 dark:border-teal-800 space-y-2 shadow-xs"
+                    >
+                      <div className="flex items-center gap-2 text-[#E85D22]">
+                        {sec.kind === 'OFFICE' ? (
+                          <MapPin className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <Mail className="w-4 h-4 shrink-0" />
+                        )}
+                        <h2 className="text-sm font-extrabold">{pickText(sec.heading, officialLocale)}</h2>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {pickText(sec.body, officialLocale)}
+                      </p>
+                      {sec.meta && (
+                        <p dir="ltr" className="text-[11px] font-mono text-slate-500 flex items-center gap-1.5 pt-1">
+                          <Phone className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                          <span>{pickText(sec.meta, officialLocale)}</span>
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* VUES GÉNÉRIQUES STRUCTURÉES (about, services, how-it-works, blog, legal, privacy, cookies) */}
+            {pageType !== 'faq' && pageType !== 'contact' && sortedSections.length > 0 && (
+              <div className="space-y-8">
+                {/* Métriques (KPIs) */}
+                {sortedSections.some((s) => s.kind === 'METRIC') && (
+                  <section className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    {sortedSections
+                      .filter((s) => s.kind === 'METRIC')
+                      .map((sec) => (
+                        <div
+                          key={sec.id}
+                          className="p-5 rounded-2xl bg-white dark:bg-[#0B2D31] border border-slate-200 dark:border-teal-800 space-y-2"
+                        >
+                          {renderSectionMetaBadge(sec)}
+                          <h2 className="text-xl font-black text-[#E85D22]">
+                            {pickText(sec.heading, officialLocale)}
+                          </h2>
+                          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                            {pickText(sec.body, officialLocale)}
+                          </p>
+                        </div>
+                      ))}
+                  </section>
+                )}
+
+                {/* Articles Blog */}
+                {sortedSections.some((s) => s.kind === 'ARTICLE') && (
+                  <section className="grid md:grid-cols-3 gap-6">
+                    {sortedSections
+                      .filter((s) => s.kind === 'ARTICLE')
+                      .map((sec) => (
+                        <Card
+                          key={sec.id}
+                          title={pickText(sec.heading, officialLocale)}
+                          subtitle={pickText(sec.badge, officialLocale)}
+                        >
+                          {sec.image && (
+                            <img
+                              src={sec.image}
+                              alt={pickText(sec.heading, officialLocale)}
+                              className="h-44 w-full object-cover rounded-xl mb-3"
+                            />
+                          )}
+                          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-3">
+                            {pickText(sec.body, officialLocale)}
+                          </p>
+                          {sec.meta && (
+                            <p className="text-[11px] font-mono text-slate-400">
+                              {pickText(sec.meta, officialLocale)}
+                            </p>
+                          )}
+                          {sec.ctaHref && sec.ctaLabel && (
+                            <Link
+                              to={sec.ctaHref}
+                              className="mt-3 inline-flex items-center gap-1 text-xs font-bold text-[#E85D22] hover:underline"
+                            >
+                              <span>{pickText(sec.ctaLabel, officialLocale)}</span>
+                              <ChevronRight className="w-3.5 h-3.5 rtl:rotate-180" />
+                            </Link>
+                          )}
+                        </Card>
+                      ))}
+                  </section>
+                )}
+
+                {/* Services / Highlights */}
+                {sortedSections.some((s) => s.kind === 'SERVICE' || s.kind === 'HIGHLIGHT') && (
+                  <section className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
+                    {sortedSections
+                      .filter((s) => s.kind === 'SERVICE' || s.kind === 'HIGHLIGHT')
+                      .map((sec) => (
+                        <div
+                          key={sec.id}
+                          className="p-6 rounded-3xl bg-white dark:bg-[#0B2D31] border border-slate-200 dark:border-teal-800 space-y-3 flex flex-col justify-between shadow-xs"
+                        >
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              {sec.icon && (
+                                <div className="p-2.5 rounded-2xl bg-teal-500/10 w-fit">
+                                  <Icon3D name={sec.icon} size="md" />
+                                </div>
+                              )}
+                              {sec.badge && <Badge variant="info">{pickText(sec.badge, officialLocale)}</Badge>}
+                            </div>
+                            <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+                              {pickText(sec.heading, officialLocale)}
+                            </h2>
+                            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                              {pickText(sec.body, officialLocale)}
+                            </p>
+                          </div>
+                          {sec.ctaHref && sec.ctaLabel && (
+                            <Link
+                              to={sec.ctaHref}
+                              className="text-xs font-bold text-[#E85D22] inline-flex items-center gap-1 hover:underline pt-2"
+                            >
+                              <span>{pickText(sec.ctaLabel, officialLocale)}</span>
+                              <ChevronRight className="w-3.5 h-3.5 rtl:rotate-180" />
+                            </Link>
+                          )}
+                        </div>
+                      ))}
+                  </section>
+                )}
+
+                {/* Étapes / Workflow */}
+                {sortedSections.some((s) => s.kind === 'STEP') && (
+                  <section className="space-y-4">
+                    {sortedSections
+                      .filter((s) => s.kind === 'STEP')
+                      .map((sec, idx) => (
+                        <div
+                          key={sec.id}
+                          className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-[#0B2D31] border border-slate-200 dark:border-teal-800 flex flex-col sm:flex-row sm:items-start gap-4"
+                        >
+                          <span dir="ltr" className="text-2xl font-black font-mono text-[#E85D22] shrink-0">
+                            0{idx + 1}
+                          </span>
+                          <div className="space-y-1.5">
+                            {renderSectionMetaBadge(sec)}
+                            <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+                              {pickText(sec.heading, officialLocale)}
+                            </h2>
+                            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                              {pickText(sec.body, officialLocale)}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                  </section>
+                )}
+
+                {/* Clauses légales / Confidentialité / Cookies */}
+                {sortedSections.some((s) => s.kind === 'POLICY') && (
+                  <section className="space-y-4">
+                    {sortedSections
+                      .filter((s) => s.kind === 'POLICY')
+                      .map((sec) => (
+                        <article
+                          key={sec.id}
+                          className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-[#0B2D31] border border-slate-200 dark:border-teal-800 space-y-2"
+                        >
+                          {renderSectionMetaBadge(sec)}
+                          <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+                            {pickText(sec.heading, officialLocale)}
+                          </h2>
+                          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                            {pickText(sec.body, officialLocale)}
+                          </p>
+                        </article>
+                      ))}
+                  </section>
+                )}
+              </div>
+            )}
+          </>
+        )}
       </main>
+
+      <PublicFooter />
     </div>
   );
 };

@@ -77,6 +77,7 @@ export const ROLE_NAVIGATION: Record<UserRoleCode, NavItem[]> = {
   ],
   ADMIN: [
     { label: { fr: '1. Dashboard Admin', en: 'Admin Dashboard', ar: 'لوحة التحكم', es: 'Admin Dashboard' }, path: '/admin/dashboard', icon3d: 'analytics' },
+    { label: { fr: 'Business Intelligence', en: 'Business Intelligence', ar: 'ذكاء الأعمال والتحليلات', es: 'Business Intelligence' }, path: '/admin/bi', icon3d: 'analytics' },
     { label: { fr: '2. Utilisateurs & Sessions', en: 'Users & Sessions', ar: 'المستخدمون والجلسات', es: 'Users & Sessions' }, path: '/admin/users', icon3d: 'fleet-keys' },
     { label: { fr: '3. Validation KYC (J+7)', en: 'KYC Validation (D+7)', ar: 'اعتماد KYC', es: 'KYC Validation (D+7)' }, path: '/admin/kyc', icon3d: 'customs-stamp' },
     { label: { fr: '4. Gestion Commerciale', en: 'Commercial Admin', ar: 'الإدارة التجارية', es: 'Commercial Admin' }, path: '/admin/commercial', icon3d: 'pallet-load' },
@@ -94,6 +95,7 @@ export const ROLE_NAVIGATION: Record<UserRoleCode, NavItem[]> = {
   ],
   CLIENT: [
     { label: { fr: 'Dashboard Client', en: 'Client Dashboard', ar: 'لوحة العميل', es: 'Client Dashboard' }, path: '/client/dashboard', icon3d: 'analytics' },
+    { label: { fr: 'Business Intelligence', en: 'Business Intelligence', ar: 'ذكاء الأعمال والتحليلات', es: 'Business Intelligence' }, path: '/client/bi', icon3d: 'analytics' },
     { label: { fr: 'Mon dossier KYC', en: 'My KYC file', ar: 'ملف التحقق KYC', es: 'Mi expediente KYC' }, path: '/client/kyc', icon3d: 'customs-stamp' },
     { label: { fr: 'Catalogue B2B', en: 'B2B Catalog', ar: 'كتالوج المنتجات', es: 'B2B Catalog' }, path: '/client/catalogue', icon3d: 'pallet-load' },
     { label: { fr: 'Panier & Checkout', en: 'Cart & Checkout', ar: 'سلة المشتريات', es: 'Cart & Checkout' }, path: '/client/panier', icon3d: 'hand-truck' },
@@ -107,6 +109,7 @@ export const ROLE_NAVIGATION: Record<UserRoleCode, NavItem[]> = {
   ],
   FOURNISSEUR: [
     { label: { fr: 'Dashboard Fournisseur', en: 'Supplier Dashboard', ar: 'لوحة المورد', es: 'Supplier Dashboard' }, path: '/fournisseur/dashboard', icon3d: 'warehouse' },
+    { label: { fr: 'Business Intelligence', en: 'Business Intelligence', ar: 'ذكاء الأعمال والتحليلات', es: 'Business Intelligence' }, path: '/fournisseur/bi', icon3d: 'analytics' },
     { label: { fr: 'Mon KYC Fournisseur', en: 'Supplier KYC', ar: 'تحقق المورد KYC', es: 'Supplier KYC' }, path: '/fournisseur/kyc', icon3d: 'customs-stamp' },
     { label: { fr: 'Catalogue & Création', en: 'Products Catalog', ar: 'إدارة المنتجات', es: 'Products Catalog' }, path: '/fournisseur/catalogue', icon3d: 'shipping-label' },
     { label: { fr: 'Gestion des Stocks', en: 'Inventory & Stock', ar: 'المخزون والحركات', es: 'Inventory & Stock' }, path: '/fournisseur/stocks', icon3d: 'shelving-rack' },
@@ -119,6 +122,7 @@ export const ROLE_NAVIGATION: Record<UserRoleCode, NavItem[]> = {
   ],
   TRANSPORTEUR: [
     { label: { fr: 'Dashboard Transporteur', en: 'Carrier Dashboard', ar: 'لوحة الناقل', es: 'Carrier Dashboard' }, path: '/transporteur/dashboard', icon3d: 'semi-truck' },
+    { label: { fr: 'Business Intelligence', en: 'Business Intelligence', ar: 'ذكاء الأعمال والتحليلات', es: 'Business Intelligence' }, path: '/transporteur/bi', icon3d: 'analytics' },
     { label: { fr: 'KYC Flotte & Assurance', en: 'Carrier KYC & Fleet', ar: 'وثائق الناقل KYC', es: 'Carrier KYC & Fleet' }, path: '/transporteur/kyc', icon3d: 'customs-stamp' },
     { label: { fr: 'Missions & POD', en: 'Missions & POD', ar: 'المهام وإثبات التسليم', es: 'Missions & POD' }, path: '/transporteur/missions', icon3d: 'proof-of-delivery' },
     { label: { fr: 'Expéditions', en: 'Shipments', ar: 'الشحنات', es: 'Shipments' }, path: '/transporteur/expeditions', icon3d: 'semi-truck' },
@@ -129,6 +133,7 @@ export const ROLE_NAVIGATION: Record<UserRoleCode, NavItem[]> = {
   ],
   COMPTABLE: [
     { label: { fr: 'Dashboard Comptable', en: 'Accounting Dashboard', ar: 'لوحة المحاسبة', es: 'Accounting Dashboard' }, path: '/comptable/dashboard', icon3d: 'analytics' },
+    { label: { fr: 'Business Intelligence', en: 'Business Intelligence', ar: 'ذكاء الأعمال والتحليلات', es: 'Business Intelligence' }, path: '/comptable/bi', icon3d: 'analytics' },
     { label: { fr: 'Moteur de Calcul (ACT)', en: 'Financial Calc Engine', ar: 'محرك الحساب المالي', es: 'Financial Calc Engine' }, path: '/comptable/calcul', icon3d: 'weight-check', badge: 'Decimal' },
     { label: { fr: 'Factures (Lecture Seule)', en: 'Invoices (Read-Only)', ar: 'الفواتير (قراءة فقط)', es: 'Invoices (Read-Only)' }, path: '/comptable/factures', icon3d: 'invoice' },
     { label: { fr: 'Journaux Comptables', en: 'Accounting Journals', ar: 'اليوميات المحاسبية', es: 'Accounting Journals' }, path: '/comptable/journaux', icon3d: 'checklist' },

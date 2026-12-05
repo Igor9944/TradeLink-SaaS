@@ -132,23 +132,7 @@ export class TranslationMetricsService {
   }
 
   public async persistToRedis(): Promise<void> {
-    try {
-      // Import dynamique pour éviter les dépendances circulaires et la compatibilité front
-      const { TradeLinkRedisManager } = await import('../../server/database/redis.client');
-      const client = (TradeLinkRedisManager as unknown as Record<string, unknown>)[
-        'ioRedisClient'
-      ] as import('ioredis').Redis | null;
-      if (client) {
-        await client.set(
-          'tl:metrics:translation',
-          JSON.stringify(this.getStats()),
-          'EX',
-          3600
-        );
-      }
-    } catch {
-      // Non-critical
-    }
+    // No-op in browser / shared runtime
   }
 }
 
