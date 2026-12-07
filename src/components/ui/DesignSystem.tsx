@@ -107,7 +107,7 @@ export const Input: React.FC<
             onClick={onVoiceClick}
             title="Activer la dictée vocale STT"
             aria-label="Activer la dictée vocale"
-            className="absolute inset-inline-end-2 p-1.5 rounded-lg bg-orange-500/10 hover:bg-orange-500/20 text-brand-orange transition-colors"
+            className="absolute end-2 p-1.5 rounded-lg bg-orange-500/10 hover:bg-orange-500/20 text-brand-orange transition-colors"
           >
             <Mic className="w-4 h-4" />
           </button>
@@ -148,7 +148,7 @@ export const InputVoice: React.FC<{
           placeholder={placeholder}
           className="w-full rounded-xl border ps-3.5 pe-12 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-brand-orange focus:outline-none"
         />
-        <div className="absolute inset-inline-end-2">
+        <div className="absolute end-2">
           <VoiceDictationButton
             targetRef={inputRef}
             targetInputId={id}
@@ -394,7 +394,7 @@ export const ToastNotification: React.FC<{
     <div
       role="status"
       aria-live="polite"
-      className={`fixed top-5 inset-inline-end-5 z-50 max-w-md px-4 py-3 rounded-xl border shadow-xl flex items-center gap-3 backdrop-blur-md ${styles[toast.type]}`}
+      className={`fixed top-5 end-5 z-50 max-w-md px-4 py-3 rounded-xl border shadow-xl flex items-center gap-3 backdrop-blur-md ${styles[toast.type]}`}
     >
       {toast.type === 'success' && <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />}
       {toast.type === 'error' && <AlertTriangle className="w-5 h-5 text-red-400 shrink-0" />}
@@ -414,7 +414,7 @@ export const Tooltip: React.FC<{ text: string; children: React.ReactNode }> = ({
     {children}
     <span
       role="tooltip"
-      className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity absolute bottom-full mb-1.5 inset-inline-start-1/2 -translate-x-1/2 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] whitespace-nowrap shadow-lg z-40"
+      className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity absolute bottom-full mb-1.5 start-1/2 -translate-x-1/2 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] whitespace-nowrap shadow-lg z-40"
     >
       {text}
     </span>
@@ -801,7 +801,7 @@ export const Avatar: React.FC<{
       </div>
       {status && (
         <span
-          className={`absolute -bottom-0.5 -inset-inline-end-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#09272A] ${statusColors[status]}`}
+          className={`absolute -bottom-0.5 -end-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#09272A] ${statusColors[status]}`}
         />
       )}
     </div>
@@ -900,7 +900,7 @@ export const SearchBar: React.FC<{
 
   return (
     <div className="relative flex items-center w-full">
-      <Search className="w-4 h-4 text-slate-400 absolute inset-inline-start-3.5 pointer-events-none" />
+      <Search className="w-4 h-4 text-slate-400 absolute start-3.5 pointer-events-none" />
       <input
         ref={inputRef}
         type="search"
@@ -909,7 +909,7 @@ export const SearchBar: React.FC<{
         placeholder={placeholder}
         className="w-full ps-10 pe-16 py-2 text-sm rounded-xl border border-slate-300 dark:border-teal-800 bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 focus:border-brand-orange focus:outline-none"
       />
-      <div className="absolute inset-inline-end-2 flex items-center gap-1">
+      <div className="absolute end-2 flex items-center gap-1">
         {internalVal && (
           <button
             type="button"

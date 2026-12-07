@@ -1,3 +1,4 @@
+import { buildAuthHeaders, getAuthToken } from './authTokenStorage';
 import type {
   AuditLogRecord,
   ProductCategoryRecord,
@@ -34,11 +35,11 @@ export class CatalogApiError extends Error {
 
 export async function requestData<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method || 'GET').toUpperCase();
-  const headers = new Headers(init.headers);
+  const headers = buildAuthHeaders(init.headers);
   headers.set('Accept', 'application/json');
   if (init.body !== undefined) headers.set('Content-Type', 'application/json');
 
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !getAuthToken()) {
     const csrf = await requestData<{ csrfToken: string }>('/api/v1/auth/csrf-token');
     headers.set('X-CSRF-Token', csrf.csrfToken);
   }

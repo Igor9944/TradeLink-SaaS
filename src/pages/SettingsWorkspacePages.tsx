@@ -7,6 +7,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { useApp } from '../contexts/AppContext';
+import { buildAuthHeaders, getAuthToken } from '../services/authTokenStorage';
 import {
   Button,
   Input,
@@ -37,10 +38,26 @@ type ApiResponse<T> = {
 };
 
 async function requestAuthenticatedData<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const headers = buildAuthHeaders({
+    'Content-Type': 'application/json',
+    ...(init?.headers || {}),
+  });
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !getAuthToken()) {
+    const csrfRes = await fetch('/api/v1/auth/csrf-token', {
+      credentials: 'include',
+      headers: buildAuthHeaders({ Accept: 'application/json' }),
+    });
+    if (csrfRes.ok) {
+      const csrfPayload = await csrfRes.json() as ApiResponse<{ csrfToken?: string }>;
+      if (csrfPayload.data?.csrfToken) headers.set('X-CSRF-Token', csrfPayload.data.csrfToken);
+    }
+  }
   const response = await fetch(path, {
     ...init,
+    method,
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
   });
   const payload = await response.json() as ApiResponse<T>;
   if (!response.ok) {

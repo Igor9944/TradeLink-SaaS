@@ -6,7 +6,6 @@
 
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
-import Icu from 'i18next-icu';
 
 import frTranslations from './locales/fr.json';
 import enTranslations from './locales/en.json';
@@ -47,7 +46,6 @@ const getInitialLocale = (): SupportedLng => {
 const initialLocale = getInitialLocale();
 
 i18n
-  .use(Icu)
   .use(initReactI18next)
   .init({
     resources,

@@ -103,7 +103,7 @@ export const VoiceInputField: React.FC<VoiceInputFieldProps> = ({
 
         {/* Bouton de dictée vocale positionné à la fin du champ */}
         <div
-          className={`absolute inset-inline-end-2 ${
+          className={`absolute end-2 ${
             multiline ? 'top-2.5' : 'top-1/2 -translate-y-1/2'
           }`}
         >

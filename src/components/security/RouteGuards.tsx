@@ -7,42 +7,28 @@
 
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { Lock, KeyRound } from 'lucide-react';
+import { Lock } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { UserRoleCode } from '../../types';
-import { Badge, Button, Card } from '../ui/DesignSystem';
+import { Badge, Button, Card, PageSkeletonLoader } from '../ui/DesignSystem';
 import { Icon3D } from '../ui/Icon3D';
+import { resolveWorkspaceRedirectTarget } from '../../constants/demoAccounts';
 
 export const RoleGuard: React.FC<{
   allowedRoles: UserRoleCode[];
   workspaceLabel: string;
   children: React.ReactNode;
 }> = ({ allowedRoles, workspaceLabel, children }) => {
-  const { currentUser } = useApp();
+  const { currentUser, sessionHydrating } = useApp();
 
-  // Vérification MFA obligatoire pour l'Administrateur (Chapitre 2.2 & PROMPT 5)
-  if (currentUser.role === 'ADMIN' && !currentUser.mfaVerified) {
-    return (
-      <Card
-        title="Vérification MFA TOTP Obligatoire (Administrateur)"
-        subtitle="Chapitre 2.2 : Tout accès Administrateur exige une validation MFA TOTP active."
-      >
-        <div className="py-6 text-center space-y-4">
-          <KeyRound className="w-12 h-12 mx-auto text-[#E85D22]" />
-          <p className="text-sm">
-            Votre compte Administrateur doit valider son second facteur TOTP avant d’accéder à{' '}
-            <strong>{workspaceLabel}</strong>.
-          </p>
-          <Link to="/mfa">
-            <Button variant="primary">Valider mon code MFA TOTP →</Button>
-          </Link>
-        </div>
-      </Card>
-    );
+  if (sessionHydrating) {
+    return <PageSkeletonLoader />;
   }
 
   // Vérification RBAC stricte du rôle sur l'espace métier
   if (!allowedRoles.includes(currentUser.role)) {
+    const ownWorkspace = resolveWorkspaceRedirectTarget(currentUser.role);
+    const isGuest = currentUser.role === 'VISITEUR';
     return (
       <Card
         title={`403 — Accès Refusé à l'espace « ${workspaceLabel} » (Contrôle RBAC)`}
@@ -61,6 +47,19 @@ export const RoleGuard: React.FC<{
             <code>403 RBAC_FORBIDDEN_ROLE</code>.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            {isGuest ? (
+              <Link to="/login">
+                <Button variant="primary">
+                  Se connecter à mon espace
+                </Button>
+              </Link>
+            ) : (
+              <Link to={ownWorkspace}>
+                <Button variant="primary">
+                  Ouvrir mon espace ({currentUser.role})
+                </Button>
+              </Link>
+            )}
             <Link to="/">
               <Button variant="secondary">
                 <Lock className="w-4 h-4" />

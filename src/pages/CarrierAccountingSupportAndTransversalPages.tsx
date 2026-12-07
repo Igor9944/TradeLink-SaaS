@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // TRADELINK V6.0 — ESPACES TRANSPORTEUR (53-61), COMPTABLE (62-68),
 // SUPPORT (69-73) & SERVICES TRANSVERSAUX : ROOM LIVE, OCR/IDP, NOTIFICATIONS, ERREURS (74-79)
 // ============================================================================
@@ -5080,7 +5080,7 @@ export const RoomLiveSessionPage: React.FC = () => {
                   placeholder="Message aux participants..."
                   className="w-full rounded-xl bg-black/40 border border-teal-700 px-3 pe-9 py-1.5 text-xs text-white focus:outline-none focus:border-[#E85D22]"
                 />
-                <div className="absolute inset-inline-end-1.5">
+                <div className="absolute end-1.5">
                   <VoiceDictationButton
                     onTranscript={(t) => setChatInput((prev) => (prev ? `${prev} ${t}` : t))}
                     size="sm"

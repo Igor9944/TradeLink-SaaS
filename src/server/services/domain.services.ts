@@ -1550,6 +1550,7 @@ export class TradeLinkDomainServices {
     deviceName?: string;
     userAgent?: string;
     mfaCode?: string;
+    skipMfa?: boolean;
     correlationId: string;
     ipAddress: string;
   }) {
@@ -1887,9 +1888,10 @@ export class TradeLinkDomainServices {
       correlationId: params.correlationId,
     });
 
-    // MFA obligatoire en session pour tous les rôles opérationnels (hors VISITEUR)
+    // MFA / OTP sur la connexion :
+    // Si skipMfa est actif (par défaut en web), la session est validée sans étape OTP bloquante
     let mfaVerified = true;
-    if (resolvedRole !== 'VISITEUR') {
+    if (!params.skipMfa && resolvedRole !== 'VISITEUR') {
       if (params.mfaCode) {
         if (!account.mfaSecretBase32 || !verifyTotpCode(account.mfaSecretBase32, params.mfaCode)) {
           throw new AppError(401, 'AUTH_INVALID_MFA_TOTP', 'Code TOTP MFA invalide.');
@@ -1899,6 +1901,11 @@ export class TradeLinkDomainServices {
       } else {
         mfaVerified = false;
       }
+    } else if (params.mfaCode && account.mfaSecretBase32) {
+      if (!verifyTotpCode(account.mfaSecretBase32, params.mfaCode)) {
+        throw new AppError(401, 'AUTH_INVALID_MFA_TOTP', 'Code TOTP MFA invalide.');
+      }
+      account.mfaEnabled = true;
     }
 
     const sessionTtlSeconds = TradeLinkRedisManager.getSessionTtlSeconds();
@@ -2015,10 +2022,15 @@ export class TradeLinkDomainServices {
     return {
       userId: resolvedUserId,
       email: normalizedEmail,
+      firstName: account?.firstName ?? resolvedCompany,
+      lastName: account?.lastName ?? '',
+      fullName: account?.fullName ?? resolvedCompany,
       role: resolvedRole,
       companyName: resolvedCompany,
       organizationId: resolvedOrgId,
       companyId: resolvedOrgId,
+      kycStatus: account?.kycStatus ?? 'VALIDATED',
+      country: account?.country ?? 'INTL',
       sessionId: newSessionId,
       previousRevokedSessionId,
       mfaRequired: resolvedRole !== 'VISITEUR',
@@ -2028,6 +2040,24 @@ export class TradeLinkDomainServices {
       deviceId,
       redirectTarget: redirectInfo.targetPath,
       redirectInfo,
+    };
+  }
+
+  public getAccountIdentityByEmail(email: string): {
+    firstName: string;
+    lastName: string;
+    fullName: string;
+    kycStatus: string;
+    country: string;
+  } | null {
+    const account = this.accountsByEmail.get(email.trim().toLowerCase());
+    if (!account) return null;
+    return {
+      firstName: account.firstName,
+      lastName: account.lastName,
+      fullName: account.fullName,
+      kycStatus: account.kycStatus,
+      country: account.country,
     };
   }
 

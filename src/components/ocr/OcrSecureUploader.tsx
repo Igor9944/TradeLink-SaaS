@@ -2,6 +2,7 @@
 import React, { useState, useRef, useCallback } from 'react';
 import { UploadCloud, FileText, AlertTriangle, ShieldCheck, Loader2, Sparkles, X } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
+import { buildAuthHeaders } from '../../services/authTokenStorage';
 import type { OcrDocumentProfile, OcrUploadPayload } from '../../types';
 
 interface OcrSecureUploaderProps {
@@ -232,9 +233,10 @@ export const OcrSecureUploader: React.FC<OcrSecureUploaderProps> = ({
 
           const response = await fetch('/api/v1/ocr/upload', {
             method: 'POST',
-            headers: {
+            credentials: 'include',
+            headers: buildAuthHeaders({
               'Content-Type': 'application/json',
-            },
+            }),
             body: JSON.stringify(payload),
           });
 

@@ -34,6 +34,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import { buildAuthHeaders } from '../services/authTokenStorage';
 import { downloadDataExport, formatCurrency } from '../i18n/translations';
 import { BACKEND_25_SERVICES } from '../services/backendServices';
 import { AdminKycSupervisionView } from '../components/kyc/KycModuleViews';
@@ -128,10 +129,10 @@ async function requestAdminApi<T>(path: string, init?: RequestInit): Promise<T> 
   const response = await fetch(path, {
     ...init,
     credentials: 'include',
-    headers: {
+    headers: buildAuthHeaders({
       Accept: 'application/json',
       ...(init?.headers || {}),
-    },
+    }),
   });
   let payload: unknown;
   try {
@@ -177,7 +178,8 @@ const RbacManagementSection: React.FC = () => {
     setLoading(true);
     try {
       const res = await fetch('/api/v1/admin/rbac/matrix', {
-        headers: { Authorization: `Bearer ${localStorage.getItem('tl_access_token') || ''}` },
+        credentials: 'include',
+        headers: buildAuthHeaders(),
       });
       if (res.ok) {
         const data = await res.json();
@@ -207,7 +209,8 @@ const RbacManagementSection: React.FC = () => {
     try {
       const res = await fetch(`/api/v1/admin/rbac/roles/${selectedRole}/permissions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('tl_access_token') || ''}` },
+        credentials: 'include',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ permission: addPermInput.trim() }),
       });
       if (res.ok) {
@@ -232,7 +235,8 @@ const RbacManagementSection: React.FC = () => {
     try {
       const res = await fetch(`/api/v1/admin/rbac/roles/${roleCode}/permissions/${encodeURIComponent(perm)}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${localStorage.getItem('tl_access_token') || ''}` },
+        credentials: 'include',
+        headers: buildAuthHeaders(),
       });
       if (res.ok) {
         const data = await res.json();
@@ -692,7 +696,10 @@ export const AdminWorkspacePage: React.FC<{
           <div>
             <div className="flex items-center gap-2">
               <Badge variant="orange">ADMINISTRATION & SÉCURITÉ KMS</Badge>
-              <Badge variant="success">MFA TOTP VÉRIFIÉ</Badge>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border bg-emerald-500/20 text-emerald-200 border-emerald-400/40">
+                <span className="w-1.5 h-1.5 rounded-full bg-current" aria-hidden="true" />
+                MFA TOTP VÉRIFIÉ
+              </span>
             </div>
             <h1 className="text-2xl font-extrabold mt-1">
               Centre de Gouvernance TRADELINK V6.0

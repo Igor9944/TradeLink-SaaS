@@ -50,7 +50,7 @@ export const AiCopilotFloatingButton: React.FC<AiCopilotFloatingButtonProps> = (
   if (isMinimized) {
     return (
       <div
-        className="fixed bottom-6 inset-inline-end-6 z-50 transition-all duration-300 transform scale-100 animate-in fade-in"
+        className="fixed bottom-6 end-6 z-50 transition-all duration-300 transform scale-100 animate-in fade-in"
         dir={locale === 'ar' ? 'rtl' : 'ltr'}
       >
         <button
@@ -75,7 +75,7 @@ export const AiCopilotFloatingButton: React.FC<AiCopilotFloatingButtonProps> = (
 
   return (
     <div
-      className="fixed bottom-6 inset-inline-end-6 z-50 flex items-center gap-3 select-none"
+      className="fixed bottom-6 end-6 z-50 flex items-center gap-3 select-none"
       dir={locale === 'ar' ? 'rtl' : 'ltr'}
     >
       {/* Tooltip d'état contextuel flottant au survol */}
@@ -124,7 +124,7 @@ export const AiCopilotFloatingButton: React.FC<AiCopilotFloatingButtonProps> = (
         {/* Indicateur de disponibilité (Point vert / ambre) */}
         {!isOpen && (
           <span
-            className={`absolute top-1 inset-inline-end-1 w-3 h-3 rounded-full border-2 border-white dark:border-[#062023] ${
+            className={`absolute top-1 end-1 w-3 h-3 rounded-full border-2 border-white dark:border-[#062023] ${
               isStreaming ? 'bg-amber-400 animate-pulse' : 'bg-emerald-500'
             }`}
           />

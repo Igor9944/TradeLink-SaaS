@@ -1,4 +1,4 @@
-﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 // ============================================================================
 // TRADELINK V6.0 — ESPACE CLIENT COMPLET & SOUVERAIN (PAGES 23 À 39)
 // 8 PILIERS : Dashboard, Catalogue & Comparateur, Panier & Commandes (Annulation),
@@ -968,7 +968,10 @@ export const ClientWorkspacePage: React.FC<{
           <div>
             <div className="flex items-center gap-2">
               <Badge variant="orange">{t('buyer_workspace.shell.buyer_area')}</Badge>
-              <Badge variant="success">{t('buyer_workspace.shell.isolated_access')}</Badge>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border bg-emerald-500/20 text-emerald-200 border-emerald-400/40">
+                <span className="w-1.5 h-1.5 rounded-full bg-current" aria-hidden="true" />
+                {t('buyer_workspace.shell.isolated_access')}
+              </span>
             </div>
             <h1 className="text-2xl font-extrabold mt-1">{currentUser.companyName}</h1>
             <p className="text-xs text-teal-200 mt-0.5">

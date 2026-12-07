@@ -6,6 +6,7 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { buildAuthHeaders } from '../services/authTokenStorage';
 
 // ============================================================================
 // TYPES
@@ -43,7 +44,7 @@ function maskEmail(email: string): string {
 async function apiFetch<T>(path: string, body?: Record<string, unknown>): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     credentials: 'include',
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -847,7 +848,10 @@ export const AdminFrozenAccountsPage: React.FC = () => {
   const fetchFrozen = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/v1/admin/accounts/frozen', { credentials: 'include' });
+      const res = await fetch('/api/v1/admin/accounts/frozen', {
+        credentials: 'include',
+        headers: buildAuthHeaders({ Accept: 'application/json' }),
+      });
       const payload = await res.json() as {
         data?: { frozenAccounts?: FrozenAccount[] };
         error?: { message?: string };

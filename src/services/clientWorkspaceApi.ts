@@ -17,6 +17,7 @@ import type {
 } from '../types';
 import type { GenericPaymentSession, QuoteCreateInput } from './commercialEngine';
 import { requestData } from './catalogApi';
+import { buildAuthHeaders } from './authTokenStorage';
 
 function jsonBody(value: unknown): string {
   return JSON.stringify(value);
@@ -183,7 +184,7 @@ export const clientWorkspaceApi = {
   async downloadInvoicePdf(invoiceId: string, locale: SupportedLocale): Promise<void> {
     const response = await fetch(
       `/api/v1/invoices/${encodeURIComponent(invoiceId)}/pdf?locale=${encodeURIComponent(locale)}`,
-      { credentials: 'include', headers: { Accept: 'application/pdf' } }
+      { credentials: 'include', headers: buildAuthHeaders({ Accept: 'application/pdf' }) }
     );
     if (!response.ok) {
       let message = `Échec du téléchargement (${response.status}).`;

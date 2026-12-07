@@ -140,7 +140,7 @@ export const VoiceConsentModal: React.FC<VoiceConsentModalProps> = ({
           type="button"
           onClick={onReject}
           aria-label="Fermer la boîte de dialogue"
-          className="absolute top-4 inset-inline-end-4 p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-teal-800/50 transition-colors"
+          className="absolute top-4 end-4 p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-teal-800/50 transition-colors"
         >
           <X className="w-5 h-5" />
         </button>

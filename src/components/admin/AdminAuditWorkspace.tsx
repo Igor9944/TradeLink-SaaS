@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Download, Hash, Search, ShieldAlert } from 'lucide-react';
 import { Badge, Button, Card, DataTable } from '../ui/DesignSystem';
+import { buildAuthHeaders } from '../../services/authTokenStorage';
 import type {
   AdminAuditEvent,
   AuditLogCategory,
@@ -47,10 +48,10 @@ async function requestData<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
     credentials: 'include',
-    headers: {
+    headers: buildAuthHeaders({
       Accept: 'application/json',
       ...(init?.headers || {}),
-    },
+    }),
   });
   let payload: unknown;
   try {

@@ -43,7 +43,7 @@ export const AiCopilotWidget: React.FC = () => {
   const navigate = useNavigate();
 
   // Extract resource ID from URL params (e.g. /client/commandes/cmd-123 → "cmd-123")
-  const resourceIdMatch = location.pathname.match(/\/([a-zA-Z0-9_\-]+)\/([a-zA-Z0-9_\-]+)\/([a-zA-Z0-9_\-]+)$/);
+  const resourceIdMatch = location.pathname.match(/\/([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)$/);
   const currentResourceId = resourceIdMatch ? resourceIdMatch[3] : undefined;
 
   // États du widget
@@ -394,7 +394,7 @@ Comment puis-je vous assister aujourd'hui sur la page actuelle (\`${location.pat
       {isOpen && !isMinimized && (
         <div
           dir={locale === 'ar' ? 'rtl' : 'ltr'}
-          className="fixed bottom-24 inset-inline-end-6 z-50 w-[440px] max-w-[calc(100vw-2rem)] h-[660px] max-h-[85vh] flex flex-col rounded-3xl shadow-2xl bg-white/95 dark:bg-[#072428]/95 backdrop-blur-xl border border-teal-500/30 dark:border-teal-700/60 overflow-hidden transition-all duration-300 animate-in fade-in slide-in-from-bottom-5"
+          className="fixed bottom-24 end-6 z-50 w-[440px] max-w-[calc(100vw-2rem)] h-[660px] max-h-[85vh] flex flex-col rounded-3xl shadow-2xl bg-white/95 dark:bg-[#072428]/95 backdrop-blur-xl border border-teal-500/30 dark:border-teal-700/60 overflow-hidden transition-all duration-300 animate-in fade-in slide-in-from-bottom-5"
         >
           {/* A. En-Tête de l'Assistant */}
           <div className="p-3.5 bg-gradient-to-r from-[#0E393E] via-[#0A262A] to-[#061B1E] text-white flex items-center justify-between border-b border-teal-800/80">
@@ -776,3 +776,5 @@ Comment puis-je vous assister aujourd'hui sur la page actuelle (\`${location.pat
     </>
   );
 };
+
+export default AiCopilotWidget;

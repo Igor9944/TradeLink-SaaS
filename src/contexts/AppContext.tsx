@@ -1,4 +1,4 @@
-﻿// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
+// Vibe — TRADELINK V6.0 : Performance, Security & Reliability First.
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import Decimal from 'decimal.js';
 import {
@@ -143,6 +143,12 @@ import {
   getSecureRandomHex,
   getSecureRandomInt,
 } from '../services/securityCrypto';
+import {
+  buildAuthHeaders,
+  clearAuthToken,
+  getAuthToken,
+  setAuthToken,
+} from '../services/authTokenStorage';
 
 export const IS_PROD_BUILD = import.meta.env.PROD;
 
@@ -1459,7 +1465,7 @@ interface AppContextValue {
   locale: Locale;
   setLocale: (loc: Locale) => void;
   isRtl: boolean;
-  t: (key: string) => string;
+  t: (key: string, params?: Record<string, string | number>) => string;
   theme: ThemeMode;
   resolvedDark: boolean;
   setTheme: (mode: ThemeMode) => void;
@@ -1467,6 +1473,24 @@ interface AppContextValue {
   uxPreviewState: UXPreviewState;
   setUxPreviewState: (st: UXPreviewState) => void;
   currentUser: UserProfile;
+  sessionHydrating: boolean;
+  applyAuthenticatedSession: (session: {
+    userId?: string;
+    id?: string;
+    email: string;
+    firstName?: string;
+    lastName?: string;
+    fullName?: string;
+    companyName?: string;
+    organizationId?: string;
+    role: UserProfile['role'];
+    sessionId: string;
+    mfaVerified?: boolean;
+    kycStatus?: UserProfile['kycStatus'];
+    country?: string;
+    accessToken?: string;
+  }) => void;
+  logoutSession: () => Promise<void>;
   products: ProductItem[];
   categories: ProductCategoryRecord[];
   addCategory: (cat: { code: string; name: Record<Locale, string>; description: Record<Locale, string>; parentCategoryId?: string; icon3d?: Icon3DName; imageUrl?: string; displayOrder?: number }) => Promise<void>;
@@ -1780,39 +1804,112 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [currentUser, setCurrentUser] = useState<UserProfile>(
     GUEST_UNAUTHENTICATED_USER
   );
+  const [sessionHydrating, setSessionHydrating] = useState<boolean>(true);
   const activeSessionIdRef = useRef(currentUser.activeSessionId);
   const kycRequestGeneration = useRef(0);
   activeSessionIdRef.current = currentUser.activeSessionId;
 
+  const computeInitials = useCallback((firstName: string, lastName: string, fallback: string): string => {
+    const letters = `${firstName?.trim()?.[0] || ''}${lastName?.trim()?.[0] || ''}`.toUpperCase();
+    if (letters) return letters;
+    const fb = fallback.trim().slice(0, 2).toUpperCase();
+    return fb || 'TL';
+  }, []);
+
+  const applyAuthenticatedSession = useCallback(
+    (session: {
+      userId?: string;
+      id?: string;
+      email: string;
+      firstName?: string;
+      lastName?: string;
+      fullName?: string;
+      companyName?: string;
+      organizationId?: string;
+      role: UserProfile['role'];
+      sessionId: string;
+      mfaVerified?: boolean;
+      kycStatus?: UserProfile['kycStatus'];
+      country?: string;
+      accessToken?: string;
+    }) => {
+      if (session.accessToken) {
+        setAuthToken(session.accessToken);
+      }
+      const resolvedFirst = session.firstName || session.fullName?.split(' ')[0] || session.companyName || 'Utilisateur';
+      const resolvedLast = session.lastName || session.fullName?.split(' ').slice(1).join(' ') || '';
+      const resolvedCompany = session.companyName || 'TradeLink B2B';
+      setCurrentUser((previous) => ({
+        ...previous,
+        id: session.userId || session.id || previous.id,
+        organizationId: session.organizationId ?? previous.organizationId,
+        email: session.email,
+        firstName: resolvedFirst,
+        lastName: resolvedLast,
+        companyName: resolvedCompany,
+        role: session.role,
+        activeSessionId: session.sessionId,
+        mfaVerified: Boolean(session.mfaVerified),
+        kycStatus: session.kycStatus ?? previous.kycStatus,
+        jurisdiction: (session.country === 'Maroc' ? 'MA' : session.country === 'France' || session.country === 'Allemagne' ? 'EU' : previous.jurisdiction) as UserProfile['jurisdiction'],
+        avatarInitials: computeInitials(resolvedFirst, resolvedLast, resolvedCompany),
+      }));
+      setSessionHydrating(false);
+    },
+    [computeInitials]
+  );
+
+  const logoutSession = useCallback(async () => {
+    try {
+      const headers = buildAuthHeaders({ 'Content-Type': 'application/json' });
+      if (!getAuthToken()) {
+        const csrf = await requestData<{ csrfToken: string }>('/api/v1/auth/csrf-token').catch(() => null);
+        if (csrf?.csrfToken) headers.set('X-CSRF-Token', csrf.csrfToken);
+      }
+      await fetch('/api/v1/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({}),
+      }).catch(() => undefined);
+    } finally {
+      clearAuthToken();
+      setCurrentUser(GUEST_UNAUTHENTICATED_USER);
+      setSessionHydrating(false);
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const syncAuthenticatedSession = async () => {
+      setSessionHydrating(true);
       try {
-        const response = await fetch('/api/v1/auth/session', { credentials: 'include' });
+        const response = await fetch('/api/v1/auth/session', {
+          credentials: 'include',
+          headers: buildAuthHeaders({ Accept: 'application/json' }),
+        });
+        if (response.status === 401) {
+          clearAuthToken();
+          if (!cancelled) setCurrentUser(GUEST_UNAUTHENTICATED_USER);
+          return;
+        }
         if (!response.ok) return;
         const payload = await response.json();
         const sessionUser = payload?.data?.user;
         if (!cancelled && sessionUser?.id && sessionUser?.role) {
-          setCurrentUser((previous) => ({
-            ...previous,
-            id: sessionUser.id,
-            organizationId: sessionUser.organizationId,
-            email: sessionUser.email,
-            companyName: sessionUser.companyName,
-            role: sessionUser.role,
-            activeSessionId: sessionUser.sessionId,
-            mfaVerified: Boolean(sessionUser.mfaVerified),
-          }));
+          applyAuthenticatedSession(sessionUser);
         }
       } catch {
         // Sans session valide, conserver le profil visiteur non authentifié.
+      } finally {
+        if (!cancelled) setSessionHydrating(false);
       }
     };
     void syncAuthenticatedSession();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [applyAuthenticatedSession]);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [categories, setCategories] = useState<ProductCategoryRecord[]>([]);
   const [catalogFavorites, setCatalogFavorites] = useState<string[]>([]);
@@ -2040,7 +2137,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
   ]);
 
-  const [activeConversationId, setActiveConversationId] = useState<string>(import.meta.env.PROD ? '' : 'conv-b2b-01');
+  const [activeConversationId, setActiveConversationId] = useState<string>('');
   const messagingListRequestGeneration = useRef(0);
   const messagingDetailRequestGeneration = useRef(0);
   const remoteMessagingUserId = useRef<string | null>(null);
@@ -2385,11 +2482,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const loadLogisticsWorkspace = async () => {
       try {
+        const canReadShipments = ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'COMPTABLE', 'ADMIN'].includes(currentUser.role);
+        const canReadIncidents = ['CLIENT', 'FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'].includes(currentUser.role);
         const canReadMissions = ['FOURNISSEUR', 'TRANSPORTEUR', 'ADMIN'].includes(currentUser.role);
         const canReadVehicles = ['TRANSPORTEUR', 'ADMIN'].includes(currentUser.role);
+        if (!canReadShipments && !canReadIncidents && !canReadMissions && !canReadVehicles) {
+          setShipments([]);
+          setIncidents([]);
+          setMissions([]);
+          setVehicles([]);
+          setWaypoints({});
+          return;
+        }
         const [shipmentResult, incidentResult, missionResult, vehicleResult] = await Promise.all([
-          logisticsApi.listShipments(),
-          logisticsApi.listIncidents(),
+          canReadShipments ? logisticsApi.listShipments() : Promise.resolve([]),
+          canReadIncidents ? logisticsApi.listIncidents() : Promise.resolve([]),
           canReadMissions ? logisticsApi.listMissions() : Promise.resolve([]),
           canReadVehicles ? logisticsApi.listVehicles() : Promise.resolve([]),
         ]);
@@ -2546,12 +2653,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTheme(nextMode);
   };
 
-  const t = (key: string): string => {
+  const t = (key: string, params?: Record<string, string | number>): string => {
+    const interpolateFallback = (raw: string): string => {
+      if (!params) return raw;
+      return Object.entries(params).reduce(
+        (acc, [paramKey, paramVal]) =>
+          acc.replace(new RegExp(`\\{\\{${paramKey}\\}\\}`, 'g'), String(paramVal)),
+        raw
+      );
+    };
+
     if (key.startsWith('role.')) {
       const roleKey = key.slice(5);
-      const nested = i18n.t(`roles.${roleKey}`, { defaultValue: '' });
+      const nested = i18n.t(`roles.${roleKey}`, { defaultValue: '', ...(params || {}) });
       if (nested) return nested;
-      return translations[locale]?.[key] ?? translations.fr[key] ?? key;
+      return interpolateFallback(translations[locale]?.[key] ?? translations.fr[key] ?? key);
     }
     if (key.startsWith('ux.state.')) {
       const states: Record<string, Record<Locale, string>> = {
@@ -2564,12 +2680,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return states[state]?.[locale] ?? key;
     }
     try {
-      const i18nVal = i18n.t(key);
+      const i18nVal = params ? i18n.t(key, params) : i18n.t(key);
       if (i18nVal && i18nVal !== key) {
         return i18nVal;
       }
     } catch {}
-    return translations[locale]?.[key] ?? translations.fr[key] ?? key;
+    return interpolateFallback(translations[locale]?.[key] ?? translations.fr[key] ?? key);
   };
 
   const addAuditLog = (
@@ -3835,17 +3951,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error('Le fichier doit contenir au moins un octet et ne pas dépasser 10 Mo.');
       }
 
-      const csrf = await requestData<{ csrfToken: string }>('/api/v1/auth/csrf-token');
+      const kycHeaders = buildAuthHeaders({
+        Accept: 'application/json',
+        'Content-Type': 'application/octet-stream',
+      });
+      if (!getAuthToken()) {
+        const csrf = await requestData<{ csrfToken: string }>('/api/v1/auth/csrf-token');
+        kycHeaders.set('X-CSRF-Token', csrf.csrfToken);
+      }
       const query = new URLSearchParams({ docType, fileName: file.name });
       const response = await fetch(
         `/api/v1/kyc/${encodeURIComponent(dossierId)}/documents?${query.toString()}`,
         {
           method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/octet-stream',
-            'X-CSRF-Token': csrf.csrfToken,
-          },
+          headers: kycHeaders,
           credentials: 'include',
           body: file,
         }
@@ -4033,7 +4152,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const recordKycDocumentPreview = async (dossierId: string, docId: string): Promise<string> => {
     const response = await fetch(
       `/api/v1/kyc/${encodeURIComponent(dossierId)}/documents/${encodeURIComponent(docId)}/preview`,
-      { credentials: 'include', headers: { Accept: 'application/octet-stream' } }
+      { credentials: 'include', headers: buildAuthHeaders({ Accept: 'application/octet-stream' }) }
     );
     if (!response.ok) {
       let message = `La prévisualisation KYC a échoué (${response.status}).`;
@@ -5373,6 +5492,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         uxPreviewState,
         setUxPreviewState,
         currentUser,
+        sessionHydrating,
+        applyAuthenticatedSession,
+        logoutSession,
         products,
         categories,
         addCategory,

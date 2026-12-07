@@ -9,6 +9,7 @@ import React, { useState, useCallback, useEffect } from 'react';
 import { X, Download, Globe2, ExternalLink } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useApp } from '../../contexts/AppContext';
+import { buildAuthHeaders } from '../../services/authTokenStorage';
 
 // ============================================================================
 // TYPES
@@ -256,9 +257,9 @@ export const InvoicePreviewModal: React.FC<Props> = ({ invoice, onClose }) => {
   const handleDownload = useCallback(async () => {
     setDownloading(true);
     try {
-      const token = localStorage.getItem('tl_access_token') || '';
       const res = await fetch(`/api/v1/invoices/${invoice.id}/pdf?locale=${locale}`, {
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+        headers: buildAuthHeaders({ Accept: 'application/pdf' }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();

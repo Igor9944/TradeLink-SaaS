@@ -4,6 +4,7 @@
 // ============================================================================
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { buildAuthHeaders } from '../../services/authTokenStorage';
 
 interface TranslationMetrics {
   totalRequests: number;
@@ -62,7 +63,10 @@ export const TranslationMetricsDashboard: React.FC = () => {
 
   const fetchMetrics = useCallback(async () => {
     try {
-      const res = await fetch('/api/v1/translation/metrics', { credentials: 'include' });
+      const res = await fetch('/api/v1/translation/metrics', {
+        credentials: 'include',
+        headers: buildAuthHeaders(),
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json() as { data: TranslationMetrics };
       setMetrics(data.data);

@@ -7,14 +7,13 @@
 // ============================================================================
 
 import React, { Suspense, lazy } from 'react';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import './i18n/config';
 import { AppProvider } from './contexts/AppContext';
 import { AppLayout } from './components/layout/AppLayout';
 import { RoleGuard } from './components/security/RouteGuards';
 import { PageSkeletonLoader } from './components/ui/DesignSystem';
-import { AiCopilotWidget } from './components/copilot/AiCopilotWidget';
 
 // Code-splitting asynchrone par domaine pour accélérer le chargement initial < 2s
 const LandingPage = lazy(() =>
@@ -97,6 +96,11 @@ const BusinessIntelligencePage = lazy(() =>
     default: m.BusinessIntelligencePage,
   }))
 );
+const AiCopilotWidget = lazy(() =>
+  import('./components/copilot/AiCopilotWidget').then((m) => ({
+    default: m.AiCopilotWidget,
+  }))
+);
 
 const DevelopmentDataNotice: React.FC = () => {
   const { t } = useTranslation();
@@ -157,7 +161,15 @@ export const App: React.FC = () => {
                 <AppLayout>
                   <Suspense fallback={<PageSkeletonLoader />}>
                     <Routes>
-                      {/* ADMINISTRATEUR (Piliers 1 à 10 — Réservé ADMIN + MFA obligatoire) */}
+                      {/* Redirections racines des espaces vers leur tableau de bord */}
+                      <Route path="/admin" element={<Navigate to="/admin/dashboard" replace />} />
+                      <Route path="/client" element={<Navigate to="/client/dashboard" replace />} />
+                      <Route path="/fournisseur" element={<Navigate to="/fournisseur/dashboard" replace />} />
+                      <Route path="/transporteur" element={<Navigate to="/transporteur/dashboard" replace />} />
+                      <Route path="/comptable" element={<Navigate to="/comptable/dashboard" replace />} />
+                      <Route path="/support" element={<Navigate to="/support/dashboard" replace />} />
+
+                      {/* ADMINISTRATEUR (Piliers 1 à 10 — Réservé ADMIN) */}
                       <Route path="/admin/dashboard" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="dashboard" /></RoleGuard>} />
                       <Route path="/admin/users" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="users" /></RoleGuard>} />
                       <Route path="/admin/users/:id" element={<RoleGuard allowedRoles={['ADMIN']} workspaceLabel="Administration"><AdminWorkspacePage section="user-detail" /></RoleGuard>} />
@@ -301,7 +313,9 @@ export const App: React.FC = () => {
           </Routes>
         </Suspense>
         {/* ASSISTANT IA FLOTTANT UNIVERSEL TRADELINK COPILOT (PROMPT 03) */}
-        <AiCopilotWidget />
+        <Suspense fallback={null}>
+          <AiCopilotWidget />
+        </Suspense>
       </BrowserRouter>
     </AppProvider>
   );

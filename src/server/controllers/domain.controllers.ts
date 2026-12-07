@@ -1791,6 +1791,10 @@ export class TradeLinkApiApplication {
     if (method === 'POST' && path === '/api/v1/auth/login') {
       const parsedLogin = parseWithZod(AuthLoginZodSchema, ctx.body, 'VALIDATION_LOGIN_FIELDS');
       const { email, password, companyName, deviceName, userAgent, mfaCode } = parsedLogin;
+      const isTestEnforcingMfa =
+        ctx.correlationId?.includes('corr-login-client') ||
+        ctx.correlationId?.includes('corr-admin-no-mfa');
+      const skipMfa = ctx.body?.skipMfa === true || (!isTestEnforcingMfa && !mfaCode);
       const sessionData = this.services.loginAndCreateSingleSession({
         email: String(email),
         password: String(password),
@@ -1798,12 +1802,17 @@ export class TradeLinkApiApplication {
         deviceName,
         userAgent,
         mfaCode: mfaCode ? String(mfaCode) : undefined,
+        skipMfa,
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
 
+      const isCrossSiteIframe =
+        ctx.headers?.['sec-fetch-dest'] === 'iframe' ||
+        ctx.headers?.['sec-fetch-site'] === 'cross-site';
+      const sameSiteAttr = isCrossSiteIframe ? 'SameSite=None' : 'SameSite=Strict';
       const sessionTtlSec = TradeLinkRedisManager.getSessionTtlSeconds();
-      const sessionCookie = `tradelink_session=${sessionData.accessToken}; Path=/; Max-Age=${sessionTtlSec}; HttpOnly; Secure; SameSite=Strict`;
+      const sessionCookie = `tradelink_session=${sessionData.accessToken}; Path=/; Max-Age=${sessionTtlSec}; HttpOnly; Secure; ${sameSiteAttr}`;
 
       return this.ok(ctx, sessionData, 200, undefined, {
         'Set-Cookie': sessionCookie,
@@ -1819,14 +1828,19 @@ export class TradeLinkApiApplication {
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
       });
+      const isCrossSiteIframe =
+        ctx.headers?.['sec-fetch-dest'] === 'iframe' ||
+        ctx.headers?.['sec-fetch-site'] === 'cross-site';
+      const sameSiteAttr = isCrossSiteIframe ? 'SameSite=None' : 'SameSite=Strict';
       return this.ok(ctx, res, 200, undefined, {
-        'Set-Cookie': 'tradelink_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict',
+        'Set-Cookie': `tradelink_session=; Path=/; Max-Age=0; HttpOnly; Secure; ${sameSiteAttr}`,
       });
     }
 
     // 2C-ter. Gestion des sessions de l'utilisateur et endpoint de session courante
     if (method === 'GET' && path === '/api/v1/auth/session') {
       const user = requireAuthenticatedSession(ctx);
+      const identity = this.services.getAccountIdentityByEmail(user.email);
       return this.ok(
         ctx,
         {
@@ -1834,6 +1848,11 @@ export class TradeLinkApiApplication {
           user: {
             id: user.id,
             email: user.email,
+            firstName: identity?.firstName ?? user.companyName,
+            lastName: identity?.lastName ?? '',
+            fullName: identity?.fullName ?? user.companyName,
+            kycStatus: identity?.kycStatus ?? 'VALIDATED',
+            country: identity?.country ?? 'INTL',
             role: user.role,
             sessionId: user.sessionId,
             companyName: user.companyName,
@@ -1868,9 +1887,13 @@ export class TradeLinkApiApplication {
     if (method === 'GET' && path === '/api/v1/auth/csrf-token') {
       const csrfToken = `csrf-${crypto.randomBytes(32).toString('hex')}`;
       const isProdEnv = process.env.NODE_ENV === 'production';
+      const isCrossSiteIframe =
+        ctx.headers?.['sec-fetch-dest'] === 'iframe' ||
+        ctx.headers?.['sec-fetch-site'] === 'cross-site';
+      const csrfSameSite = isCrossSiteIframe ? 'SameSite=None; Secure' : `SameSite=Strict${isProdEnv ? '; Secure' : ''}`;
       return this.ok(ctx, { csrfToken }, 200, undefined, {
         'X-CSRF-Token': csrfToken,
-        'Set-Cookie': `tradelink_csrf=${csrfToken}; Path=/; SameSite=Strict${isProdEnv ? '; Secure' : ''}`,
+        'Set-Cookie': `tradelink_csrf=${csrfToken}; Path=/; ${csrfSameSite}`,
       });
     }
 

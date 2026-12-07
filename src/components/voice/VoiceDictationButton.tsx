@@ -245,7 +245,7 @@ export const VoiceDictationButton: React.FC<VoiceDictationButtonProps> = ({
         <div
           role="region"
           aria-live="polite"
-          className="absolute z-50 bottom-full inset-inline-end-0 mb-2 w-80 sm:w-96 rounded-2xl bg-white/95 dark:bg-[#0B3438]/95 backdrop-blur-md border border-slate-200 dark:border-teal-700/70 p-4 shadow-2xl text-slate-800 dark:text-slate-100 animate-in fade-in zoom-in-95 duration-150"
+          className="absolute z-50 bottom-full end-0 mb-2 w-80 sm:w-96 rounded-2xl bg-white/95 dark:bg-[#0B3438]/95 backdrop-blur-md border border-slate-200 dark:border-teal-700/70 p-4 shadow-2xl text-slate-800 dark:text-slate-100 animate-in fade-in zoom-in-95 duration-150"
         >
           {/* Header du Popover */}
           <div className="flex items-center justify-between gap-2 border-b border-slate-200/60 dark:border-teal-800/60 pb-2.5">

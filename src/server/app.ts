@@ -152,8 +152,10 @@ export function createApp(options: AppOptions = {}): Application {
   });
 
   // Rate Limiting HTTP distribué par palier via Redis 7
-  const authWindowLimit = Number(process.env.RATE_LIMIT_AUTH_MAX || 40);
-  const apiWindowLimit = Number(process.env.RATE_LIMIT_API_MAX || 400);
+  const rawAuthLimit = Number(process.env.RATE_LIMIT_AUTH_MAX || 0);
+  const authWindowLimit = isProd ? Math.max(rawAuthLimit, 40) : Math.max(rawAuthLimit, 120);
+  const rawApiLimit = Number(process.env.RATE_LIMIT_API_MAX || 0);
+  const apiWindowLimit = isProd ? Math.max(rawApiLimit, 1000) : Math.max(rawApiLimit, 3000);
   const aiWindowLimit = Number(process.env.RATE_LIMIT_AI_MAX || 60);
   const exportWindowLimit = Number(process.env.RATE_LIMIT_EXPORT_MAX || 30);
   const translationWindowLimit = Number(process.env.RATE_LIMIT_TRANSLATION_MAX || 100);
@@ -165,14 +167,18 @@ export function createApp(options: AppOptions = {}): Application {
       return;
     }
     const clientIp = req.ip || req.socket.remoteAddress || '127.0.0.1';
-    const isAuthRoute = req.path.startsWith('/api/v1/auth');
+    const isStrictAuthEndpoint =
+      req.path.startsWith('/api/v1/auth') &&
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      req.path !== '/api/v1/auth/logout';
     const isAiRoute = req.path.startsWith('/api/v1/ai') || req.path.startsWith('/api/v1/copilot');
     const isExportRoute = req.path.includes('/export') || req.path.includes('/download');
     const isTranslationRoute = req.path.startsWith('/api/v1/translation');
 
     let tier = 'API';
     let maxLimit = apiWindowLimit;
-    if (isAuthRoute) {
+    if (isStrictAuthEndpoint) {
       tier = 'AUTH';
       maxLimit = authWindowLimit;
     } else if (isAiRoute) {

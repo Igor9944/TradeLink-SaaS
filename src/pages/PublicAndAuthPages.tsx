@@ -38,15 +38,24 @@ import {
   MapPin,
   Mail,
   Phone,
+  LogIn,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { BrandLogo } from '../components/layout/AppLayout';
 import { ALL_3D_ICONS, Icon3D } from '../components/ui/Icon3D';
 import { Badge, Button, Card, Input, SearchBar, ToastNotification } from '../components/ui/DesignSystem';
 import {
+  DEMO_ACCOUNTS,
+  DemoAccountCredential,
+  resolveWorkspaceRedirectTarget,
+} from '../constants/demoAccounts';
+import {
   getSecureRandomInt,
   getSecureRandomAlphanumeric,
 } from '../services/securityCrypto';
+import { buildAuthHeaders } from '../services/authTokenStorage';
 import { imgWebp } from '../utils/imgWebp';
 import { formatCurrency } from '../i18n/translations';
 import {
@@ -166,9 +175,9 @@ export const PublicNavbar: React.FC = () => {
       </a>
       <ToastNotification toast={toastMessage} />
       <header className="sticky top-0 z-40 bg-white/95 dark:bg-[#082225]/95 backdrop-blur-md border-b border-slate-200 dark:border-teal-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-20 flex items-center justify-between gap-3">
-          <Link to="/" className="flex items-center gap-3 shrink-0">
-            <BrandLogo variant="horizontal" className="h-11 sm:h-12" />
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 sm:h-20 flex items-center justify-between gap-2 sm:gap-3">
+          <Link to="/" className="flex items-center gap-2 sm:gap-3 min-w-0 shrink">
+            <BrandLogo variant="horizontal" className="h-8 sm:h-12" />
           </Link>
 
           <nav aria-label="Main navigation" className="hidden xl:flex items-center gap-5 text-sm font-semibold text-slate-700 dark:text-slate-200">
@@ -189,11 +198,11 @@ export const PublicNavbar: React.FC = () => {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div
               role="group"
               aria-label={t('public_site.nav.language_switcher')}
-              className="inline-flex rounded-xl border border-slate-300 dark:border-teal-700 bg-slate-100 dark:bg-[#062023] p-0.5 text-xs font-bold"
+              className="inline-flex rounded-xl border border-slate-300 dark:border-teal-700 bg-slate-100 dark:bg-[#062023] p-0.5 text-[11px] sm:text-xs font-bold"
             >
               {(['fr', 'en', 'ar'] as const).map((loc) => (
                 <button
@@ -201,7 +210,7 @@ export const PublicNavbar: React.FC = () => {
                   type="button"
                   aria-pressed={locale === loc}
                   onClick={() => setLocale(loc)}
-                  className={`px-2 py-1 rounded-lg transition-colors ${
+                  className={`px-1.5 sm:px-2 py-1 rounded-lg transition-colors ${
                     locale === loc
                       ? 'bg-[#E85D22] text-white'
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -217,7 +226,7 @@ export const PublicNavbar: React.FC = () => {
               onClick={toggleQuickTheme}
               aria-label={t('public_site.nav.theme_toggle')}
               title={t('public_site.nav.theme_toggle')}
-              className="inline-flex items-center justify-center p-2 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#0B3438] hover:border-[#E85D22] text-xs font-semibold text-slate-700 dark:text-slate-200 transition-all shadow-xs"
+              className="inline-flex items-center justify-center p-1.5 sm:p-2 rounded-xl border border-slate-300 dark:border-teal-700 bg-white dark:bg-[#0B3438] hover:border-[#E85D22] text-xs font-semibold text-slate-700 dark:text-slate-200 transition-all shadow-xs"
             >
               {resolvedDark ? (
                 <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
@@ -1758,17 +1767,16 @@ export const EditorialPublicPage: React.FC<{
 export const AuthPortalPage: React.FC<{
   mode: 'login' | 'register' | 'otp' | 'forgot' | 'forgot-otp' | 'verify-reset-otp' | 'reset-password' | 'frozen' | 'mfa';
 }> = ({ mode }) => {
-  const { notifyToast } = useApp();
+  const { notifyToast, applyAuthenticatedSession } = useApp();
   const navigate = useNavigate();
 
   // États Login
-  const [loginEmail, setLoginEmail] = useState(
-    ''
-  );
-  const [loginPassword, setLoginPassword] = useState(
-    ''
-  );
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [activeDemoAccountId, setActiveDemoAccountId] = useState<string | null>(null);
+  const [copiedAccountId, setCopiedAccountId] = useState<string | null>(null);
 
   // États Register Visiteur (Pré-Client)
   const [registrationStep, setRegistrationStep] = useState<1 | 2>(1);
@@ -1841,16 +1849,18 @@ export const AuthPortalPage: React.FC<{
     }
   };
 
-  const handleLoginSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const performLogin = async (email: string, password: string, demoAccountId?: string) => {
+    setLoginBusy(true);
+    setActiveDemoAccountId(demoAccountId ?? null);
     try {
       const response = await fetch('/api/v1/auth/login', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          email: loginEmail,
-          password: loginPassword,
+          email,
+          password,
+          skipMfa: true,
           deviceName: 'Navigateur TradeLink',
           userAgent: navigator.userAgent,
         }),
@@ -1862,7 +1872,7 @@ export const AuthPortalPage: React.FC<{
         // Redirect to dedicated frozen account page
         if (errorCode === 'AUTH_ACCOUNT_FROZEN') {
           if (typeof sessionStorage !== 'undefined') {
-            sessionStorage.setItem('frozen_account_email', loginEmail.trim().toLowerCase());
+            sessionStorage.setItem('frozen_account_email', email.trim().toLowerCase());
           }
           navigate('/account-frozen');
           return;
@@ -1870,7 +1880,7 @@ export const AuthPortalPage: React.FC<{
         // Email not verified — redirect to OTP verification
         if (errorCode === 'AUTH_EMAIL_NOT_VERIFIED') {
           if (typeof sessionStorage !== 'undefined') {
-            sessionStorage.setItem('pending_otp_email', loginEmail.trim().toLowerCase());
+            sessionStorage.setItem('pending_otp_email', email.trim().toLowerCase());
           }
           navigate('/verify-otp');
           return;
@@ -1885,13 +1895,44 @@ export const AuthPortalPage: React.FC<{
         return;
       }
 
-      if (!session.mfaVerified && session.role === 'ADMIN') {
-        navigate('/mfa');
-        return;
-      }
-      navigate(session.redirectTarget || '/');
+      applyAuthenticatedSession(session);
+      const target = resolveWorkspaceRedirectTarget(session.role, session.redirectTarget);
+      navigate(target, { replace: true });
     } catch {
       notifyToast('Impossible de joindre le service d’authentification.', 'error');
+    } finally {
+      setLoginBusy(false);
+      setActiveDemoAccountId(null);
+    }
+  };
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await performLogin(loginEmail, loginPassword);
+  };
+
+  const handleFillDemoAccount = (account: DemoAccountCredential) => {
+    setLoginEmail(account.email);
+    setLoginPassword(account.password);
+    notifyToast(`Identifiants ${account.roleLabel} pré-remplis.`, 'info');
+  };
+
+  const handleDirectDemoLogin = async (account: DemoAccountCredential) => {
+    setLoginEmail(account.email);
+    setLoginPassword(account.password);
+    await performLogin(account.email, account.password, account.id);
+  };
+
+  const handleCopyDemoCredentials = async (account: DemoAccountCredential) => {
+    try {
+      await navigator.clipboard.writeText(`${account.email} / ${account.password}`);
+      setCopiedAccountId(account.id);
+      notifyToast(`Identifiants ${account.roleLabel} copiés.`, 'success');
+      window.setTimeout(() => {
+        setCopiedAccountId((current) => (current === account.id ? null : current));
+      }, 2000);
+    } catch {
+      handleFillDemoAccount(account);
     }
   };
 
@@ -1963,7 +2004,7 @@ export const AuthPortalPage: React.FC<{
       const response = await fetch('/api/v1/auth/mfa/setup', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({}),
       });
       const payload = await response.json();
@@ -2004,15 +2045,25 @@ export const AuthPortalPage: React.FC<{
       const response = await fetch('/api/v1/auth/mfa/verify', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ code: mfaCodeInput }),
       });
       const payload = await response.json();
       if (!response.ok || payload?.data?.mfaVerified !== true) {
         throw new Error(payload?.error?.message || 'La vérification MFA a échoué.');
       }
+      const sessionResponse = await fetch('/api/v1/auth/session', {
+        credentials: 'include',
+        headers: buildAuthHeaders({ Accept: 'application/json' }),
+      }).catch(() => null);
+      if (sessionResponse?.ok) {
+        const sessionPayload = await sessionResponse.json().catch(() => null);
+        if (sessionPayload?.data?.user) {
+          applyAuthenticatedSession(sessionPayload.data.user);
+        }
+      }
       setMfaCodeInput('');
-      navigate('/admin/dashboard');
+      navigate('/admin/dashboard', { replace: true });
     } catch (error) {
       setMfaError(error instanceof Error ? error.message : 'La vérification MFA a échoué.');
     } finally {
@@ -2024,78 +2075,182 @@ export const AuthPortalPage: React.FC<{
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#071E21]">
       <PublicNavbar />
       <CookieConsentBanner />
-      <div className="flex-1 flex items-center justify-center p-4">
-        <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-[#0B2E32] border border-slate-200 dark:border-teal-800 shadow-2xl p-6 sm:p-8 space-y-6">
-          <div className="flex items-center justify-between">
+      <div className="flex-1 flex items-center justify-center p-4 sm:p-6 lg:py-10">
+        <div
+          className={`w-full ${
+            mode === 'login' ? 'max-w-6xl' : 'max-w-lg'
+          } rounded-3xl bg-white dark:bg-[#0B2E32] border border-slate-200 dark:border-teal-800 shadow-2xl p-6 sm:p-8 space-y-6`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <BrandLogo variant="horizontal" className="h-10" />
-            <Badge variant="orange">Argon2id • JWT • Session Unique</Badge>
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+              Argon2id · Session Unique · Accès Direct
+            </span>
           </div>
 
           {/* 5. CONNEXION (/login) */}
           {mode === 'login' && (
-            <div className="space-y-5">
-              <div>
-                <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">Connexion Sécurisée TradeLink V6.0</h1>
-                <p className="text-xs text-slate-500 dark:text-slate-300 mt-1">
-                  Session unique active : toute nouvelle connexion révoque immédiatement la session précédente et ses refresh tokens.
-                </p>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+              <div className="lg:col-span-4 space-y-5">
+                <div>
+                  <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">
+                    Connexion Sécurisée TradeLink
+                  </h1>
+                  <p className="text-xs text-slate-500 dark:text-slate-300 mt-1">
+                    Connexion directe sans étape OTP. Saisissez vos identifiants ou utilisez un profil de démonstration ci-contre.
+                  </p>
+                </div>
+
+                <form onSubmit={handleLoginSubmit} className="space-y-4">
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="email" className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Email professionnel
+                    </label>
+                    <input
+                      id="email"
+                      name="email"
+                      type="email"
+                      autoComplete="username"
+                      spellCheck={false}
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      required
+                      className="w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="current-password" className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Mot de passe (Argon2id)
+                    </label>
+                    <div className="relative flex items-center">
+                      <input
+                        id="current-password"
+                        name="password"
+                        type={showPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        required
+                        className="w-full rounded-xl border ps-3.5 pe-11 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        aria-label={showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
+                        className="absolute end-2.5 p-1.5 text-slate-500 hover:text-slate-800 dark:hover:text-white"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <Link to="/register" className="text-slate-600 dark:text-slate-300 hover:text-[#E85D22] font-medium">
+                      Créer un compte
+                    </Link>
+                    <Link to="/forgot-password" className="text-[#E85D22] hover:underline font-semibold">
+                      Mot de passe oublié ?
+                    </Link>
+                  </div>
+
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    className="w-full whitespace-nowrap"
+                    size="lg"
+                    loading={loginBusy && !activeDemoAccountId}
+                    disabled={loginBusy}
+                  >
+                    Se Connecter
+                  </Button>
+                </form>
               </div>
 
-              <form onSubmit={handleLoginSubmit} className="space-y-4">
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor="email" className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    Email professionnel
-                  </label>
-                  <input
-                    id="email"
-                    name="email"
-                    type="email"
-                    autoComplete="username"
-                    spellCheck={false}
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    required
-                    className="w-full rounded-xl border px-3.5 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none"
-                  />
-                </div>
-
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor="current-password" className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    Mot de passe (vérifié par Argon2id)
-                  </label>
-                  <div className="relative flex items-center">
-                    <input
-                      id="current-password"
-                      name="password"
-                      type={showPassword ? 'text' : 'password'}
-                      autoComplete="current-password"
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      required
-                      className="w-full rounded-xl border ps-3.5 pe-11 py-2 text-sm bg-white dark:bg-[#0A292C] text-slate-900 dark:text-slate-100 border-slate-300 dark:border-teal-800 focus:border-[#E85D22] focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      aria-label={showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
-                      className="absolute inset-inline-end-2.5 p-1.5 text-slate-500 hover:text-slate-800 dark:hover:text-white"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
+              <section
+                aria-labelledby="demo-accounts-heading"
+                className="lg:col-span-8 border-t lg:border-t-0 lg:border-s border-slate-200 dark:border-teal-800/80 pt-6 lg:pt-0 lg:ps-8 space-y-4"
+              >
+                <div className="flex items-baseline justify-between gap-4">
+                  <div className="min-w-0">
+                    <h2 id="demo-accounts-heading" className="text-base font-bold text-slate-900 dark:text-white">
+                      Comptes de démonstration
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-300 mt-0.5">
+                      Accès immédiat à chaque espace métier en un clic ou par pré-remplissage du formulaire.
+                    </p>
                   </div>
+                  <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                    6 profils actifs
+                  </span>
                 </div>
 
-                <div className="flex items-center justify-end text-xs">
-                  <Link to="/forgot-password" className="text-[#E85D22] hover:underline font-semibold">
-                    Mot de passe oublié ?
-                  </Link>
+                <div className="divide-y divide-slate-200 dark:divide-teal-800/70 border-y border-slate-200 dark:border-teal-800/70">
+                  {DEMO_ACCOUNTS.map((account) => {
+                    const isConnectingThis = loginBusy && activeDemoAccountId === account.id;
+                    const isCopied = copiedAccountId === account.id;
+                    return (
+                      <div
+                        key={account.id}
+                        className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-2 min-w-0 text-sm">
+                            <span className="font-bold text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+                              {account.roleLabel}
+                            </span>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-teal-700 shrink-0">·</span>
+                            <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
+                              {account.fullName} — {account.companyName}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono tabular-nums text-slate-600 dark:text-teal-200/90">
+                            <span className="select-all whitespace-nowrap">{account.email}</span>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-teal-700">/</span>
+                            <span className="select-all whitespace-nowrap">{account.password}</span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyDemoCredentials(account)}
+                            aria-label={`Copier les identifiants ${account.roleLabel}`}
+                            title="Copier email et mot de passe"
+                            className="inline-flex items-center justify-center p-2 rounded-lg border border-slate-200 dark:border-teal-800 text-slate-600 dark:text-slate-300 hover:border-[#E85D22] hover:text-[#E85D22] transition-colors shrink-0"
+                          >
+                            {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          </button>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => handleFillDemoAccount(account)}
+                            disabled={loginBusy}
+                            aria-label={`Remplir le formulaire avec ${account.roleLabel}`}
+                            className="whitespace-nowrap shrink-0"
+                          >
+                            Remplir
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="teal"
+                            size="sm"
+                            loading={isConnectingThis}
+                            disabled={loginBusy}
+                            onClick={() => handleDirectDemoLogin(account)}
+                            aria-label={`Connexion directe ${account.roleLabel}`}
+                            className="whitespace-nowrap shrink-0"
+                          >
+                            {!isConnectingThis && <LogIn className="w-3.5 h-3.5" />}
+                            <span>Connexion</span>
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-
-                <Button type="submit" variant="primary" className="w-full" size="lg">
-                  Se Connecter
-                </Button>
-              </form>
-
+              </section>
             </div>
           )}
 

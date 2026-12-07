@@ -7,6 +7,7 @@
 
 import React, { useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { buildAuthHeaders } from '../../services/authTokenStorage';
 
 export interface TranslateButtonProps {
   text: string;
@@ -50,7 +51,7 @@ export const TranslateButton: React.FC<TranslateButtonProps> = ({
     try {
       const response = await fetch('/api/v1/translation/text', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
         credentials: 'include',
         body: JSON.stringify({
           text,
